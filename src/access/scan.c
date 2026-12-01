@@ -12,6 +12,8 @@
 #include <access/table.h>
 #include <catalog/namespace.h>
 #include <fmgr.h>
+#include <nodes/execnodes.h>
+#include <nodes/nodeFuncs.h>
 #include <pgstat.h>
 #include <storage/bufmgr.h>
 #include <utils/builtins.h>
@@ -29,6 +31,7 @@
 #include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/scan.h"
+#include "scoring/snapshot.h"
 #include "types/query.h"
 #include "types/vector.h"
 
@@ -45,6 +48,50 @@ float8
 tp_get_cached_score(void)
 {
 	return tp_cached_score;
+}
+
+typedef struct TpScoreScanLookup
+{
+	int				plan_node_id;
+	IndexScanState *scan;
+} TpScoreScanLookup;
+
+static bool
+tp_find_score_scan(PlanState *state, TpScoreScanLookup *lookup)
+{
+	if (state == NULL)
+		return false;
+	if (state->plan->plan_node_id == lookup->plan_node_id)
+	{
+		if (!IsA(state, IndexScanState))
+			elog(ERROR, "BM25 score source is not an index scan");
+		lookup->scan = (IndexScanState *)state;
+		return true;
+	}
+	return planstate_tree_walker(state, tp_find_score_scan, lookup);
+}
+
+float8
+tp_get_scan_score(FunctionCallInfo fcinfo)
+{
+	IndexScanState *state = fcinfo->flinfo->fn_extra;
+	IndexScanDesc	scan;
+
+	if (state == NULL)
+	{
+		TpScoreScanLookup lookup = {.plan_node_id = PG_GETARG_INT32(0)};
+
+		if (!tp_find_score_scan(tp_scoring_planstate(), &lookup))
+			elog(ERROR, "could not find BM25 score source");
+		state					 = lookup.scan;
+		fcinfo->flinfo->fn_extra = state;
+	}
+
+	scan = state->iss_ScanDesc;
+	if (scan == NULL || scan->numberOfOrderBys != 1 ||
+		scan->xs_orderbynulls[0])
+		elog(ERROR, "BM25 score source has no ordered tuple");
+	return DatumGetFloat8(scan->xs_orderbyvals[0]);
 }
 
 /*

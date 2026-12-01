@@ -502,7 +502,7 @@ BEGIN
     IF scan IS NULL THEN
         RAISE EXCEPTION 'expected the outer BM25 index scan: %', plan;
     END IF;
-    RETURN (scan->'Output')::text LIKE '%bm25_get_current_score()%';
+    RETURN (scan->'Output')::text LIKE '%bm25_get_current_score(%';
 END
 $$;
 SELECT pg_temp.bmw_filter_score_is_cached($q$
@@ -549,7 +549,7 @@ SELECT pg_temp.bmw_filter_score_is_cached($q$
     (SELECT p.setting_name @@ to_tsquery('simple', 'application_name')
      FROM bmw_score_parents p WHERE p.id = r.id)
 $q$) AS stable_operator_score_cached;
--- A BM25 scan hidden inside a second subquery must still disable reuse.
+-- Nested BM25 scans must not overwrite the outer scan's projected score.
 SELECT pg_temp.bmw_filter_score_is_cached($q$
     (SELECT p.visible FROM bmw_score_parents p
      WHERE p.id = r.id AND
@@ -770,7 +770,7 @@ FROM (
     ORDER BY r.content <@> 'bmw_repeat_idx:cat'::bm25query LIMIT 2
 ) ranked;
 
--- PARAM_EXTERN may invoke an executor hook; keep it in the generic plan.
+-- Parameter hooks and generic plans must retain scan-local score reuse.
 SET plan_cache_mode = force_generic_plan;
 PREPARE bmw_external_argument(int) AS
 SELECT r.id, r.content <@> to_bm25query('cat', 'bmw_repeat_idx') AS score
@@ -809,6 +809,77 @@ DROP FUNCTION pg_temp.bmw_filter_score_is_cached(text, text, jsonpath);
 DROP TABLE bmw_score_parents;
 
 DROP TABLE bmw_repeat;
+
+-- Ranking unordered Boolean results must not reuse a stale score (#632).
+SET default_text_search_config = 'simple';
+CREATE TABLE bmw_unordered (id int, content text);
+INSERT INTO bmw_unordered
+SELECT g, repeat('rank ', g % 7 + 1) || 'a filler'
+FROM generate_series(1, 1000) g;
+CREATE INDEX bmw_unordered_idx ON bmw_unordered USING bm25(content)
+    WITH (text_config='simple');
+ANALYZE bmw_unordered;
+SELECT count(*) = 5 AND bool_and(id % 7 = 6) AS unordered_subquery_topk
+FROM (
+    SELECT id FROM (
+        SELECT id, content FROM bmw_unordered
+        WHERE content @@ to_tsquery('simple', 'a') OFFSET 0
+    ) s
+    ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+    LIMIT 5
+) ranked;
+WITH candidates AS MATERIALIZED (
+    SELECT id, content FROM bmw_unordered
+    WHERE content @@ to_tsquery('simple', 'a')
+)
+SELECT count(*) = 5 AND bool_and(id % 7 = 6) AS unordered_cte_topk
+FROM (
+    SELECT id FROM candidates
+    ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+    LIMIT 5
+) ranked;
+-- An ordered scan elsewhere does not supply these rows' ranking query.
+SELECT count(*) = 5 AND bool_and(id % 7 = 6) AS independent_scan_topk
+FROM (
+    SELECT id FROM (
+        SELECT id, content FROM bmw_unordered
+        WHERE content @@ to_tsquery('simple', 'a') OFFSET 0
+    ) s
+    WHERE id > (
+        SELECT id FROM bmw_unordered
+        ORDER BY content <@> to_bm25query('filler', 'bmw_unordered_idx')
+        LIMIT 1
+    )
+    ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+    LIMIT 5
+) ranked;
+-- A different ordered scan below the subquery is not a matching source.
+SELECT count(*) = 5 AND bool_and(id % 7 = 6) AS different_ordering_topk
+FROM (
+    SELECT id FROM (
+        SELECT id, content FROM bmw_unordered
+        ORDER BY content <@> to_bm25query('a', 'bmw_unordered_idx')
+        LIMIT 1000
+    ) s
+    ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+    LIMIT 5
+) ranked;
+-- Buffered rows cannot read the last score left in their ordered scan.
+SELECT count(*) = 5 AND bool_and(id % 7 = 6) AS buffered_ordering_topk
+FROM (
+    SELECT id FROM (
+        SELECT id, content FROM (
+            SELECT id, content FROM bmw_unordered
+            ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+            LIMIT 1000
+        ) ordered
+        ORDER BY id LIMIT 1000
+    ) buffered
+    ORDER BY content <@> to_bm25query('rank', 'bmw_unordered_idx')
+    LIMIT 5
+) ranked;
+DROP TABLE bmw_unordered;
+RESET default_text_search_config;
 
 -- ============================================================
 -- SECTION 14: Unicode and special characters
