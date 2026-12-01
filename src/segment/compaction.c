@@ -16,6 +16,7 @@
 #include <storage/lmgr.h>
 #include <storage/lock.h>
 #include <storage/lwlock.h>
+#include <storage/proc.h>
 #include <utils/hsearch.h>
 #include <utils/timestamp.h>
 
@@ -1939,6 +1940,23 @@ tp_publish_compaction_output(
 	return published;
 }
 
+/*
+ * Displaced pages are reclaimed once their stamp precedes the reclaim
+ * horizon, so the stamp must not precede the xmin of any reader that
+ * captured the graph being replaced.  An ordinary compactor's own XID
+ * qualifies: a snapshot taken after it is assigned sees it as running.
+ * Lazy VACUUM's does not, because snapshots and horizons ignore the XIDs
+ * of PROC_IN_VACUUM backends (issue #640), and parallel mode cannot assign
+ * one.  Those publications attach a provisional stamp and sample the next
+ * XID once the publication record is inserted; any reader that captured
+ * the old graph took its snapshot before then.
+ */
+static bool
+tp_stamp_after_publication(void)
+{
+	return IsInParallelMode() || (MyProc->statusFlags & PROC_IN_VACUUM) != 0;
+}
+
 static void
 tp_complete_compaction_publication(
 		TpLocalIndexState	 *index_state,
@@ -1946,14 +1964,14 @@ tp_complete_compaction_publication(
 		const TpIndexMetaPage snapshot,
 		TpCompactionPlan	 *plan,
 		TpCompactionOutput	 *output,
-		FullTransactionId	  reclaim_fxid,
-		bool				  stamp_with_next_fxid,
 		TpStatsRebasePolicy	  stats_policy)
 {
 	FullTransactionId		merged_fxid;
 	TpCompactionPublication publication;
 	volatile bool			publication_locked = false;
+	bool					stamp_with_next_fxid;
 
+	stamp_with_next_fxid		= tp_stamp_after_publication();
 	output->publication_started = false;
 	PG_TRY();
 	{
@@ -1969,18 +1987,13 @@ tp_complete_compaction_publication(
 							RelationGetRelationName(index))));
 
 		/*
-		 * Ordinary compaction assigns and restamps here; a serial prepared
-		 * replacement arrives with a VACUUM-assigned XID.  Parallel VACUUM
-		 * cannot assign one, so it publishes with an invalid provisional
-		 * stamp and activates after the graph publication WAL record is
-		 * inserted.
+		 * Ordinary compaction assigns and restamps here.  VACUUM publishes
+		 * with an invalid provisional stamp and activates it after the
+		 * graph publication WAL record is inserted.
 		 */
 		if (stamp_with_next_fxid)
-		{
-			Assert(!FullTransactionIdIsValid(reclaim_fxid));
 			Assert(output->tombstones.owned_count > 0);
-		}
-		else if (!FullTransactionIdIsValid(reclaim_fxid))
+		else
 		{
 			merged_fxid = GetCurrentFullTransactionId();
 			tp_tombstone_restamp_batch(index, output->tombstones, merged_fxid);
@@ -2190,21 +2203,17 @@ tp_prepare_single_replacement_root(
 
 void
 tp_publish_prepared_segment_replacement(
-		TpLocalIndexState			   *index_state,
-		Relation						index,
-		uint32							level,
-		BlockNumber						source_root,
-		BlockNumber						replacement_root,
-		uint64							removed_docs,
-		uint64							removed_tokens,
-		uint64							added_tokens,
-		TpSegmentReplacementReclaimMode reclaim_mode)
+		TpLocalIndexState *index_state,
+		Relation		   index,
+		uint32			   level,
+		BlockNumber		   source_root,
+		BlockNumber		   replacement_root,
+		uint64			   removed_docs,
+		uint64			   removed_tokens,
+		uint64			   added_tokens)
 {
 	TpCompactionPlan   plan;
 	TpCompactionOutput output;
-	bool			   stamp_with_next_fxid = reclaim_mode ==
-								TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID;
-	FullTransactionId reclaim_fxid			= InvalidFullTransactionId;
 	TpIndexMetaPage volatile snapshot		= NULL;
 	BlockNumber *volatile source_pages		= NULL;
 	volatile bool		 completion_started = false;
@@ -2228,12 +2237,6 @@ tp_publish_prepared_segment_replacement(
 			output.owned_output_capacity = 1;
 			unclaimed_root				 = InvalidBlockNumber;
 		}
-
-		if (reclaim_mode != TP_SEGMENT_REPLACEMENT_RECLAIM_CURRENT_XID &&
-			reclaim_mode != TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("invalid prepared replacement reclaim mode")));
 
 		snapshot = tp_prepare_single_replacement_plan(
 				index_state, index, level, source_root, &plan);
@@ -2262,13 +2265,11 @@ tp_publish_prepared_segment_replacement(
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("prepared replacement source %u has no pages",
 							source_root)));
-		if (!stamp_with_next_fxid)
-			reclaim_fxid = GetCurrentFullTransactionId();
 		tp_tombstone_build_detached(
 				index,
 				(BlockNumber *)source_pages,
 				source_page_count,
-				reclaim_fxid,
+				InvalidFullTransactionId,
 				&output.tombstones);
 		pfree((BlockNumber *)source_pages);
 		source_pages = NULL;
@@ -2280,8 +2281,6 @@ tp_publish_prepared_segment_replacement(
 				(TpIndexMetaPage)snapshot,
 				&plan,
 				&output,
-				reclaim_fxid,
-				stamp_with_next_fxid,
 				TP_STATS_REBASE_CLAMP_LEGACY_VACUUM);
 	}
 	PG_CATCH();
@@ -2971,8 +2970,6 @@ tp_compact_once(
 			snapshot,
 			&plan,
 			&output,
-			InvalidFullTransactionId,
-			false,
 			TP_STATS_REBASE_STRICT);
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);
@@ -3053,8 +3050,6 @@ tp_force_compact(TpLocalIndexState *index_state, Relation index)
 			snapshot,
 			&plan,
 			&output,
-			InvalidFullTransactionId,
-			false,
 			TP_STATS_REBASE_STRICT);
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);
