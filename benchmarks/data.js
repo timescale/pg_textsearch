@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796194994400,
+  "lastUpdate": 1796194998487,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -362269,6 +362269,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "paradedb_wikipedia_insert (100.0K docs) - Insert Time",
             "value": 6852.233,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_wikipedia_insert (100.0K docs) - Index Size",
+            "value": 35.12,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "193ba06642321f3550ab8098c51912aed1d5b39b",
+          "message": "Restore cached BM25 scores for correlated filters (#637)\n\nRestore index-score reuse for verified plain correlated lookups. Nested\nscans, opaque callbacks, external parameter hooks, and unsafe InitPlans\nretain standalone scoring.\n\nThe issue reproducer drops from ~81 ms to ~1.7 ms locally, with\nunchanged rows, ordering, and four-decimal scores.\n\nFixes #636.",
+          "timestamp": "2026-11-25T00:40:01Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/193ba06642321f3550ab8098c51912aed1d5b39b"
+        },
+        "date": 1796194997828,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb_wikipedia_insert (100.0K docs) - Index Build Time",
+            "value": 40.541,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_wikipedia_insert (100.0K docs) - Insert Time",
+            "value": 10446.692,
             "unit": "ms"
           },
           {
