@@ -3316,7 +3316,12 @@ tp_planner_hook(
 		 */
 		validate_explicit_index_usage(result->planTree, &oid_cache);
 
-		replace_scores_in_plan(result->planTree, &oid_cache);
+		/*
+		 * EPQ rechecks use a separate executor tree and may project an
+		 * updated tuple whose score differs from the original index tuple.
+		 */
+		if (result->commandType == CMD_SELECT && result->rowMarks == NIL)
+			replace_scores_in_plan(result->planTree, &oid_cache);
 	}
 
 	if (query_has_partition_scores)

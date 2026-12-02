@@ -57,8 +57,10 @@ typedef struct TpScoreScanLookup
 } TpScoreScanLookup;
 
 static bool
-tp_find_score_scan(PlanState *state, TpScoreScanLookup *lookup)
+tp_find_score_scan(PlanState *state, void *arg)
 {
+	TpScoreScanLookup *lookup = arg;
+
 	if (state == NULL)
 		return false;
 	if (state->plan->plan_node_id == lookup->plan_node_id)
