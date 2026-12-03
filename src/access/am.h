@@ -87,6 +87,7 @@ struct IndexBuildResult;
 
 /* Cached score for ORDER BY optimization */
 float8 tp_get_cached_score(void);
+float8 tp_get_scan_score(FunctionCallInfo fcinfo);
 
 /*
  * Access method handler

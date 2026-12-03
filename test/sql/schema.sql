@@ -167,6 +167,9 @@ CREATE FUNCTION bm25_shadow.bm25_get_current_score() RETURNS float8
     BEGIN
         RAISE EXCEPTION 'shadow score function must not execute';
     END $$;
+CREATE FUNCTION bm25_shadow.bm25_get_current_score(internal) RETURNS float8
+    AS '$libdir/pg_textsearch', 'bm25_text_text_score'
+    LANGUAGE C VOLATILE STRICT;
 CREATE TYPE bm25_shadow.bm25query AS (dummy integer);
 CREATE FUNCTION bm25_shadow.score(text, text) RETURNS float8
     LANGUAGE plpgsql AS $$ BEGIN RETURN 42; END $$;
@@ -244,7 +247,22 @@ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 SELECT id, bm25_real.bm25_get_current_score() < 0 AS scored
 FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+
+-- Before ALTER EXTENSION UPDATE adds the internal overload, a new binary
+-- must reuse scores through the extension's legacy no-argument stub, again
+-- never a shadow found through search_path.
+ALTER EXTENSION pg_textsearch
+    DROP FUNCTION bm25_real.bm25_get_current_score(internal);
+DROP FUNCTION bm25_real.bm25_get_current_score(internal);
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT id, content OPERATOR(bm25_real.<@>) 'target'::text AS score
+FROM schema_docs ORDER BY score LIMIT 1;
+SELECT id, round((content OPERATOR(bm25_real.<@>) 'target'::text)::numeric,
+                 6) AS score
+FROM schema_docs
+ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 DROP FUNCTION bm25_shadow.bm25_get_current_score();
+DROP FUNCTION bm25_shadow.bm25_get_current_score(internal);
 
 -- The stub lookup must not require the querying role to hold USAGE on the
 -- extension schema. A reader granted SELECT on an owner's view over an

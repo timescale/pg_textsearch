@@ -84,7 +84,7 @@ typedef struct BM25OidCache
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
-	Oid score_stub_func_oid; /* bm25_get_current_score() */
+	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
 	Oid partition_score_func_oid;
 	Oid partition_array_score_func_oid;
 } BM25OidCache;
@@ -252,18 +252,36 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(schema_oid));
 
 	/*
-	 * Resolve the zero-argument score stub in the extension namespace by OID.
+	 * Resolve the scan-local score stub in the extension namespace by OID.
 	 * The planner injects this call into plans on the user's behalf, so it
 	 * must neither follow the user's search_path (a role with CREATE on an
 	 * earlier schema could supply its own function) nor require the user to
 	 * hold USAGE on the extension schema (a name-based lookup would).
 	 */
-	cache->score_stub_func_oid = GetSysCacheOid3(
-			PROCNAMEARGSNSP,
-			Anum_pg_proc_oid,
-			CStringGetDatum("bm25_get_current_score"),
-			PointerGetDatum(buildoidvector(NULL, 0)),
-			ObjectIdGetDatum(schema_oid));
+	{
+		Oid argtype = INTERNALOID;
+
+		cache->score_stub_func_oid = GetSysCacheOid3(
+				PROCNAMEARGSNSP,
+				Anum_pg_proc_oid,
+				CStringGetDatum("bm25_get_current_score"),
+				PointerGetDatum(buildoidvector(&argtype, 1)),
+				ObjectIdGetDatum(schema_oid));
+
+		/*
+		 * Until ALTER EXTENSION UPDATE adds the internal overload, pass the
+		 * same argument to the legacy no-argument stub. Both share one C
+		 * function, which dispatches on PG_NARGS(), so score reuse survives
+		 * a binary-only upgrade. SQL cannot form this call.
+		 */
+		if (!OidIsValid(cache->score_stub_func_oid))
+			cache->score_stub_func_oid = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum("bm25_get_current_score"),
+					PointerGetDatum(buildoidvector(NULL, 0)),
+					ObjectIdGetDatum(schema_oid));
+	}
 
 	{
 		Oid		   args[]	= {TEXTOID, cache->tpquery_type_oid, INTERNALOID};
@@ -1193,14 +1211,15 @@ is_bm25_score_opexpr(Node *node, BM25OidCache *oids)
 }
 
 /*
- * Create a FuncExpr calling bm25_get_current_score().
+ * Create a scan-local score accessor. The internal argument prevents SQL
+ * callers from requesting another scan's pre-visibility score.
  *
  * The function OID comes from the extension-namespace lookup cached in
  * BM25OidCache, never from a name lookup at plan time. Returns NULL if the
  * stub is unavailable so callers leave the original expression in place.
  */
 static FuncExpr *
-make_stub_funcexpr(BM25OidCache *oids)
+make_stub_funcexpr(BM25OidCache *oids, int plan_node_id)
 {
 	FuncExpr *funcexpr;
 
@@ -1215,50 +1234,22 @@ make_stub_funcexpr(BM25OidCache *oids)
 	funcexpr->funcformat	 = COERCE_EXPLICIT_CALL;
 	funcexpr->funccollid	 = InvalidOid;
 	funcexpr->inputcollid	 = InvalidOid;
-	funcexpr->args			 = NIL;
+	funcexpr->args			 = list_make1(makeRelabelType(
+			  (Expr *)makeConst(
+					  INT4OID,
+					  -1,
+					  InvalidOid,
+					  sizeof(int32),
+					  Int32GetDatum(plan_node_id),
+					  false,
+					  true),
+			  INTERNALOID,
+			  -1,
+			  InvalidOid,
+			  COERCE_IMPLICIT_CAST));
 	funcexpr->location		 = -1;
 
 	return funcexpr;
-}
-
-/*
- * Replace BM25 score expressions in a plan node's targetlist.
- */
-static void
-replace_scores_in_targetlist(List *targetlist, BM25OidCache *oids)
-{
-	ListCell *lc;
-	Expr	 *orderby_expr = NULL;
-
-	/* First pass: find the resjunk ORDER BY expression */
-	foreach (lc, targetlist)
-	{
-		TargetEntry *tle = (TargetEntry *)lfirst(lc);
-
-		if (tle->resjunk && is_bm25_score_opexpr((Node *)tle->expr, oids))
-		{
-			orderby_expr = tle->expr;
-			break;
-		}
-	}
-
-	if (orderby_expr == NULL)
-		return;
-
-	/* Second pass: replace the ORDER BY expr and any matching SELECT exprs */
-	foreach (lc, targetlist)
-	{
-		TargetEntry *tle = (TargetEntry *)lfirst(lc);
-
-		if (is_bm25_score_opexpr((Node *)tle->expr, oids) &&
-			equal(tle->expr, orderby_expr))
-		{
-			FuncExpr *stub = make_stub_funcexpr(oids);
-
-			if (stub != NULL)
-				tle->expr = (Expr *)stub;
-		}
-	}
 }
 
 /*
@@ -1349,349 +1340,140 @@ plan_has_bm25_indexscan(Plan *plan, BM25OidCache *oids)
 	return false;
 }
 
-typedef struct ScoreProjectionContext
+typedef struct ScoreOuterContext
 {
-	BM25OidCache *oids;
-	PlannedStmt	 *stmt;
-	bool		  in_subplan;
-} ScoreProjectionContext;
+	Plan *outer;
+	bool  unmatched;
+} ScoreOuterContext;
 
-/*
- * A nested scan can overwrite the backend-local score before projection.
- * User-defined functions can run scans even when marked IMMUTABLE. Permit
- * only built-in immutable functions and known scan-free stable/accessor calls.
- */
-static bool
-score_function_is_unsafe(Oid funcid, void *arg)
+static Node *
+score_expr_for_outer(Node *node, void *arg)
 {
-	ScoreProjectionContext *context = arg;
-	BM25OidCache		   *oids	= context->oids;
+	ScoreOuterContext *context = arg;
 
-	if (!context->in_subplan &&
-		(funcid == oids->score_stub_func_oid ||
-		 funcid == oids->partition_score_func_oid ||
-		 funcid == oids->partition_array_score_func_oid ||
-		 funcid == F_TS_MATCH_TQ || funcid == F_CURRENT_SETTING_TEXT ||
-		 funcid == F_CURRENT_SETTING_TEXT_BOOL))
-		return false;
-
-	return funcid >= FirstNormalObjectId ||
-		   func_volatile(funcid) != PROVOLATILE_IMMUTABLE;
-}
-
-static bool score_projection_is_unsafe(Node *node, void *context);
-
-static bool
-score_subplan_type_is_unsafe(Oid type)
-{
-	while (OidIsValid(type))
+	if (node == NULL)
+		return NULL;
+	if (IsA(node, Var))
 	{
-		if (type >= FirstNormalObjectId || get_typtype(type) != TYPTYPE_BASE)
-			return true;
-		type = get_element_type(type);
+		Var			*var = (Var *)node;
+		TargetEntry *tle;
+
+		if (var->varno != OUTER_VAR || var->varlevelsup != 0 ||
+			var->varattno <= 0 ||
+			(tle = get_tle_by_resno(
+					 context->outer->targetlist, var->varattno)) == NULL)
+		{
+			context->unmatched = true;
+			return copyObject(node);
+		}
+		return (Node *)copyObject(tle->expr);
 	}
-	return false;
+	return expression_tree_mutator(node, score_expr_for_outer, context);
 }
 
 /*
- * Index AMs and opclass support functions can execute SQL without appearing
- * in expressions. Restrict lookups to btree with built-in operator families
- * and support functions.
+ * Prove that this expression belongs to a still-current ordered tuple.
+ * Buffering/reordering nodes must carry a projected score, not read a scan
+ * that may already have advanced beyond the row being projected.
  */
-static bool
-score_subplan_index_is_unsafe(Oid indexid, ScoreProjectionContext *context)
+static IndexScan *
+score_source_for_expr(Plan *plan, Node *expr, BM25OidCache *oids)
 {
-	Relation index	= index_open(indexid, AccessShareLock);
-	bool	 unsafe = index->rd_rel->relam != BTREE_AM_OID;
-	int		 nkeys	= IndexRelationGetNumberOfKeyAttributes(index);
-	int		 nprocs = nkeys * index->rd_indam->amsupport;
-	int		 i;
+	ScoreOuterContext context = {.outer = plan->lefttree};
 
-	/* Polymorphic comparators can dispatch to user-defined type functions. */
-	for (i = 0; !unsafe && i < nkeys; i++)
-	{
-		Oid type = index->rd_opcintype[i];
-
-		if (index->rd_opfamily[i] >= FirstNormalObjectId ||
-			score_subplan_type_is_unsafe(type))
-			unsafe = true;
-	}
-	for (i = 0; !unsafe && i < nprocs; i++)
-	{
-		Oid funcid = index->rd_support[i];
-
-		if (OidIsValid(funcid) && score_function_is_unsafe(funcid, context))
-			unsafe = true;
-	}
-	index_close(index, AccessShareLock);
-	return unsafe;
-}
-
-static bool
-score_subplan_is_unsafe(Plan *plan, ScoreProjectionContext *context)
-{
-	if (plan == NULL)
-		return false;
 	check_stack_depth();
-
-	if (score_projection_is_unsafe((Node *)plan->targetlist, context) ||
-		score_projection_is_unsafe((Node *)plan->qual, context) ||
-		score_projection_is_unsafe((Node *)plan->initPlan, context))
-		return true;
-
-	if (IsA(plan, SeqScan) || IsA(plan, IndexScan) || IsA(plan, IndexOnlyScan))
+	if (IsA(plan, IndexScan))
 	{
-		Scan		  *scan = (Scan *)plan;
-		RangeTblEntry *rte	= rt_fetch(scan->scanrelid, context->stmt->rtable);
+		IndexScan *scan = (IndexScan *)plan;
 
-		if (rte->rtekind != RTE_RELATION ||
-			get_rel_relam(rte->relid) != HEAP_TABLE_AM_OID)
-			return true;
+		if (list_length(scan->indexorderbyorig) == 1 &&
+			equal(expr, linitial(scan->indexorderbyorig)) &&
+			plan_has_bm25_indexscan(plan, oids))
+			return scan;
+		return NULL;
 	}
 
 	switch (nodeTag(plan))
 	{
 	case T_Result:
-		if (score_projection_is_unsafe(
-					((Result *)plan)->resconstantqual, context))
-			return true;
-		break;
-	case T_SeqScan:
-	case T_Material:
-		break;
-	case T_IndexScan:
-	{
-		IndexScan *scan = (IndexScan *)plan;
-
-		if (score_subplan_index_is_unsafe(scan->indexid, context) ||
-			score_projection_is_unsafe((Node *)scan->indexqual, context) ||
-			score_projection_is_unsafe((Node *)scan->indexqualorig, context) ||
-			score_projection_is_unsafe((Node *)scan->indexorderby, context) ||
-			score_projection_is_unsafe(
-					(Node *)scan->indexorderbyorig, context))
-			return true;
-		break;
-	}
-	case T_IndexOnlyScan:
-	{
-		IndexOnlyScan *scan = (IndexOnlyScan *)plan;
-
-		if (score_subplan_index_is_unsafe(scan->indexid, context) ||
-			score_projection_is_unsafe((Node *)scan->indexqual, context) ||
-			score_projection_is_unsafe((Node *)scan->recheckqual, context) ||
-			score_projection_is_unsafe((Node *)scan->indexorderby, context))
-			return true;
-		break;
-	}
 	case T_Limit:
-		if (((Limit *)plan)->limitOption != LIMIT_OPTION_COUNT ||
-			score_projection_is_unsafe(
-					((Limit *)plan)->limitOffset, context) ||
-			score_projection_is_unsafe(((Limit *)plan)->limitCount, context))
-			return true;
 		break;
-	case T_SubqueryScan:
-		if (score_subplan_is_unsafe(((SubqueryScan *)plan)->subplan, context))
-			return true;
-		break;
-	default:
-		/* Uninspected expressions or executor callbacks require fallback. */
-		return true;
-	}
-
-	return score_subplan_is_unsafe(plan->lefttree, context) ||
-		   score_subplan_is_unsafe(plan->righttree, context);
-}
-
-static bool
-score_projection_is_unsafe(Node *node, void *arg)
-{
-	ScoreProjectionContext *context = arg;
-
-	if (node == NULL)
-		return false;
-	if (IsA(node, AlternativeSubPlan))
-		return true;
-	if (IsA(node, SubPlan))
-	{
-		SubPlan *subplan = (SubPlan *)node;
-		Plan *plan = list_nth(context->stmt->subplans, subplan->plan_id - 1);
-		ScoreProjectionContext subcontext = *context;
-
-		/* Hash subplans resolve additional operator-family support calls. */
-		if (subplan->useHashTable)
-			return true;
-		subcontext.in_subplan = true;
-		if (score_subplan_is_unsafe(plan, &subcontext))
-			return true;
-		return expression_tree_walker(
-				node, score_projection_is_unsafe, &subcontext);
-	}
-
-	if (context->in_subplan)
-	{
-		/*
-		 * Domain checks and other expressions hide function calls. Even
-		 * built-in FuncExprs can dispatch to GUC/text-search callbacks.
-		 * Permit only expressions whose runtime calls are inspected below.
-		 */
-		switch (nodeTag(node))
+	case T_NestLoop:
+		switch (((Join *)plan)->jointype)
 		{
-		case T_List:
-		case T_TargetEntry:
-		case T_CaseWhen:
-			break;
-		case T_Param:
-			if (((Param *)node)->paramkind != PARAM_EXEC ||
-				score_subplan_type_is_unsafe(exprType(node)))
-				return true;
-			break;
-		case T_Var:
-		case T_Const:
-		case T_OpExpr:
-		case T_DistinctExpr:
-		case T_NullIfExpr:
-		case T_BoolExpr:
-		case T_NullTest:
-		case T_BooleanTest:
-		case T_RelabelType:
-		case T_CollateExpr:
-		case T_CaseExpr:
-		case T_CoalesceExpr:
-		case T_CoerceViaIO:
-		case T_ArrayExpr:
-		case T_ArrayCoerceExpr:
-			if (score_subplan_type_is_unsafe(exprType(node)))
-				return true;
+		case JOIN_INNER:
+		case JOIN_LEFT:
+		case JOIN_SEMI:
+		case JOIN_ANTI:
 			break;
 		default:
-			return true;
+			return NULL;
 		}
+		break;
+	default:
+		return NULL;
 	}
 
-	/* Scoring operators and the score accessor do not run nested scans. */
-	if (!is_bm25_score_opexpr(node, context->oids) &&
-		check_functions_in_node(node, score_function_is_unsafe, context))
-		return true;
-
-	return expression_tree_walker(node, score_projection_is_unsafe, context);
-}
-
-static void
-replace_scores_in_indexscan(
-		IndexScan			   *scan,
-		ScoreProjectionContext *context,
-		bool					unsafe_initplan_path)
-{
-	BM25OidCache		  *oids			= context->oids;
-	ScoreProjectionContext scan_context = *context;
-	Expr				  *orderby_expr;
-	ListCell			  *lc;
-
-	if (unsafe_initplan_path || list_length(scan->indexorderbyorig) != 1 ||
-		!plan_has_bm25_indexscan((Plan *)scan, oids))
-		return;
-
-	orderby_expr = linitial(scan->indexorderbyorig);
-	if (!is_bm25_score_opexpr((Node *)orderby_expr, oids))
-		return;
-
-	/* A newly allowed SubPlan must not leave sibling callbacks unchecked. */
-	scan_context.in_subplan |= contain_subplans(
-									   (Node *)scan->scan.plan.qual) ||
-							   contain_subplans((Node *)scan->indexqualorig);
-	foreach (lc, scan->scan.plan.targetlist)
-	{
-		TargetEntry *tle = lfirst_node(TargetEntry, lc);
-
-		if (!equal(tle->expr, orderby_expr) &&
-			contain_subplans((Node *)tle->expr))
-		{
-			scan_context.in_subplan = true;
-			break;
-		}
-	}
-
-	if (score_projection_is_unsafe(
-				(Node *)scan->scan.plan.qual, &scan_context) ||
-		score_projection_is_unsafe((Node *)scan->indexqualorig, &scan_context))
-		return;
-
-	foreach (lc, scan->scan.plan.targetlist)
-	{
-		TargetEntry *tle = lfirst_node(TargetEntry, lc);
-
-		/* Matching expressions are removed, so cannot run nested scans. */
-		if (!equal(tle->expr, orderby_expr) &&
-			score_projection_is_unsafe((Node *)tle->expr, &scan_context))
-			return;
-	}
-
-	/*
-	 * ORDER BY may refer to a projected alias, and Append children do not
-	 * retain resjunk labels. Match the expression this scan actually scored.
-	 */
-	foreach (lc, scan->scan.plan.targetlist)
-	{
-		TargetEntry *tle = lfirst_node(TargetEntry, lc);
-
-		if (equal(tle->expr, orderby_expr))
-		{
-			FuncExpr *stub = make_stub_funcexpr(oids);
-
-			if (stub != NULL)
-				tle->expr = (Expr *)stub;
-		}
-	}
+	if (context.outer == NULL)
+		return NULL;
+	expr = score_expr_for_outer(expr, &context);
+	if (context.unmatched)
+		return NULL;
+	return score_source_for_expr(context.outer, expr, oids);
 }
 
 /*
  * Recursively walk the plan tree and replace BM25 score expressions.
  */
 static void
-replace_scores_in_plan(
-		Plan *plan, ScoreProjectionContext *context, bool unsafe_initplan_path)
+replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
 {
+	ListCell *lc;
+
 	if (plan == NULL)
 		return;
+	check_stack_depth();
 
-	/* Ancestor InitPlans can execute lazily during an IndexScan's quals. */
-	unsafe_initplan_path |=
-			score_projection_is_unsafe((Node *)plan->initPlan, context);
+	foreach (lc, plan->targetlist)
+	{
+		TargetEntry *tle = lfirst_node(TargetEntry, lc);
+		IndexScan	*source;
 
-	if (IsA(plan, IndexScan))
-		replace_scores_in_indexscan(
-				(IndexScan *)plan, context, unsafe_initplan_path);
-	else
-		/* Preserve score reuse in projections above ordered joins. */
-		replace_scores_in_targetlist(plan->targetlist, context->oids);
+		if (!is_bm25_score_opexpr((Node *)tle->expr, oids))
+			continue;
+		source = score_source_for_expr(plan, (Node *)tle->expr, oids);
+		if (source != NULL)
+		{
+			FuncExpr *stub =
+					make_stub_funcexpr(oids, source->scan.plan.plan_node_id);
+
+			if (stub != NULL)
+				tle->expr = (Expr *)stub;
+		}
+	}
 
 	/* Recurse into child plans */
-	replace_scores_in_plan(plan->lefttree, context, unsafe_initplan_path);
-	replace_scores_in_plan(plan->righttree, context, unsafe_initplan_path);
+	replace_scores_in_plan(plan->lefttree, oids);
+	replace_scores_in_plan(plan->righttree, oids);
 
 	/* Handle plan-specific children */
 	switch (nodeTag(plan))
 	{
 	case T_Append:
 	{
-		Append	 *append = (Append *)plan;
-		ListCell *lc;
+		Append *append = (Append *)plan;
 
 		foreach (lc, append->appendplans)
-			replace_scores_in_plan(
-					(Plan *)lfirst(lc), context, unsafe_initplan_path);
+			replace_scores_in_plan((Plan *)lfirst(lc), oids);
 	}
 	break;
 
 	case T_MergeAppend:
 	{
 		MergeAppend *merge = (MergeAppend *)plan;
-		ListCell	*lc;
 
 		foreach (lc, merge->mergeplans)
-			replace_scores_in_plan(
-					(Plan *)lfirst(lc), context, unsafe_initplan_path);
+			replace_scores_in_plan((Plan *)lfirst(lc), oids);
 	}
 	break;
 
@@ -1699,8 +1481,7 @@ replace_scores_in_plan(
 	{
 		SubqueryScan *subquery = (SubqueryScan *)plan;
 
-		replace_scores_in_plan(
-				subquery->subplan, context, unsafe_initplan_path);
+		replace_scores_in_plan(subquery->subplan, oids);
 	}
 	break;
 
@@ -1710,8 +1491,7 @@ replace_scores_in_plan(
 		ListCell   *lc2;
 
 		foreach (lc2, cscan->custom_plans)
-			replace_scores_in_plan(
-					(Plan *)lfirst(lc2), context, unsafe_initplan_path);
+			replace_scores_in_plan((Plan *)lfirst(lc2), oids);
 	}
 	break;
 
@@ -3541,8 +3321,6 @@ tp_planner_hook(
 	if (query_has_bm25_operators && result->planTree != NULL &&
 		plan_has_bm25_indexscan(result->planTree, &oid_cache))
 	{
-		ScoreProjectionContext context = {.oids = &oid_cache, .stmt = result};
-
 		/*
 		 * Validate implicit index resolution - for explicit indexes, the
 		 * set_rel_pathlist_hook should have already forced the correct index.
@@ -3552,7 +3330,16 @@ tp_planner_hook(
 		 */
 		validate_explicit_index_usage(result->planTree, &oid_cache);
 
-		replace_scores_in_plan(result->planTree, &context, false);
+		/*
+		 * EPQ rechecks use a separate executor tree and may project an
+		 * updated tuple whose score differs from the original index tuple.
+		 * INSERT never rechecks its source rows (ON CONFLICT locks only the
+		 * conflicting target row), so row marks alone signal EPQ there.
+		 */
+		if ((result->commandType == CMD_SELECT ||
+			 result->commandType == CMD_INSERT) &&
+			result->rowMarks == NIL)
+			replace_scores_in_plan(result->planTree, &oid_cache);
 	}
 
 	if (query_has_partition_scores)

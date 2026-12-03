@@ -262,14 +262,14 @@ PG_FUNCTION_INFO_V1(bm25_get_current_score);
 /*
  * bm25_get_current_score - stub function for ORDER BY optimization
  *
- * Returns the cached BM25 score from the most recent index scan tuple.
- * The planner replaces resjunk ORDER BY expressions with calls to this
- * function, avoiding expensive re-computation of scores already computed
- * by the index scan.
+ * The planner-only overload reads the identified scan's ORDER BY value.
+ * The legacy no-argument form returns the backend's most recent score.
  */
 Datum
-bm25_get_current_score(PG_FUNCTION_ARGS pg_attribute_unused())
+bm25_get_current_score(PG_FUNCTION_ARGS)
 {
+	if (PG_NARGS() == 1)
+		PG_RETURN_FLOAT8(tp_get_scan_score(fcinfo));
 	PG_RETURN_FLOAT8(tp_get_cached_score());
 }
 
