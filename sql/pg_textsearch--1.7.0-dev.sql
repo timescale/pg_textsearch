@@ -182,6 +182,11 @@ CREATE FUNCTION @extschema@.bm25_get_current_score() RETURNS float8
     AS 'MODULE_PATHNAME', 'bm25_get_current_score'
     LANGUAGE C VOLATILE STRICT PARALLEL SAFE;
 
+-- Planner-only accessor bound to a specific ordered scan.
+CREATE FUNCTION @extschema@.bm25_get_current_score(internal) RETURNS float8
+    AS 'MODULE_PATHNAME', 'bm25_get_current_score'
+    LANGUAGE C VOLATILE STRICT PARALLEL SAFE;
+
 -- <@> operator for text <@> text operations (implicit index resolution)
 -- The planner hook transforms this to text <@> bm25query when a BM25 index exists
 CREATE OPERATOR @extschema@.<@> (
