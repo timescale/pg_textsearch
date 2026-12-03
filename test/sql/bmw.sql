@@ -805,6 +805,24 @@ DEALLOCATE bmw_sibling_parameter;
 DEALLOCATE bmw_plain_parameter;
 RESET plan_cache_mode;
 
+-- INSERT never rechecks its source rows, so it keeps scan-local reuse;
+-- locking the source rows requests EPQ and must score standalone.
+CREATE TABLE bmw_score_sink (id int, score float8);
+SELECT pg_temp.bmw_filter_score_is_cached(NULL, $q$
+    INSERT INTO bmw_score_sink
+    SELECT r.id, r.content <@> to_bm25query('cat', 'bmw_repeat_idx')
+    FROM bmw_repeat r
+    ORDER BY r.content <@> 'bmw_repeat_idx:cat'::bm25query LIMIT 2
+$q$) AS insert_select_score_cached;
+SELECT pg_temp.bmw_filter_score_is_cached(NULL, $q$
+    INSERT INTO bmw_score_sink
+    SELECT r.id, r.content <@> to_bm25query('cat', 'bmw_repeat_idx')
+    FROM bmw_repeat r
+    ORDER BY r.content <@> 'bmw_repeat_idx:cat'::bm25query LIMIT 2
+    FOR UPDATE
+$q$) AS locked_insert_select_score_cached;
+DROP TABLE bmw_score_sink;
+
 DROP FUNCTION pg_temp.bmw_filter_score_is_cached(text, text, jsonpath);
 DROP TABLE bmw_score_parents;
 

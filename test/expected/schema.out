@@ -369,6 +369,29 @@ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 id|scored
 1|t
 (1 row)
+-- Before ALTER EXTENSION UPDATE adds the internal overload, a new binary
+-- must reuse scores through the extension's legacy no-argument stub, again
+-- never a shadow found through search_path.
+ALTER EXTENSION pg_textsearch
+    DROP FUNCTION bm25_real.bm25_get_current_score(internal);
+DROP FUNCTION bm25_real.bm25_get_current_score(internal);
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT id, content OPERATOR(bm25_real.<@>) 'target'::text AS score
+FROM schema_docs ORDER BY score LIMIT 1;
+QUERY PLAN
+Limit
+  Output: id, (bm25_real.bm25_get_current_score((1)::internal))
+  ->  Index Scan using schema_text_idx on bm25_real.schema_docs
+        Output: id, bm25_real.bm25_get_current_score((1)::internal)
+        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+(5 rows)
+SELECT id, round((content OPERATOR(bm25_real.<@>) 'target'::text)::numeric,
+                 6) AS score
+FROM schema_docs
+ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+id|score
+1|-0.491911
+(1 row)
 DROP FUNCTION bm25_shadow.bm25_get_current_score();
 DROP FUNCTION bm25_shadow.bm25_get_current_score(internal);
 -- The stub lookup must not require the querying role to hold USAGE on the

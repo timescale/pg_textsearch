@@ -84,7 +84,7 @@ typedef struct BM25OidCache
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
-	Oid score_stub_func_oid; /* bm25_get_current_score(internal) */
+	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
 	Oid partition_score_func_oid;
 	Oid partition_array_score_func_oid;
 } BM25OidCache;
@@ -267,6 +267,20 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				CStringGetDatum("bm25_get_current_score"),
 				PointerGetDatum(buildoidvector(&argtype, 1)),
 				ObjectIdGetDatum(schema_oid));
+
+		/*
+		 * Until ALTER EXTENSION UPDATE adds the internal overload, pass the
+		 * same argument to the legacy no-argument stub. Both share one C
+		 * function, which dispatches on PG_NARGS(), so score reuse survives
+		 * a binary-only upgrade. SQL cannot form this call.
+		 */
+		if (!OidIsValid(cache->score_stub_func_oid))
+			cache->score_stub_func_oid = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum("bm25_get_current_score"),
+					PointerGetDatum(buildoidvector(NULL, 0)),
+					ObjectIdGetDatum(schema_oid));
 	}
 
 	{
@@ -3319,8 +3333,12 @@ tp_planner_hook(
 		/*
 		 * EPQ rechecks use a separate executor tree and may project an
 		 * updated tuple whose score differs from the original index tuple.
+		 * INSERT never rechecks its source rows (ON CONFLICT locks only the
+		 * conflicting target row), so row marks alone signal EPQ there.
 		 */
-		if (result->commandType == CMD_SELECT && result->rowMarks == NIL)
+		if ((result->commandType == CMD_SELECT ||
+			 result->commandType == CMD_INSERT) &&
+			result->rowMarks == NIL)
 			replace_scores_in_plan(result->planTree, &oid_cache);
 	}
 

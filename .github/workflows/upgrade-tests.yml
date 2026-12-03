@@ -167,8 +167,7 @@ jobs:
           -- Spill batch 2 to create segment 1
           SELECT bm25_spill_index('idx_upgrade_bm25');
 
-          -- Require the same rows/ranking, allowing float4 score rounding
-          -- when an upgrade switches between standalone and index scores.
+          -- Helper: exact comparison against a baseline table
           CREATE FUNCTION validate_baseline(
             query_terms text, baseline_tbl text, label text
           ) RETURNS void AS $$
@@ -185,26 +184,15 @@ jobs:
               query_terms, query_terms
             );
             EXECUTE format(
-              'WITH expected AS (
-                 SELECT id, score,
-                        row_number() OVER (ORDER BY score, id) AS position
-                 FROM %I
-               ), actual AS (
-                 SELECT id, score,
-                        row_number() OVER (ORDER BY score, id) AS position
-                 FROM _vb
-               )
-               SELECT count(*) FROM expected e
-               FULL JOIN actual a USING (position)
-               WHERE e.id IS DISTINCT FROM a.id
-                  OR e.score IS NULL OR a.score IS NULL
-                  OR e.score IN (''NaN''::float8,
-                                ''Infinity''::float8, ''-Infinity''::float8)
-                  OR a.score IN (''NaN''::float8,
-                                ''Infinity''::float8, ''-Infinity''::float8)
-                  OR abs(e.score - a.score) >
-                     1e-6 * greatest(abs(e.score), abs(a.score))',
-              baseline_tbl
+              'SELECT count(*) FROM (
+                 (SELECT id, score FROM %I
+                  EXCEPT ALL
+                  SELECT id, score FROM _vb)
+                 UNION ALL
+                 (SELECT id, score FROM _vb
+                  EXCEPT ALL
+                  SELECT id, score FROM %I)
+               ) d', baseline_tbl, baseline_tbl
             ) INTO diff_count;
             DROP TABLE _vb;
             IF diff_count > 0 THEN
@@ -325,51 +313,6 @@ jobs:
           FROM upgrade_docs
           ORDER BY content <@> to_bm25query('optimization', 'idx_upgrade_bm25'), id
           LIMIT 10;
-
-          -- Exercise the comparator: accept float4 rounding, not changed
-          -- rows, cardinality, ranking, or invalid/materially wrong scores.
-          DO $$
-          DECLARE
-            mutation text;
-            rejected boolean;
-          BEGIN
-            CREATE TEMP TABLE baseline_probe AS SELECT * FROM baseline_q1;
-            UPDATE baseline_probe SET score = score * (1 + 1e-7);
-            PERFORM validate_baseline('database', 'baseline_probe', 'rounding');
-            FOR mutation IN SELECT unnest(ARRAY[
-              'UPDATE baseline_probe SET id = id + 100000',
-              'DELETE FROM baseline_probe WHERE id = (SELECT min(id) FROM baseline_probe)',
-              'INSERT INTO baseline_probe SELECT * FROM baseline_probe LIMIT 1',
-              'UPDATE baseline_probe SET score = score * 1.01',
-              'UPDATE baseline_probe SET score = NULL',
-              'UPDATE baseline_probe SET score = ''NaN''::float8',
-              'UPDATE baseline_probe SET score = ''Infinity''::float8',
-              'UPDATE baseline_probe SET score = ''-Infinity''::float8',
-              'UPDATE baseline_probe SET score =
-                 (SELECT min(score) * (1 + 1e-7) FROM baseline_q1)
-               WHERE id = (SELECT id FROM baseline_q1
-                           ORDER BY score, id OFFSET 9 LIMIT 1)'
-            ]) LOOP
-              TRUNCATE baseline_probe;
-              INSERT INTO baseline_probe SELECT * FROM baseline_q1;
-              EXECUTE mutation;
-              rejected := false;
-              BEGIN
-                PERFORM validate_baseline(
-                  'database', 'baseline_probe', 'comparator self-test');
-              EXCEPTION WHEN raise_exception THEN
-                IF SQLERRM NOT LIKE
-                   'FAIL [comparator self-test]: % differences vs baseline' THEN
-                  RAISE;
-                END IF;
-                rejected := true;
-              END;
-              IF NOT rejected THEN
-                RAISE EXCEPTION 'Comparator accepted: %', mutation;
-              END IF;
-            END LOOP;
-            DROP TABLE baseline_probe;
-          END $$;
 
           -- Verify results are valid (non-empty, negative scores)
           DO $$
