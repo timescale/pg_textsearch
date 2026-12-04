@@ -262,15 +262,18 @@ PG_FUNCTION_INFO_V1(bm25_get_current_score);
 /*
  * bm25_get_current_score - stub function for ORDER BY optimization
  *
- * The planner-only overload reads the identified scan's ORDER BY value.
- * The legacy no-argument form returns the backend's most recent score.
+ * The planner-injected call reads the identified scan's ORDER BY value.
+ * Direct SQL calls are rejected because the last scanned score may belong
+ * to a tuple filtered by heap visibility or row-level security.
  */
 Datum
 bm25_get_current_score(PG_FUNCTION_ARGS)
 {
-	if (PG_NARGS() == 1)
-		PG_RETURN_FLOAT8(tp_get_scan_score(fcinfo));
-	PG_RETURN_FLOAT8(tp_get_cached_score());
+	if (PG_NARGS() != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("bm25_get_current_score() is planner-only")));
+	PG_RETURN_FLOAT8(tp_get_scan_score(fcinfo));
 }
 
 /*

@@ -460,7 +460,8 @@ FROM bmw_repeat
 ORDER BY score LIMIT 5;
 
 -- The single-term fast path must retain the query term's frequency.
-SELECT round(bm25_get_current_score()::numeric, 6) AS repeated_index_score
+SELECT round((content <@> 'cat cat'::bm25query)::numeric, 6)
+       AS repeated_index_score
 FROM bmw_repeat
 ORDER BY content <@> 'cat cat'::bm25query LIMIT 1;
 

@@ -244,13 +244,13 @@ SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
-SELECT id, bm25_real.bm25_get_current_score() < 0 AS scored
+SELECT id, content OPERATOR(bm25_real.<@>) 'target'::text < 0 AS scored
 FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 
 -- Before ALTER EXTENSION UPDATE adds the internal overload, a new binary
--- must reuse scores through the extension's legacy no-argument stub, again
--- never a shadow found through search_path.
+-- must reuse scores through the legacy no-argument function OID, passing
+-- the planner-only internal argument and never resolving through search_path.
 ALTER EXTENSION pg_textsearch
     DROP FUNCTION bm25_real.bm25_get_current_score(internal);
 DROP FUNCTION bm25_real.bm25_get_current_score(internal);
