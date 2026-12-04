@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796367489895,
+  "lastUpdate": 1796367494761,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -373847,6 +373847,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "paradedb_cranfield_concurrent - Concurrent Insert Time",
             "value": 217.012307,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "khan",
+            "username": "aikhanjum",
+            "email": "ajumashukurov@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "cd215ad0e1941ca79cbf859bf35e686bcecf57ad",
+          "message": "fix: check the partial index predicate first in parallel builds (#641)\n\nFixes #593.\n\n## Problem\n\nThe parallel build worker in `src/access/build_parallel.c` called\n`FormIndexDatum()` on every heap row and only then checked the partial\nindex predicate. A partial expression index paid for its expression on\nrows it would never index. Build time grew with the table instead of\nwith the indexed rows, and an expression that is only valid for the\nindexed rows could fail the build.\n\nThe serial build never had this problem. `table_index_build_scan()` goes\nthrough `heapam_index_build_range_scan()`, which checks the predicate\nbefore it calls `FormIndexDatum()`.\n\n## Change\n\nCheck the predicate first in the worker's scan loop, in the same order\nas the serial build. Rows outside the index skip the expression. The\nindexed documents are the same, and nothing changes in the serial path\nor on disk.\n\n## Tests\n\nNew regression test `parallel_build_partial_expr`. It builds a partial\nindex on an IMMUTABLE expression that raises for any row outside the\npredicate, over 200,000 rows with 200 inside the predicate. The serial\nbuild and the parallel build both index the same 200 rows. Like\n`parallel_build_hot_root`, the expected output includes `launched 2 of 2\nrequested workers`, so a run that falls back to the serial path fails\ninstead of passing.\n\n| Check | main | this branch |\n|---|---|---|\n| `parallel_build_partial_expr` | fails, a worker raises `index\nexpression evaluated for tenant 2` | passes |\n| `make installcheck` | | 88 of 88 pass |\n| `make format-check` | | passes |\n| Repro from #593, serial build | 150 ms | 172 ms |\n| Repro from #593, parallel build with 2 workers | 26,988 ms | 176 ms |\n\nThe timings come from the reporter's script in #593, run on macOS arm64\nwith PostgreSQL 18.7, with a `VACUUM` and `CHECKPOINT` after the load so\nboth builds start from the same state. Both builds index 200 documents\non both branches.\n\n## Validation\n\nPostgreSQL 18.7 (Homebrew) on macOS arm64, Apple clang, a scratch\ncluster with `shared_preload_libraries = 'pg_textsearch'` and the\nsettings CI uses.\n\n```\nmake PG_CFLAGS=\"-Werror -Wno-error=unused-parameter\"   # builds clean\nmake install\nmake installcheck                                      # All 88 tests passed\nmake installcheck REGRESS=parallel_build_partial_expr  # without the fix: 1 of 1 tests failed\nmake format-check                                      # clang-format 21.1.8, check passed\n```\n\nTwo `installcheck` prerequisites needed help on macOS.\n`test-segment-io-limits` needs `CPATH=/opt/homebrew/opt/gettext/include`\nto find `libintl.h` with Homebrew's NLS build.\n`test-build-memory-benchmark` was skipped with `make -o\ntest-build-memory-benchmark` because one of its cases needs Linux\n`/proc`. It fails the same way on an untouched `main` checkout. The\nother prerequisites passed.\n\n## Not verified\n\n- PostgreSQL 17 and 19. Only 18.7 ran locally.\n- Linux and MSVC builds, the sanitizer jobs, and the injection-point\nsuites.\n- The shell suites (`make test-shell`, replication, recovery). The\nchange does not touch storage, WAL, the memtable cache, compaction or\nreclaim.\n- The TimescaleDB hypertable cases that CI runs on 17 and 18.\nTimescaleDB was not installed locally.\n\nAI assistance (Claude Code) was used to investigate the issue, write the\nfix and tests, and run the validation.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-authored-by: Aikhan Jumashukurov <117706338+aikhanj@users.noreply.github.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>\nCo-authored-by: Todd J. Green <tjgreen@gmail.com>",
+          "timestamp": "2026-12-04T00:11:51Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/cd215ad0e1941ca79cbf859bf35e686bcecf57ad"
+        },
+        "date": 1796367494051,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb_cranfield_concurrent - Index Build Time",
+            "value": 3.518,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_cranfield_concurrent - Concurrent Insert Time",
+            "value": 336.739607,
             "unit": "ms"
           }
         ]
