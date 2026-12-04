@@ -269,10 +269,9 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				ObjectIdGetDatum(schema_oid));
 
 		/*
-		 * Until ALTER EXTENSION UPDATE adds the internal overload, pass the
-		 * same argument to the legacy no-argument stub. Both share one C
-		 * function, which dispatches on PG_NARGS(), so score reuse survives
-		 * a binary-only upgrade. SQL cannot form this call.
+		 * Until ALTER EXTENSION UPDATE adds the internal overload, the
+		 * planner can pass this argument to the legacy no-argument function
+		 * OID. Direct SQL calls have no arguments and are rejected by C.
 		 */
 		if (!OidIsValid(cache->score_stub_func_oid))
 			cache->score_stub_func_oid = GetSysCacheOid3(

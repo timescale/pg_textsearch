@@ -592,9 +592,12 @@ ORDER BY score LIMIT 5;
 (2 rows)
 
 -- The single-term fast path must retain the query term's frequency.
-SELECT round(bm25_get_current_score()::numeric, 6) AS repeated_index_score
-FROM bmw_repeat
-ORDER BY content <@> 'cat cat'::bm25query LIMIT 1;
+SELECT round(score::numeric, 6) AS repeated_index_score
+FROM (
+    SELECT content <@> 'cat cat'::bm25query AS score
+    FROM bmw_repeat
+    ORDER BY score LIMIT 1
+) AS ranked;
  repeated_index_score 
 ----------------------
             -1.438620

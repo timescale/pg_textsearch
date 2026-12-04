@@ -85,8 +85,7 @@ struct IndexBuildResult;
  * Shared utility functions
  */
 
-/* Cached score for ORDER BY optimization */
-float8 tp_get_cached_score(void);
+/* Scan-local score for ORDER BY optimization */
 float8 tp_get_scan_score(FunctionCallInfo fcinfo);
 
 /*

@@ -107,9 +107,19 @@ SELECT id, content <@> 'needle' AS score
 FROM rls_projected ORDER BY score LIMIT 1;
 SELECT id, tags <@> to_bm25query('needle', 'rls_projected_tags_idx') AS score
 FROM rls_projected ORDER BY score LIMIT 1;
-SELECT id, bm25_get_current_score() AS score
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
 FROM rls_projected
 ORDER BY content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
+DO $$
+BEGIN
+    PERFORM bm25_get_current_score();
+    RAISE EXCEPTION 'direct score accessor unexpectedly succeeded';
+EXCEPTION WHEN insufficient_privilege THEN
+    IF SQLERRM <> 'bm25_get_current_score() is planner-only' THEN
+        RAISE;
+    END IF;
+END
+$$;
 RESET ROLE;
 ALTER POLICY rls_projected_policy ON rls_projected
     USING (id::text = current_setting('rls_test.visible_id'));

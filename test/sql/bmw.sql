@@ -460,9 +460,12 @@ FROM bmw_repeat
 ORDER BY score LIMIT 5;
 
 -- The single-term fast path must retain the query term's frequency.
-SELECT round(bm25_get_current_score()::numeric, 6) AS repeated_index_score
-FROM bmw_repeat
-ORDER BY content <@> 'cat cat'::bm25query LIMIT 1;
+SELECT round(score::numeric, 6) AS repeated_index_score
+FROM (
+    SELECT content <@> 'cat cat'::bm25query AS score
+    FROM bmw_repeat
+    ORDER BY score LIMIT 1
+) AS ranked;
 
 -- Plain correlated lookups must not disable index-score reuse (#636).
 CREATE TABLE bmw_score_parents (
