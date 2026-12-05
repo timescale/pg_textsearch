@@ -1,6 +1,6 @@
 EXTENSION = pg_textsearch
 EXTVERSION = $(shell awk -F"'" '/default_version/ {print $$2}' pg_textsearch.control)
-DATA = sql/pg_textsearch--1.6.0.sql \
+DATA = sql/pg_textsearch--1.6.1.sql \
        sql/pg_textsearch--0.0.1--0.0.2.sql \
        sql/pg_textsearch--0.0.2--0.0.3.sql \
        sql/pg_textsearch--0.0.3--0.0.4.sql \
@@ -23,7 +23,8 @@ DATA = sql/pg_textsearch--1.6.0.sql \
        sql/pg_textsearch--1.3.1--1.4.0.sql \
        sql/pg_textsearch--1.4.0--1.5.0.sql \
        sql/pg_textsearch--1.5.0--1.5.1.sql \
-       sql/pg_textsearch--1.5.1--1.6.0.sql
+       sql/pg_textsearch--1.5.1--1.6.0.sql \
+       sql/pg_textsearch--1.6.0--1.6.1.sql
 
 # Source files organized by directory
 OBJS = \
@@ -101,7 +102,8 @@ REGRESS = preload abort aerodocs basic binary_io bmw bmw_long_documents bmw_skip
 INJECTION_REGRESS = scoring_injection merge_injection compaction_injection \
 	compaction_error_injection cache_error_injection \
 	force_merge_injection segment_reclaim_injection tombstone_bounds_injection \
-	vacuum_rebuild_injection query_hint_roundtrip memtable_stale_tail_injection
+	vacuum_rebuild_injection query_hint_roundtrip memtable_stale_tail_injection \
+	standalone_reclaim_injection
 REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
