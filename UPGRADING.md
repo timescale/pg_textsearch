@@ -160,5 +160,7 @@ the partition-aware scoring functions for `text` and `text[]`.
 
 ### v1.6.1
 
-No additional index-format changes from v1.6.0. Upgrading from v1.6.0 does
-not require rebuilding indexes.
+After restarting with the new library, run
+`ALTER EXTENSION pg_textsearch UPDATE TO '1.6.1';` in each database to
+install the function the planner uses to read an ordered scan's BM25 score.
+There is no index-format change from v1.6.0; no `REINDEX` is required.
