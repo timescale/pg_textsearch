@@ -194,6 +194,22 @@ heap_beats_root(
 }
 
 /*
+ * True when a segment document whose doc_id is above last_doc_id cannot
+ * enter a full heap by tying the root's score. Mirrors heap_beats_root for
+ * a segment candidate: a tie never evicts a memtable root, and evicts a
+ * segment root only with a lower doc_id.
+ */
+static inline bool
+heap_ties_lose_after(TpTopKHeap *heap, bool seen, uint32 last_doc_id)
+{
+	if (heap->size < heap->capacity)
+		return false;
+	if (ItemPointerIsValid(&heap->ctids[0]))
+		return true;
+	return seen && last_doc_id >= heap->doc_ids[0];
+}
+
+/*
  * Add a memtable result to the top-k heap.
  * CTID is known immediately for memtable entries.
  */
@@ -489,6 +505,8 @@ score_segment_single_term_bmw(
 	TpDictEntry				*dict_entry;
 	uint32					 block_count;
 	float4					*block_max_scores;
+	uint32					 last_doc_id		= 0;
+	bool					 doc_seen			= false;
 	uint32					*block_last_doc_ids = NULL;
 	uint32					 i;
 	bool drive_candidates = filter != NULL && filter->segment_next != NULL;
@@ -537,8 +555,14 @@ score_segment_single_term_bmw(
 
 		CHECK_FOR_INTERRUPTS();
 
-		/* Skip block if it can't beat threshold */
-		if (block_max < threshold)
+		/*
+		 * Skip block if it can't beat threshold. Postings ascend by doc_id,
+		 * so a block that can only tie the threshold is skipped too once
+		 * every document in it would lose the tie to the root.
+		 */
+		if (block_max < threshold ||
+			(block_max == threshold &&
+			 heap_ties_lose_after(heap, doc_seen, last_doc_id)))
 		{
 			if (stats)
 				stats->blocks_skipped++;
@@ -630,6 +654,9 @@ score_segment_single_term_bmw(
 					stats->seeks_performed++;
 				}
 			}
+
+			last_doc_id = posting->doc_id;
+			doc_seen	= true;
 
 			/* Skip dead docs */
 			if (!tp_segment_is_alive(reader, posting->doc_id))
