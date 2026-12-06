@@ -101,6 +101,14 @@ FROM (
     LIMIT 50
 ) top;
 
+-- LIMIT 1: after the first segment the root has doc_id 0, which no tie in
+-- a later segment can beat. The skip index shows that before any block of
+-- the later segments is loaded, so only the first segment's first block is
+-- read.
+SELECT id FROM bmw_tie_multi
+ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+LIMIT 1;
+
 RESET pg_textsearch.log_bmw_stats;
 SET client_min_messages = warning;
 RESET log_statement;
@@ -128,6 +136,64 @@ RESET pg_textsearch.log_bmw_stats;
 SET client_min_messages = warning;
 RESET log_statement;
 
+-- ============================================================
+-- Two segments whose rows interleave in the heap
+-- ============================================================
+
+-- The first segment's rows are deleted in alternating runs of 100 and
+-- vacuumed, so the second segment's rows refill the freed space and share
+-- heap pages with the first segment's survivors. Each segment numbers its
+-- own documents from 0, so heap order and doc_id order disagree across
+-- segments. The ids below are the ones an unskipped scan returns.
+CREATE TABLE bmw_tie_interleaved (id int PRIMARY KEY, content text);
+CREATE INDEX bmw_tie_interleaved_idx ON bmw_tie_interleaved
+    USING bm25 (content) WITH (text_config = 'simple', compaction = 'manual');
+
+INSERT INTO bmw_tie_interleaved
+SELECT i, 'alpha bravo charlie' FROM generate_series(1, 2000) i;
+SELECT bm25_spill_index('bmw_tie_interleaved_idx') > 0 AS spilled;
+DELETE FROM bmw_tie_interleaved WHERE (id / 100) % 2 = 0;
+VACUUM bmw_tie_interleaved;
+INSERT INTO bmw_tie_interleaved
+SELECT i, 'alpha bravo charlie' FROM generate_series(2001, 3000) i;
+SELECT bm25_spill_index('bmw_tie_interleaved_idx') > 0 AS spilled;
+SELECT bm25_level_counts('bmw_tie_interleaved_idx'::regclass);
+
+-- Heap pages that hold rows of both segments.
+SELECT count(*) > 0 AS interleaved
+FROM (
+    SELECT (ctid::text::point)[0] AS page
+    FROM bmw_tie_interleaved
+    GROUP BY 1
+    HAVING bool_or(id <= 2000) AND bool_or(id > 2000)
+) p;
+
+SET log_statement = none;
+SET client_min_messages = log;
+SET pg_textsearch.log_bmw_stats = on;
+
+SELECT array_agg(id ORDER BY ord) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_interleaved
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_interleaved_idx')
+        LIMIT 10
+    ) top
+) r;
+
+SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids
+FROM (
+    SELECT id FROM bmw_tie_interleaved
+    ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_interleaved_idx')
+    LIMIT 50
+) top;
+
+RESET pg_textsearch.log_bmw_stats;
+SET client_min_messages = warning;
+RESET log_statement;
+
 DROP TABLE bmw_tie_one;
 DROP TABLE bmw_tie_multi;
+DROP TABLE bmw_tie_interleaved;
 DROP EXTENSION pg_textsearch CASCADE;
