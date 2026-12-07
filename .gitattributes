@@ -1,2 +1,0 @@
-# Regression-output patches preserve psql's trailing alignment spaces.
-test/scripts/binary_upgrade/*.patch -whitespace

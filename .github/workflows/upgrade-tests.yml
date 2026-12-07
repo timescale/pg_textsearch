@@ -13,7 +13,6 @@ on:
       - 'src/**'
       - 'Makefile'
       - 'test/scripts/binary_upgrade.sh'
-      - 'test/scripts/binary_upgrade/**'
       - 'test/scripts/upgrade_matrix.sh'
       - 'test/scripts/upgrade_verify.sh'
       - 'pg_textsearch.control'
@@ -27,14 +26,15 @@ on:
 
 jobs:
   test-binary-only-upgrades:
-    # Catalog compatibility is independent of old on-disk index formats,
-    # which are covered by test-upgrades and upgrade-matrix below.
+    # Run released suites unchanged. Older releases require test rewrites
+    # for intentional behavior changes; start with 1.6.1 and extend forward.
+    # Old on-disk index formats are covered by the upgrade jobs below.
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         pg_version: [17, 18]
-        old_version: ['1.4.0', '1.5.0', '1.5.1', '1.6.0', '1.6.1']
+        old_version: ['1.6.1']
 
     steps:
     - name: Checkout current code

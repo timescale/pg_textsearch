@@ -9,7 +9,6 @@
 # Results and server logs are kept in OUTPUT_DIR (default: ./binary-upgrade).
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OLD_SOURCE="$(cd "${1:?usage: $0 /path/to/old/source}" && pwd)"
 PG_CONFIG="${PG_CONFIG:-pg_config}"
 export PATH="$("$PG_CONFIG" --bindir):$PATH"
@@ -86,23 +85,6 @@ if [ "$(grep -Fc "$guard" "$WORK_DIR/old.sql")" -ne 1 ]; then
 fi
 sed -i "s/$guard/IF lib_ver OPERATOR(pg_catalog.<>) '$CURRENT_VERSION' THEN/" \
   "$WORK_DIR/old.sql"
-
-# Float precision and debug score logging changed after 1.5.1. The release
-# patches also cover changed plans, empty-doc accounting and physical page
-# numbers. Prepared-plan assertions accept the new scan-token stub; 1.6.0
-# uses the public scoring operator instead of calling that internal stub.
-# Never regenerate expected output or ignore a failing test at runtime.
-patches=("$SCRIPT_DIR/binary_upgrade/$OLD_VERSION.patch")
-case "$OLD_VERSION" in
-  1.4.0|1.5.0|1.5.1)
-    patches=("$SCRIPT_DIR/binary_upgrade/pre-1.6.patch" "${patches[@]}")
-    ;;
-esac
-for patch_file in "${patches[@]}"; do
-  if [ -f "$patch_file" ]; then
-    patch --batch --fuzz=0 -p1 -d "$OUTPUT_DIR" < "$patch_file"
-  fi
-done
 
 "${INSTALL[@]}" install -m 644 "$OLD_SOURCE/pg_textsearch.control" \
   "$EXT_DIR/pg_textsearch.control"
