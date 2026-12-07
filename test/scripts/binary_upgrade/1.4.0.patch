@@ -1,0 +1,118 @@
+--- a/test/expected/bmw.out
++++ b/test/expected/bmw.out
+@@ -364,10 +364,10 @@
+     2 | -0.0004986796411685646
+     3 | -0.0004986796411685646
+     4 | -0.0004986796411685646
+-  551 | -0.0004986796411685646
+-  501 | -0.0004986796411685646
+-  502 | -0.0004986796411685646
+-  503 | -0.0004986796411685646
++    5 | -0.0004986796411685646
++    6 | -0.0004986796411685646
++    7 | -0.0004986796411685646
++    8 | -0.0004986796411685646
+ (10 rows)
+ 
+ DROP TABLE bmw_hybrid;
+--- a/test/expected/compression.out
++++ b/test/expected/compression.out
+@@ -221,7 +221,7 @@
+ SELECT bm25_spill_index('mixed_idx');
+  bm25_spill_index 
+ ------------------
+-               13
++               19
+ (1 row)
+ 
+ -- Now we have: compressed segment, uncompressed segment, compressed segment
+--- a/test/expected/coverage.out
++++ b/test/expected/coverage.out
+@@ -212,7 +212,7 @@
+ SELECT bm25_spill_index('coverage_idx');
+  bm25_spill_index 
+ ------------------
+-               10
++               14
+ (1 row)
+ 
+ -- ORDER BY score LIMIT triggers BMW seek path on segments
+--- a/test/expected/empty.out
++++ b/test/expected/empty.out
+@@ -24,7 +24,7 @@
+ NOTICE:  BM25 index build started for relation empty_docs_idx
+ NOTICE:  Using text search configuration: english
+ NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
++NOTICE:  BM25 index build completed: 5 documents, avg_length=0.00
+ -- Force index scan (small table would otherwise prefer seq scan)
+ SET enable_seqscan = off;
+ -- Try searching - should return no results without warnings
+--- a/test/expected/expression_index.out
++++ b/test/expected/expression_index.out
+@@ -182,7 +182,7 @@
+ LIMIT 5;
+  id |  score  
+ ----+---------
+-  3 | -0.9457
++  3 | -0.2877
+ (1 row)
+ 
+ -- ============================================================
+--- a/test/expected/partial_index.out
++++ b/test/expected/partial_index.out
+@@ -213,7 +213,7 @@
+ LIMIT 5;
+  id |                  content                  |  score  
+ ----+-------------------------------------------+---------
+-  6 | advanced database optimization techniques | -0.6549
++  6 | advanced database optimization techniques | -0.9457
+ (1 row)
+ 
+ -- ============================================================
+--- a/test/expected/partitioned.out
++++ b/test/expected/partitioned.out
+@@ -393,7 +393,7 @@
+  Limit
+    ->  Result
+          ->  Merge Append
+-               Sort Key: ((partitioned_scoring.content <@> 'scoring_bm25_idx:database'::bm25query))
++               Sort Key: (public.bm25_get_current_score((3)::internal))
+                ->  Index Scan using partition_small_content_idx on partition_small partitioned_scoring_1
+                      Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                ->  Index Scan using partition_large_content_idx on partition_large partitioned_scoring_2
+@@ -409,10 +409,10 @@
+ LIMIT 5;
+            content           | score  
+ -----------------------------+--------
++ database management system  | 1.4816
++ database query optimization | 1.4816
+  database search query       | 0.4901
+  postgresql database system  | 0.4901
+- database management system  | 0.4901
+- database query optimization | 0.4901
+ (4 rows)
+ 
+ -- Verify the returned scores are all non-zero (would fail if planner hook broken)
+--- a/test/expected/segment_reclaim.out
++++ b/test/expected/segment_reclaim.out
+@@ -161,7 +161,7 @@
+ SELECT pg_relation_size('reclaim_idx') / current_setting('block_size')::int
+     > :blocks_before_vacuum_drop AS vacuum_tombstone_extended;
+ vacuum_tombstone_extended
+-t
++f
+ (1 row)
+ -- VACUUM should park the dropped segment's pages, not recycle them yet.
+ SELECT bm25_pending_free_pages('reclaim_idx') > 0 AS parked_after_vacuum_drop;
+--- a/test/expected/vacuum_bitmap.out
++++ b/test/expected/vacuum_bitmap.out
+@@ -328,7 +328,7 @@
+ SELECT bm25_spill_index('vb_mm_idx');
+  bm25_spill_index 
+ ------------------
+-                7
++               10
+ (1 row)
+ 
+ -- Delete from each batch

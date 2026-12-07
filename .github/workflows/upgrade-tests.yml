@@ -10,8 +10,10 @@ on:
   pull_request:
     paths:
       - 'sql/**'
-      - 'src/segment/**'
-      - 'src/index/**'
+      - 'src/**'
+      - 'Makefile'
+      - 'test/scripts/binary_upgrade.sh'
+      - 'test/scripts/binary_upgrade/**'
       - 'test/scripts/upgrade_matrix.sh'
       - 'test/scripts/upgrade_verify.sh'
       - 'pg_textsearch.control'
@@ -24,6 +26,58 @@ on:
     - cron: '0 2 * * 0'
 
 jobs:
+  test-binary-only-upgrades:
+    # Catalog compatibility is independent of old on-disk index formats,
+    # which are covered by test-upgrades and upgrade-matrix below.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg_version: [17, 18]
+        old_version: ['1.4.0', '1.5.0', '1.5.1', '1.6.0', '1.6.1']
+
+    steps:
+    - name: Checkout current code
+      uses: actions/checkout@v4
+
+    - name: Checkout released tests and SQL catalog
+      uses: actions/checkout@v4
+      with:
+        ref: v${{ matrix.old_version }}
+        path: old-release
+
+    - name: Install PostgreSQL ${{ matrix.pg_version }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y wget ca-certificates gnupg
+        sudo sh -c 'echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+        wget --quiet --tries=5 --waitretry=5 --retry-on-http-error=429,500,502,503,504 -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo gpg --dearmor --yes -o /usr/share/keyrings/postgresql-archive-keyring.gpg
+        sudo apt-get update
+        sudo apt-get install -y postgresql-${{ matrix.pg_version }} postgresql-server-dev-${{ matrix.pg_version }}
+        sudo systemctl stop postgresql
+
+    - name: Build and install current binary
+      run: |
+        export PATH=/usr/lib/postgresql/${{ matrix.pg_version }}/bin:$PATH
+        make -j2
+        sudo env "PATH=$PATH" make install
+
+    - name: Run released suite without ALTER EXTENSION UPDATE
+      timeout-minutes: 15
+      env:
+        PG_CONFIG: /usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config
+      run: bash test/scripts/binary_upgrade.sh old-release
+
+    - name: Upload regression results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: binary-upgrade-pg${{ matrix.pg_version }}-${{ matrix.old_version }}
+        path: |
+          binary-upgrade/test/regression.*
+          binary-upgrade/test/results/
+          binary-upgrade/*.log
+
   test-upgrades:
     # Released extension versions predate PostgreSQL 19 compatibility.
     runs-on: ubuntu-latest
