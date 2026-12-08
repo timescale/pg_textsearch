@@ -13,6 +13,7 @@ on:
       - 'src/**'
       - 'Makefile'
       - 'test/scripts/binary_upgrade.sh'
+      - 'test/scripts/binary_upgrade_cleanup_test.sh'
       - 'test/scripts/binary_upgrade/**'
       - 'test/scripts/upgrade_matrix.sh'
       - 'test/scripts/upgrade_verify.sh'

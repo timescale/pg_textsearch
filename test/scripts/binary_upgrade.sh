@@ -53,6 +53,7 @@ fi
 
 cleanup() {
   local status=$?
+  trap '' INT TERM
   trap - EXIT
   if [ -f "$WORK_DIR/data/postmaster.pid" ]; then
     if ! pg_ctl -D "$WORK_DIR/data" stop -m immediate -w; then
