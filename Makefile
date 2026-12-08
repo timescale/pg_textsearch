@@ -152,7 +152,7 @@ endif
 test: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup
 	@echo "Running SQL regression tests..."
 	@$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS)
 
@@ -189,6 +189,9 @@ test-filtered-seed-benchmark:
 test-build-memory-benchmark:
 	@python3 test/scripts/build_memory_benchmark_test.py
 
+test-binary-upgrade-cleanup:
+	@bash test/scripts/binary_upgrade_cleanup_test.sh
+
 # No server required: shared replication transport and cleanup contract.
 test-replication-transport:
 	@bash test/scripts/replication_transport_test.sh
@@ -199,11 +202,12 @@ test-durable:
 
 installcheck: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
-	test-filtered-seed-benchmark test-build-memory-benchmark
+	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-binary-upgrade-cleanup
 test-local: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup
 
 # Custom local test target with dedicated PostgreSQL instance
 test-local: install
@@ -532,6 +536,7 @@ help:
 	test test-segment-io-limits test-compression \
 	test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-binary-upgrade-cleanup \
 	test-replication-transport \
 	test-durable \
 	test-injection-sql test-injection-shell install-test-injection \
