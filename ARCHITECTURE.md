@@ -43,6 +43,18 @@ rereading the metapage returns that same stale tail, the index is corrupt:
 extension publishes the old tail's link and the new tail pointer atomically.
 The write raises an index-corruption error with a `REINDEX` hint rather than
 spinning while holding the per-index lock.
+pg_textsearch has no custom WAL resource manager. The on-disk chain is
+authoritative through crash recovery and physical replication. Multi-field
+indexes add no record type of their own: field descriptors, per-field
+statistics, field-qualified postings, and field-major fieldnorms all ride
+these same two mechanisms.
+
+A lazy `VACUUM` does not assign a transaction ID, so PostgreSQL commits it
+asynchronously and does not flush the WAL its index cleanup wrote. A crash
+immediately afterwards can therefore rewind the index to its pre-VACUUM
+shape, undoing alive-bit updates and any VACUUM-triggered spill. That is
+safe, because dead entries are filtered at the heap and a later VACUUM
+repeats the work; it is not a durability guarantee to depend on.
 
 Queries compose postings from the memtable and all published segments. Each
 live heap TID occurs in at most one published segment. Segment-local numeric
@@ -138,6 +150,239 @@ No LWLock is held between rows or cursor fetches; the executor's heap
 snapshot protects retired pages from
 reclaim. Executor memory-context cleanup releases the captured generations,
 including on errors and nested execution.
+## Multi-Field Indexes
+
+A bm25 index may cover several index keys. Durable field identity is the
+zero-based index key ordinal, capped by PostgreSQL's `INDEX_MAX_KEYS`. Field
+identifiers are stored as `uint16`.
+
+Each key carries its own analyzer, configured through the native
+operator-class option `text_config`. The index-level `WITH (text_config = ...)`
+supplies the default for keys that do not override it:
+
+```sql
+CREATE INDEX docs_idx ON docs USING bm25 (
+    title,                                        -- inherits 'english'
+    body  text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english');
+```
+
+Resolving opclass options requires the access method's `amoptsprocnum`
+support function, which the install script registers inside
+`CREATE OPERATOR CLASS` and the upgrade script registers with
+`ALTER OPERATOR FAMILY ... ADD FUNCTION 10`. Field descriptors are written
+into the v10 metapage when the index is built. `ALTER INDEX ... SET
+(text_config = ...)` does not rewrite them, so changing a key's analyzer means
+rebuilding the index.
+
+One heap row is one CTID and one document, regardless of how many keys it
+populates. A row whose indexed keys are all NULL, empty, or stopword-only
+stays in the document universe.
+
+On a multi-key index, length statistics are per field and sparse: a key
+counts a document only when that key emitted at least one term, so average
+document length is field-scoped. A one-key index instead normalizes with the
+dense scalar totals earlier releases used, counting every indexed document,
+including empty and stopword-only ones, so legacy and `bm25_field(1, ...)`
+queries on it score exactly as before, whether it was built, rebuilt, or
+spilled on this version. The index-wide document count still drives IDF.
+Legacy v9 indexes are normalized on read into a single synthetic field zero
+with dense semantics, which keeps their scores unchanged.
+
+Only quantized fieldnorms are persisted, as one field-major matrix per
+document map; raw per-field token counts are not retained. After `VACUUM`
+marks documents dead, per-field counters are stale in the same way the scalar
+counters are, until the next merge or compaction corrects them.
+
+`text` and `text[]` keys are supported, including a mix of the two in one
+index.
+
+### Query surface today
+
+Multi-field storage and multi-field ranked query syntax are both complete.
+
+Ranked queries use the `bm25_query` constructor:
+
+```sql
+SELECT id, title <@> bm25_query('docs_idx',
+                              bm25_field(1, 'postgres tuning', 2.0),
+                              bm25_field(2, 'vacuum')) AS score
+FROM docs
+ORDER BY title <@> bm25_query('docs_idx',
+                              bm25_field(1, 'postgres tuning', 2.0),
+                              bm25_field(2, 'vacuum'))
+LIMIT 10;
+```
+
+Repeat the identical ranking expression in `SELECT` and `ORDER BY` to project
+the ranked scan's negative score. The planner replaces safe matching score
+expressions with an executor-owned accessor. `bm25_get_current_score()` is
+planner-only, not a directly callable SQL API. Expressions that cannot safely
+reuse the scan score are evaluated standalone (see below).
+
+Text output uses a versioned envelope:
+`pg_textsearch.query.v2:<index>:<literal payload>` for legacy values and
+`pg_textsearch.query.v3:<index>:{<position>:<weight>:<text>;...}` for typed
+values. An empty index component means indexless; otherwise it is a quoted,
+schema-qualified SQL identifier, or `[oid=N]` once the index has been
+dropped. The separator is outside identifier quotes, including doubled
+quotes. Typed clause text escapes `;` and `\`; legacy payloads are preserved
+verbatim.
+
+The fixed three-component prefixes cannot resolve an index in the old
+parser, so these envelopes occupy no previously successful legacy input.
+Unmarked input retains the old first-colon delimiter and literal payload
+semantics, including leading backslashes and typed-looking brace text.
+Marked input validates strictly, with no error-to-legacy fallback.
+Constructors and binary I/O keep their earlier layouts for legacy values, but
+the text output of every value changes, legacy values included: earlier
+releases printed `<unqualified index>:<text>` or the bare text. The envelope
+makes casts, COPY and pg_dump restore independent of search path and
+identifier punctuation; earlier releases cannot parse it (see
+[UPGRADING.md](UPGRADING.md)).
+
+The ranking contract:
+
+- `bm25_query(index_name, clause, ...)` takes a mandatory index name and one or
+  more `bm25_field` clauses. The named index must be a BM25 index built on the
+  column the query is anchored to; a mismatch is an error;
+- `bm25_field(position, query_text [, weight])` uses *one-based* key positions
+  matching the `CREATE INDEX` column order, from `1` to the index's key count.
+  The durable format stores zero-based field ids; the translation happens at
+  construction;
+- each clause is analyzed with *its own key's* `text_config`, so a query against
+  an `english` title and a `simple` body produces the lexemes each key was
+  indexed with;
+- `weight` defaults to `1.0` and must be finite and nonnegative. Per-clause
+  scores are multiplied by it and summed into one `float8` score per document.
+  A weight of another type is cast to `double precision` inside the
+  constructor, which is `IMMUTABLE PARALLEL SAFE`, so that hidden cast must
+  be immutable and parallel safe too (every built-in numeric, text and
+  `jsonb` cast is). Any other cast is refused rather than run where the
+  planner cannot see it; write it as `weight::double precision`, which the
+  planner evaluates according to the cast's own volatility;
+- the `ORDER BY` left operand must be the index's *first* key. Anchoring on a
+  later indexed column is an error rather than a silent wrong answer, because
+  the access method is only asked for one ordering. A ranked query anchored on
+  a column of a table that is neither the index's table nor an inheritance
+  relative of it is likewise an error (`index ... is not on column ...`);
+- the ranking does not depend on the plan or on where the query value comes
+  from. For a constant, a custom- or generic-plan parameter, a `LATERAL` value
+  or a table column, every plan shape (ordered index scan, heap scan and sort,
+  a projection or `WHERE` threshold that also evaluates the score, `GROUP BY`,
+  aggregates, `DISTINCT`, `FOR UPDATE`, an ordered `UPDATE` or `DELETE`
+  subquery, and inheritance children) either raises the same error or returns
+  the ordered index scan's scores, in its order apart from ties, for the
+  scan's candidates. Without a Boolean filter in the scan, the candidates are
+  the rows that hit a posting of an analyzed ranked term; hits of a
+  zero-weight clause, or of a positive weight that underflows, stay
+  candidates at score 0. When a `key @@ tsquery` filter is answered inside
+  the ordered scan, the candidates are the ranked hits the filter accepts plus
+  every filter-accepted row with no ranked hit, at score 0, so a ranked query
+  whose terms are all stopwords returns only such rows. The filter is
+  answered inside the ordered scan only when the ranked query value is a
+  constant; with a parameter, `LATERAL` or column value the planner does
+  not use the ordered index scan and sorts the scored rows instead. A heap
+  plan scores every row it reaches and gives a non-candidate 0, so it can
+  return more rows than the index scan when fewer than `LIMIT` candidates
+  exist; a stopword-only query without a filter returns no rows from the
+  index scan but 0-score rows from a heap plan. Untyped queries have always
+  behaved this way. Only the index scan breaks equal scores by CTID; a heap
+  plan's order among equal scores is unspecified. That includes 0-score
+  candidates and 0-score non-candidates, so a non-matching row can precede a
+  zero-weight hit and a `LIMIT` that falls inside a tie can keep different
+  rows. The planner checks constant values. A
+  run-time value carries a descriptor of its anchor column, and the requested
+  key columns of that row, to the scorer, which checks it on its first call
+  exactly as the ordered index scan does, even when that row's operand is
+  NULL; an untyped value is checked there too when it orders the rows, and
+  otherwise keeps its NULL score. A plan that reaches no row never calls the
+  scorer, so a run-time value over an empty table is never checked;
+- the index treats a NULL key as an empty field. A typed clause that ranks
+  the first key therefore scores a row whose first key is NULL 0 in every
+  plan, as the index scan's Boolean candidates do, whatever the value's
+  source. A legacy untyped ranking, and any score that does not rank, keeps
+  SQL's NULL result for a NULL operand;
+- ranked scans emit `(score DESC, CTID ASC)`, expressed as ascending negated
+  scores so PostgreSQL's ASC ordering is the ranked ordering;
+- standalone (non-index-scan) evaluation supports a *single* clause, scored with
+  that clause's analyzer, statistics, postings and length normalization. A
+  typed clause is analyzed by the same routine on both paths, chunking text
+  over 256 KiB, and a `-0` weight is stored as `0`. Each term's score is
+  computed in `float4` exactly as the ordered scan computes it, widened,
+  multiplied by the clause weight and summed in query-term order, so for a
+  typed value a heap plan returns the index scan's scores bit for bit. That
+  assumes the compiler evaluates these operations as written: a build that
+  fuses multiply-add (for example GCC's default `-ffp-contract=fast` on
+  targets with FMA instructions) or keeps x87 extended precision can differ
+  in the last bit. Legacy untyped queries keep their earlier double-precision
+  term arithmetic, which can differ from the index scan in the low-order
+  bits. A multi-clause value evaluated
+  standalone raises `FEATURE_NOT_SUPPORTED`, because combining fields requires
+  the index.
+  A ranked multi-clause query can project a score only when the planner can
+  bind the identical target-list expression to the ordered scan. Under
+  `FOR UPDATE`, `FOR SHARE`, `UPDATE`, `DELETE` or `MERGE` the executor
+  re-evaluates the ordering score standalone, so a multi-clause `ORDER BY`
+  fails there even with a literal value;
+- when a single-clause query ranks a non-first field without the index (heap
+  scan and sort, grouping, row locks or an evaluated projection), the scorer
+  receives that field's column from the anchored row, not the first-key
+  anchor. A NULL requested field contributes zero. A binary-compatible
+  coercion of a key column, such as `varchar` to `text`, still names that
+  column. If a view or subquery hides the indexed row, or the anchor is an
+  expression rather than a column, ranking a non-first field fails with
+  `ranked BM25 fallback cannot bind the requested field` instead of scoring
+  the anchor as another field. Orderings of the first field, or of an untyped
+  value on an expression, score their supplied scalar;
+- only the query's own `ORDER BY` (including keys it reaches through
+  `GROUP BY` or `DISTINCT`) is a ranking. Any other use of a score, such as a
+  window `ORDER BY`, a `WHERE` filter in a query without that ordering, or a
+  plain projection, is operator evaluation: it scores the left operand's text
+  with the requested field's analyzer, statistics and weight. For a typed
+  later field anchored on the first key, that is the first key's text, not
+  the requested field's column, so the result can differ from the same
+  expression used as the query's `ORDER BY`;
+- the legacy `to_bm25query(text, index_name)` form remains supported and
+  resolves key ordinal zero. Untyped queries, including `text <@> text`, must
+  likewise be anchored on the first key; anchoring one on a later key is an
+  error rather than ranking the first key's postings, under the same
+  plan-independent checks. A left operand that is an expression rather than a
+  plain column is not checked;
+- an untyped score that is not an ordering keeps the single-column
+  behavior when its operand is a column the index does not cover: the first
+  key's statistics score that text. As before, a constant query on a bare
+  uncovered column raises `index ... is not on column ...`, while a run-time
+  query value, or a binary-compatible coercion such as `varchar` to `text`,
+  scores it. That inconsistency predates multi-field indexes and is kept for
+  compatibility. Every untyped *ordering* on an uncovered column is an error,
+  and so is any typed value on an uncovered column, whatever its source;
+- an inheritance child index used in place of the parent index must have the
+  parent's key columns in the same order; a child index that only shares the
+  first key column is an error, not a different field;
+- scoring authorizes only the fields a query requests, in every plan. Without
+  table-level `SELECT`, each requested field's columns need `SELECT`: a plain
+  key's column, the columns a key expression reads and, outside the ordered
+  scan, a partial index's predicate columns. A zero-weight clause still
+  requests its field. A key the query does not request is neither authorized
+  nor evaluated; a plan may pass its plain column to the scorer, which does
+  not read it, and never passes an expression key. A constant value's fields
+  are recorded in the query's column permissions and the ordered scan checks
+  a run-time value's fields, both under the scanned relation's identity (a
+  view owner's, for instance). Evaluation outside the ordered scan checks the
+  current role, so a `SECURITY DEFINER` function scores as its owner, but a
+  role that reads the table only through a view cannot score it through a
+  heap plan, as before multi-field indexes;
+- Boolean `key @@ tsquery` index scans are field-scoped: the scan binds the
+  scan key's ordinal, so each key is answered from its own postings and its
+  own `text_config`. If a key's analyzer differs from
+  `default_text_search_config`, the planner falls back to a sequential scan
+  rather than matching lexemes from the wrong analyzer.
+
+Cross-field Boolean `AND` still has no public syntax. The internal
+`bm25_test_*` scaffolds are revoked from `PUBLIC` and their grammar, signature,
+and existence may change in any release; they are the correctness oracle for
+the scorer, not an API. Do not build on them.
 
 ## Memtable Cache
 

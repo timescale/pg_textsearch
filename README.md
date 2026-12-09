@@ -8,6 +8,7 @@ Modern ranked text search for Postgres.
 
 - Simple syntax: `ORDER BY content <@> 'search terms'`
 - BM25 ranking with configurable `k1` and `b`
+- Typed multi-field queries with per-field analyzers and weights
 - PostgreSQL text search configurations
 - Expression, partial, and partitioned indexes
 - Fast top-k queries with Block-Max WAND
@@ -105,6 +106,8 @@ rank first.
 
 `<@>` can also score rows outside a BM25 index scan. This is standalone
 scoring; it still uses corpus statistics from the selected BM25 index.
+Typed multi-field queries have [additional limits](#multi-field-ranking):
+standalone evaluation supports only one field clause.
 
 The index is detected from the column. Specify it explicitly when needed:
 
@@ -117,6 +120,94 @@ LIMIT 5;
 Supported operations:
 - `text <@> 'query'` - Score text against a query (index auto-detected)
 - `text <@> bm25query` - Score text with explicit index specification
+
+### Multi-Field Ranking
+
+Index title and body separately rather than concatenating them:
+
+```sql
+CREATE TABLE articles (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    title text,
+    body text
+);
+CREATE INDEX articles_bm25 ON articles USING bm25 (
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english');
+
+SELECT id, title,
+       title <@> bm25_query(
+           'articles_bm25',
+           bm25_field(1, 'running', 2.0),
+           bm25_field(2, 'ERR-1042')
+       ) AS score
+FROM articles
+ORDER BY score
+LIMIT 10;
+```
+
+`bm25_field(position, query_text [, weight])` returns a typed `bm25field`;
+`bm25_query(index_name, clause, ...)` returns a typed `bm25query`. Positions
+are **one-based**, following index key order, not table column order.
+The index name is required and may be schema-qualified. Weight defaults to
+1.0; finite, nonnegative weights are accepted, including zero. A weight of a
+type whose cast to `double precision` is volatile, stable or not parallel
+safe must be cast explicitly, as `weight::double precision`.
+Each field uses its own analyzer and statistics. The result is the negative
+weighted sum of its clause scores, not BM25F over a combined field.
+
+The left operand of a ranking must be the index's **first key** (`title`
+above), even if the only clause is `bm25_field(2, ...)`. A later-key anchor
+or an index on a different column is an error. `ORDER BY score` is standard
+SQL alias resolution: it reuses the exact selected ranking expression.
+Repeating that same expression in `SELECT` and `ORDER BY` also works.
+Do not call the planner-only `bm25_get_current_score()` function directly.
+
+Keep application queries typed; no string-built query language is needed:
+
+```sql
+PREPARE article_search(bm25query) AS
+SELECT id FROM articles ORDER BY title <@> $1 LIMIT 10;
+
+EXECUTE article_search(bm25_query(
+    'articles_bm25', bm25_field(1, 'running', 2), bm25_field(2, 'ERR-1042')
+));
+```
+
+**Candidates and ties:** without a pushed-down Boolean filter, the ranked
+index scan returns the union of documents matching any analyzed clause
+term. A zero-weight clause still admits its matches at score zero; it does
+not disable that field. A stopword-only query with no matching term returns
+no index candidates. When a supported Boolean filter is evaluated inside
+the ordered scan, all filter-accepted rows are candidates, including rows
+with no ranked-term hit at score zero. Equal scores in the index scan are
+ordered by CTID, not by the application's ID.
+
+**Standalone and plan limits:** a multi-clause query requires an ordered
+BM25 index scan. If the plan instead evaluates it standalone (for example
+a heap scan and sort, an unbound score projection, or an unsupported
+Boolean-filter combination), it raises `FEATURE_NOT_SUPPORTED`; it does
+not silently rank only the first field. Multi-clause ordering under row
+locks (`FOR UPDATE`/`FOR SHARE`) or DML (`UPDATE`/`DELETE`/`MERGE`) is also
+unsupported. Use `EXPLAIN` to inspect the actual plan, including for small
+tables where PostgreSQL may prefer a sequential scan.
+
+A single-clause typed query can be evaluated standalone. In a ranking it
+uses the requested column of the anchored row; without the query's own
+`ORDER BY`, it scores the supplied left-hand text with the requested field's
+analyzer/statistics/weight instead. A heap plan can include non-candidate
+rows at score zero and does not guarantee CTID tie ordering; a standalone
+SQL NULL operand can yield NULL. Do not treat standalone evaluation as an
+interchangeable candidate filter, or use numeric BM25 score thresholds as
+a generic text-match predicate.
+
+Legacy `to_bm25query(text, index_name)` and implicit text queries still
+select the first key. Concatenation/array expression indexes remain useful
+for one combined field; they do not preserve independent field weights or
+analyzers. See the [full contract](ARCHITECTURE.md#multi-field-indexes),
+[upgrade requirements](UPGRADING.md#v170-in-development), and the
+[SQL gold fixture and optional benchmark](benchmarks/README.md).
 
 ### Boolean Filtering
 
@@ -154,11 +245,23 @@ ORDER BY content <@> 'postgres search'
 LIMIT 10;
 ```
 
-The ordered fast path requires constant queries whose Boolean predicate
-guarantees that every match contains a ranking term. Other forms, including
-generic plans with unknown query terms, use PostgreSQL filtering and sorting
-so that zero-score matches are retained. Phrase, prefix, and weight
-restrictions may require heap rechecks.
+For legacy single-field ranking, the ordered fast path requires constant
+queries whose Boolean predicate guarantees that every match contains a
+ranking term. Other forms can use PostgreSQL filtering and sorting.
+
+For typed ranking, the combined fast path supports one field-scoped,
+constant Boolean scan key with exact terms and a positive anchor. It can
+retain filter matches at score zero even when no ranking term matches.
+Pure-negative predicates, phrase/prefix/weight restrictions, nonconstant
+queries and analyzer mismatches can require a different plan. That fallback
+is valid for a single ranked clause, but **multi-clause standalone scoring
+is unsupported**, so a multi-clause query can error rather than use a heap
+sort. Check `EXPLAIN`; do not assume every `@@` plus ranked query can use
+the combined scan.
+
+There is no combined multi-key Boolean-AND scan or Boolean-filter argument
+to `bm25_query()`. Separate SQL predicates may be evaluated by PostgreSQL
+outside the index; they do not establish a fused cross-field filter.
 
 ### Verifying Index Usage
 

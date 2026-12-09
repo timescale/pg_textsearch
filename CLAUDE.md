@@ -176,6 +176,8 @@ make format-single FILE=path/to/file.c  # format specific file
 
 - `text <@> bm25query` - primary operator, works in index scans and standalone
 - `text <@> text` - implicit form, planner rewrites to `text <@> bm25query`
+- `bm25_query(index, bm25_field(pos, text [, weight]), ...)` - weighted
+  multi-field ranked query; see [Multi-Field Indexes](#multi-field-indexes)
 - Returns negative BM25 scores for Postgres ASC ordering
 - bm25query with index name required for WHERE clause queries
 
@@ -236,7 +238,83 @@ segment's `total_docs`, `total_tokens`, and per-term `doc_freq` are
 not updated. This means BM25 IDF calculations use slightly stale
 corpus statistics until the next segment merge/compaction, which
 corrects them. For small numbers of deletes this is negligible; mass
-deletion can affect ranking quality until the next merge.
+deletion can affect ranking quality until the next merge. Per-field
+statistics on a multi-field index are stale in exactly the same way.
+
+Lazy VACUUM also assigns no transaction ID, so PostgreSQL commits it
+asynchronously and does not flush the WAL its index cleanup wrote. A
+crash immediately afterwards can rewind the index to its pre-VACUUM
+shape. That is safe — dead entries are filtered at the heap and a
+later VACUUM repeats the work — but a test must not assume VACUUM's
+index maintenance is durable without a following synchronous commit.
+
+## Multi-Field Indexes
+
+A bm25 index can cover several keys, each with its own analyzer via the
+operator-class option `text_config`; the index-level `text_config`
+is the default for keys that do not override it. Durable field
+identity is the zero-based key ordinal.
+
+Storage is complete: v10 metapage field descriptors and per-field
+statistics, field-qualified dictionaries and postings, and field-major
+fieldnorms all survive DML, spill, merge, compaction, VACUUM, crash
+recovery, and physical replication.
+
+Ranked multi-field queries are public. `bm25_query(index_name,
+bm25_field(position, query_text [, weight]), ...)` takes a mandatory
+index name, which must be a BM25 index on the anchored column, and one
+or more clauses with **one-based** key positions from 1 to the index's
+key count (the durable format is zero-based; the constructor
+translates). Each clause is analyzed with its own key's `text_config`.
+Weights default to `1.0`, must be finite and nonnegative, and the
+weighted per-clause scores sum into one `float8` score per document.
+`bm25_field()` is `IMMUTABLE PARALLEL SAFE`, so the cast it applies to a
+non-`float8` weight must be too; any other cast is an error that asks
+for an explicit `weight::double precision`.
+
+The `ORDER BY` left operand must be the index's **first** key;
+anchoring on a later indexed column is an error, not a silent empty
+result. Ranked scans emit `(score DESC, CTID ASC)`. Standalone
+(non-index-scan) evaluation supports a single clause, scored with that
+clause's analyzer, statistics, postings and normalization and then
+multiplied by its weight; a multi-clause value evaluated standalone
+raises `FEATURE_NOT_SUPPORTED`. To project a ranked multi-clause score,
+repeat the identical `<@> bm25_query(...)` ranking expression in `SELECT`
+and `ORDER BY`; the planner binds it to the ordered scan's score.
+`bm25_get_current_score()` is planner-only, not a callable SQL API. The
+earlier
+limitation that ranked `<@>` only resolved key ordinal zero is gone;
+legacy `to_bm25query(text, index_name)` still resolves ordinal zero, so
+an untyped query anchored on a later key is an error. Ranking does not
+depend on the plan or the query value's source: constant, prepared,
+generic-plan, `LATERAL` and column values under index scans, heap
+sorts, projections, `WHERE`, `GROUP BY`/`DISTINCT`, `FOR UPDATE` and
+DML subqueries all return the index scan's scores, in its order apart
+from ties, for its candidates, or one consistent error. Candidates are
+the ranked-posting hits (zero-weight hits included, at score 0); a
+Boolean filter inside the scan adds every filter-accepted row at score
+0. A heap plan also returns non-candidates at score 0, and its order
+among equal scores, zero-score ties included, is unspecified. A typed
+ranking scores a NULL first key 0, as the index's empty field; legacy
+untyped rankings and non-ranking scores keep NULL for a NULL operand.
+The planner checks constants; run-time values carry an anchor
+descriptor that the scorer checks like the ordered index scan, even for
+a NULL operand of a ranking; an empty table is never checked. A
+non-first field cannot be ranked through an expression anchor or a
+view/subquery that hides the indexed row (`cannot bind` error), and a
+multi-clause `ORDER BY` fails under row locks and DML. Scoring needs
+`SELECT` only on the requested fields' columns (zero-weight fields
+included); unrequested keys are neither authorized nor evaluated. See
+`test/sql/multi_field_ranking.sql`'s ranking contract matrix.
+
+Boolean `key @@ tsquery` index scans are field-scoped: each key is
+answered from its own postings and its own analyzer. Cross-field
+Boolean `AND` still has no public syntax. The exact field-aware
+scorers are reachable only through internal `bm25_test_*` scaffolds,
+which are revoked from `PUBLIC` and are not an API; use them only as a
+correctness oracle in tests. See
+[ARCHITECTURE.md](ARCHITECTURE.md#multi-field-indexes) for the full
+contract.
 
 ## Benchmarking
 
