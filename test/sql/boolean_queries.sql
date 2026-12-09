@@ -565,4 +565,207 @@ RESET enable_seqscan;
 \pset format aligned
 DROP TABLE boolean_many_term_docs;
 
+-- Multicolumn Boolean scans.  A multi-field memtable record stores a
+-- fields header plus one vector per key, so a reader that assumes the
+-- legacy single-vector payload misreads a memtable-resident document.
+-- A scan must also resolve each @@ key against its own key ordinal
+-- rather than answering every key from ordinal zero.  Both properties
+-- must hold identically before and after a spill.
+CREATE TABLE boolean_multi_docs (
+    id integer PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL
+);
+
+SET default_text_search_config = 'pg_catalog.english';
+
+INSERT INTO boolean_multi_docs
+SELECT g, 'alpha title ' || g, 'beta body ' || g
+FROM generate_series(1, 20) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_multi_idx ON boolean_multi_docs USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'english')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+-- CREATE INDEX published a segment; this row stays memtable-resident.
+INSERT INTO boolean_multi_docs
+VALUES (21, 'alpha memtable title', 'gamma memtable body');
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE title @@ ''alpha''::tsquery'
+) = 'Index Scan' AS multi_memtable_uses_index;
+SELECT count(*) = 21 AS multi_memtable_key0_matches
+FROM boolean_multi_docs WHERE title @@ 'alpha'::tsquery;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS multi_memtable_key1_uses_index;
+SELECT count(*) = 1 AS multi_memtable_key1_memtable_only
+FROM boolean_multi_docs WHERE body @@ 'gamma'::tsquery;
+SELECT count(*) = 20 AS multi_memtable_key1_segment_only
+FROM boolean_multi_docs WHERE body @@ 'beta'::tsquery;
+
+SELECT bm25_spill_index('boolean_multi_idx') > 0 AS multi_spill_ran;
+
+SELECT count(*) = 21 AS multi_spilled_key0_matches
+FROM boolean_multi_docs WHERE title @@ 'alpha'::tsquery;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS multi_spilled_key1_uses_index;
+SELECT count(*) = 1 AS multi_spilled_key1_memtable_only
+FROM boolean_multi_docs WHERE body @@ 'gamma'::tsquery;
+SELECT count(*) = 20 AS multi_spilled_key1_segment_only
+FROM boolean_multi_docs WHERE body @@ 'beta'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+DROP TABLE boolean_multi_docs;
+
+-- A key's own analyzer, not the index-level default, decides whether a
+-- Boolean scan can answer that key.  A mismatch must fall back to a
+-- sequential scan rather than be planned and then rejected.
+CREATE TABLE boolean_multi_cfg (
+    id integer PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL
+);
+
+INSERT INTO boolean_multi_cfg VALUES (1, 'alpha title', 'gamma body');
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_multi_cfg_idx ON boolean_multi_cfg USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+SET enable_seqscan = off;
+\pset format unaligned
+SET default_text_search_config = 'pg_catalog.english';
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE title @@ ''alpha''::tsquery'
+) = 'Index Scan' AS cfg_key0_english_uses_index;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Seq Scan' AS cfg_key1_english_falls_back;
+
+SET default_text_search_config = 'pg_catalog.simple';
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS cfg_key1_simple_uses_index;
+SELECT count(*) = 1 AS cfg_key1_simple_matches
+FROM boolean_multi_cfg WHERE body @@ 'gamma'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_multi_cfg;
+
+-- NULL and empty are different documents, but both are stored with a
+-- zero-length vector, so postings cannot tell them apart.  SQL says
+-- `NULL @@ tsquery` is NULL (no match) while `'' @@ !x` is true, so a
+-- query that can be satisfied without matching any term must request a
+-- heap recheck instead of returning its NULL rows.
+CREATE TABLE boolean_null_docs (
+    id integer PRIMARY KEY,
+    title text,
+    body text
+);
+
+SET default_text_search_config = 'pg_catalog.english';
+
+INSERT INTO boolean_null_docs VALUES
+    (1, 'foo alpha', 'beta one'),
+    (2, '', 'beta two'),
+    (3, NULL, 'beta three');
+INSERT INTO boolean_null_docs
+SELECT g, 'filler' || g, 'beta pad' || g FROM generate_series(10, 40) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_null_idx ON boolean_null_docs USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'english')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+-- Empty and NULL rows that stay memtable-resident.
+INSERT INTO boolean_null_docs VALUES
+    (4, '', 'beta mem'),
+    (5, NULL, 'beta mem');
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_docs'
+    ' WHERE title @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_negation_uses_index;
+-- 2 and 4 are empty and match; 3 and 5 are NULL and must not.
+SELECT string_agg(id::text, ',' ORDER BY id) = '2,4'
+    AS null_negation_memtable_ids
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery AND id < 10;
+SELECT count(*) = 33 AS null_negation_memtable_total
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery;
+-- `x | !y` can also be satisfied with no term present.
+SELECT string_agg(id::text, ',' ORDER BY id) = '1,2,4'
+    AS null_disjunction_memtable_ids
+FROM boolean_null_docs
+WHERE title @@ '''foo'' | !''bar'''::tsquery AND id < 10;
+-- A query that still requires a term match is unaffected.
+SELECT string_agg(id::text, ',' ORDER BY id) = '1'
+    AS null_positive_memtable_ids
+FROM boolean_null_docs WHERE title @@ 'foo'::tsquery AND id < 10;
+
+SELECT bm25_spill_index('boolean_null_idx') > 0 AS null_spill_ran;
+
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_docs'
+    ' WHERE title @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_negation_spilled_uses_index;
+SELECT string_agg(id::text, ',' ORDER BY id) = '2,4'
+    AS null_negation_spilled_ids
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery AND id < 10;
+SELECT count(*) = 33 AS null_negation_spilled_total
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+DROP TABLE boolean_null_docs;
+
+-- The same rule holds for a single-key index: CREATE INDEX stores a
+-- NULL row as a zero-length document too.
+CREATE TABLE boolean_null_single (
+    id integer PRIMARY KEY,
+    body text
+);
+
+INSERT INTO boolean_null_single VALUES (1, 'foo alpha'), (2, ''), (3, NULL);
+INSERT INTO boolean_null_single
+SELECT g, 'filler' || g FROM generate_series(10, 40) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_null_single_idx ON boolean_null_single
+USING bm25(body) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_single'
+    ' WHERE body @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_single_uses_index;
+SELECT string_agg(id::text, ',' ORDER BY id) = '2'
+    AS null_single_ids
+FROM boolean_null_single WHERE body @@ '!foo'::tsquery AND id < 10;
+\pset format aligned
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_null_single;
+
 DROP EXTENSION pg_textsearch;

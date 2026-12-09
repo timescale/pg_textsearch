@@ -73,20 +73,18 @@ tp_segment_read_skip_entry(
 }
 
 /*
- * Initialize iterator for a specific term in a segment.
- * Returns true if term found, false otherwise.
+ * Initialize an iterator for a field-qualified term in a segment.
+ * Returns true if the (field, term) key was found, false otherwise.
  */
 bool
-tp_segment_posting_iterator_init(
+tp_segment_posting_iterator_init_field(
 		TpSegmentPostingIterator *iter,
 		TpSegmentReader			 *reader,
+		TpFieldId				  field_id,
 		const char				 *term)
 {
 	TpSegmentHeader *header;
-	TpDictionary	 dict_header;
-	int				 left, right, mid;
-	char			*term_buffer = NULL;
-	uint32			 buffer_size = 0;
+	uint32			 dict_entry_idx;
 
 	if (!reader || !reader->header)
 		return false;
@@ -101,86 +99,29 @@ tp_segment_posting_iterator_init(
 	if (header->num_terms == 0 || header->dictionary_offset == 0)
 		return false;
 
-	/* Read dictionary header */
-	tp_segment_read(
-			reader,
-			header->dictionary_offset,
-			&dict_header,
-			sizeof(dict_header.num_terms));
+	if (field_id >= header->field_count)
+		return false;
 
-	/* Binary search for the term */
-	left  = 0;
-	right = dict_header.num_terms - 1;
+	if (!tp_segment_lookup_term(
+				reader, header, field_id, term, &dict_entry_idx, NULL))
+		return false;
 
-	while (left <= right)
-	{
-		TpStringEntry string_entry;
-		int			  cmp;
-		uint32		  string_offset_value;
-		uint64		  string_offset;
+	tp_segment_posting_iterator_init_at(
+			iter, reader, term, dict_entry_idx, false);
+	return true;
+}
 
-		mid = left + (right - left) / 2;
-
-		/* Read string offset */
-		tp_segment_read(
-				reader,
-				header->dictionary_offset + sizeof(dict_header.num_terms) +
-						(mid * sizeof(uint32)),
-				&string_offset_value,
-				sizeof(uint32));
-
-		string_offset = header->strings_offset + string_offset_value;
-
-		/* Read string length */
-		tp_segment_read(
-				reader, string_offset, &string_entry.length, sizeof(uint32));
-
-		if (string_entry.length > TP_MAX_TERM_LENGTH)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("corrupt segment: term length %u exceeds "
-							"maximum",
-							string_entry.length)));
-
-		/* Reallocate buffer if needed */
-		if (string_entry.length + 1 > buffer_size)
-		{
-			if (term_buffer)
-				pfree(term_buffer);
-			buffer_size = string_entry.length + 1;
-			term_buffer = palloc(buffer_size);
-		}
-
-		/* Read term text */
-		tp_segment_read(
-				reader,
-				string_offset + sizeof(uint32),
-				term_buffer,
-				string_entry.length);
-		term_buffer[string_entry.length] = '\0';
-
-		/* Compare terms */
-		cmp = strcmp(term, term_buffer);
-
-		if (cmp == 0)
-		{
-			tp_segment_posting_iterator_init_at(
-					iter, reader, term, mid, false);
-			pfree(term_buffer);
-			return true;
-		}
-		else if (cmp < 0)
-		{
-			right = mid - 1;
-		}
-		else
-		{
-			left = mid + 1;
-		}
-	}
-
-	pfree(term_buffer);
-	return false;
+/*
+ * Initialize iterator for a specific term in a segment.
+ * Returns true if term found, false otherwise.
+ */
+bool
+tp_segment_posting_iterator_init(
+		TpSegmentPostingIterator *iter,
+		TpSegmentReader			 *reader,
+		const char				 *term)
+{
+	return tp_segment_posting_iterator_init_field(iter, reader, 0, term);
 }
 
 /*
@@ -191,6 +132,7 @@ tp_segment_posting_iterator_init(
 void
 tp_segment_prefix_candidates_init(
 		TpSegmentReader			  *reader,
+		TpFieldId				   field_id,
 		const char				  *prefix,
 		int						   prefix_length,
 		uint32					   max_iterators,
@@ -227,17 +169,29 @@ tp_segment_prefix_candidates_init(
 						dict_header.num_terms,
 						header->num_terms)));
 
+	if (field_id >= header->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("corrupt segment: requested field ID %u exceeds "
+						"field count %u",
+						field_id,
+						header->field_count)));
+
 	prefix_string = pnstrdup(prefix, prefix_length);
 
 	left  = 0;
 	right = dict_header.num_terms;
 	while (left < right)
 	{
-		uint32 mid	= left + (right - left) / 2;
-		char  *term = tp_segment_read_term_at_index(reader, header, NULL, mid);
-		int	   cmp	= strcmp(term, prefix_string);
+		uint32	  mid = left + (right - left) / 2;
+		TpTermKey key;
+		TpTermKey target;
+		int		  cmp;
 
-		pfree(term);
+		tp_segment_read_term_key_at_index(reader, header, NULL, mid, &key);
+		target = tp_term_key_make(field_id, prefix_string, prefix_length);
+		cmp	   = tp_term_key_compare(&key, &target);
+		pfree((char *)key.lexeme);
 		if (cmp < 0)
 			left = mid + 1;
 		else
@@ -248,14 +202,16 @@ tp_segment_prefix_candidates_init(
 	end	  = first;
 	while (end < dict_header.num_terms)
 	{
-		char *term = tp_segment_read_term_at_index(reader, header, NULL, end);
+		TpTermKey key;
 
-		if (strncmp(term, prefix_string, prefix_length) != 0)
+		tp_segment_read_term_key_at_index(reader, header, NULL, end, &key);
+		if (key.field_id != field_id ||
+			strncmp(key.lexeme, prefix_string, prefix_length) != 0)
 		{
-			pfree(term);
+			pfree((char *)key.lexeme);
 			break;
 		}
-		pfree(term);
+		pfree((char *)key.lexeme);
 		end++;
 	}
 	pfree(prefix_string);
@@ -765,18 +721,16 @@ tp_segment_roots_get_doc_freq(
 		Relation		   index,
 		const BlockNumber *roots,
 		uint32			   root_count,
+		TpFieldId		   field_id,
 		const char		  *term)
 {
-	TpSegmentReader *reader		 = NULL;
-	uint32			 doc_freq	 = 0;
-	char			*term_buffer = NULL;
-	uint32			 buffer_size = 0;
+	TpSegmentReader *reader	  = NULL;
+	uint32			 doc_freq = 0;
 
 	for (uint32 root_idx = 0; root_idx < root_count; root_idx++)
 	{
 		TpSegmentHeader *header;
-		TpDictionary	 dict_header;
-		int				 left, right;
+		TpDictEntry		 dict_entry;
 
 		reader = tp_segment_open(index, roots[root_idx]);
 		if (!reader)
@@ -792,84 +746,12 @@ tp_segment_roots_get_doc_freq(
 			continue;
 		}
 
-		tp_segment_read(
-				reader,
-				header->dictionary_offset,
-				&dict_header,
-				sizeof(dict_header.num_terms));
-
-		left  = 0;
-		right = dict_header.num_terms - 1;
-
-		while (left <= right)
-		{
-			TpStringEntry string_entry;
-			int			  cmp;
-			uint32		  string_offset_value;
-			uint64		  string_offset;
-			int			  mid = left + (right - left) / 2;
-
-			tp_segment_read(
-					reader,
-					header->dictionary_offset + sizeof(dict_header.num_terms) +
-							(mid * sizeof(uint32)),
-					&string_offset_value,
-					sizeof(uint32));
-
-			string_offset = header->strings_offset + string_offset_value;
-
-			tp_segment_read(
-					reader,
-					string_offset,
-					&string_entry.length,
-					sizeof(uint32));
-
-			if (string_entry.length > TP_MAX_TERM_LENGTH)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("corrupt segment: term length %u "
-								"exceeds maximum",
-								string_entry.length)));
-
-			if (string_entry.length + 1 > buffer_size)
-			{
-				if (term_buffer)
-					pfree(term_buffer);
-				buffer_size = string_entry.length + 1;
-				term_buffer = palloc(buffer_size);
-			}
-
-			tp_segment_read(
-					reader,
-					string_offset + sizeof(uint32),
-					term_buffer,
-					string_entry.length);
-			term_buffer[string_entry.length] = '\0';
-
-			cmp = strcmp(term, term_buffer);
-
-			if (cmp == 0)
-			{
-				TpDictEntry dict_entry;
-				tp_segment_read_dict_entry(reader, header, mid, &dict_entry);
-				doc_freq += dict_entry.doc_freq;
-				break;
-			}
-			else if (cmp < 0)
-			{
-				right = mid - 1;
-			}
-			else
-			{
-				left = mid + 1;
-			}
-		}
+		if (tp_segment_lookup_term(
+					reader, header, field_id, term, NULL, &dict_entry))
+			doc_freq += dict_entry.doc_freq;
 
 		tp_segment_close(reader);
 	}
-
-	if (term_buffer)
-		pfree(term_buffer);
 
 	return doc_freq;
 }
@@ -887,18 +769,15 @@ tp_batch_get_segment_roots_doc_freq(
 		Relation		   index,
 		const BlockNumber *roots,
 		uint32			   root_count,
+		TpFieldId		   field_id,
 		char			 **terms,
 		int				   term_count,
 		uint32			  *doc_freqs)
 {
-	char  *term_buffer = NULL;
-	uint32 buffer_size = 0;
-
 	for (uint32 root_idx = 0; root_idx < root_count; root_idx++)
 	{
 		TpSegmentReader *reader;
 		TpSegmentHeader *header;
-		TpDictionary	 dict_header;
 		int				 term_idx;
 
 		/* Open segment ONCE for all terms */
@@ -911,95 +790,28 @@ tp_batch_get_segment_roots_doc_freq(
 
 		header = reader->header;
 
-		if (header->num_terms == 0 || header->dictionary_offset == 0)
+		if (header->num_terms == 0 || header->dictionary_offset == 0 ||
+			field_id >= header->field_count)
 		{
 			tp_segment_close(reader);
 			continue;
 		}
 
-		/* Read dictionary header once per segment */
-		tp_segment_read(
-				reader,
-				header->dictionary_offset,
-				&dict_header,
-				sizeof(dict_header.num_terms));
-
 		/* Look up each term in this segment */
 		for (term_idx = 0; term_idx < term_count; term_idx++)
 		{
-			const char *term  = terms[term_idx];
-			int			left  = 0;
-			int			right = dict_header.num_terms - 1;
+			TpDictEntry dict_entry;
 
-			/* Binary search for term in dictionary */
-			while (left <= right)
-			{
-				int	   mid = left + (right - left) / 2;
-				uint32 string_offset_value;
-				uint64 string_offset;
-				uint32 string_length;
-				int	   cmp;
-
-				tp_segment_read(
+			if (tp_segment_lookup_term(
 						reader,
-						header->dictionary_offset +
-								sizeof(dict_header.num_terms) +
-								(mid * sizeof(uint32)),
-						&string_offset_value,
-						sizeof(uint32));
-
-				string_offset = header->strings_offset + string_offset_value;
-
-				tp_segment_read(
-						reader, string_offset, &string_length, sizeof(uint32));
-
-				if (string_length > TP_MAX_TERM_LENGTH)
-					ereport(ERROR,
-							(errcode(ERRCODE_DATA_CORRUPTED),
-							 errmsg("corrupt segment: term length %u "
-									"exceeds maximum",
-									string_length)));
-
-				if (string_length + 1 > buffer_size)
-				{
-					if (term_buffer)
-						pfree(term_buffer);
-					buffer_size = string_length + 1;
-					term_buffer = palloc(buffer_size);
-				}
-
-				tp_segment_read(
-						reader,
-						string_offset + sizeof(uint32),
-						term_buffer,
-						string_length);
-				term_buffer[string_length] = '\0';
-
-				cmp = strcmp(term, term_buffer);
-
-				if (cmp == 0)
-				{
-					/* Found - read dict entry and add doc_freq */
-					TpDictEntry dict_entry;
-					tp_segment_read_dict_entry(
-							reader, header, mid, &dict_entry);
-					doc_freqs[term_idx] += dict_entry.doc_freq;
-					break;
-				}
-				else if (cmp < 0)
-				{
-					right = mid - 1;
-				}
-				else
-				{
-					left = mid + 1;
-				}
-			}
+						header,
+						field_id,
+						terms[term_idx],
+						NULL,
+						&dict_entry))
+				doc_freqs[term_idx] += dict_entry.doc_freq;
 		}
 
 		tp_segment_close(reader);
 	}
-
-	if (term_buffer)
-		pfree(term_buffer);
 }

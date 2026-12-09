@@ -6,13 +6,17 @@
  */
 #include <postgres.h>
 
+#include <access/am.h>
 #include <access/genam.h>
 #include <access/generic_xlog.h>
 #include <access/hash.h>
 #include <access/table.h>
+#include <access/xact.h>
 #include <access/xloginsert.h>
 #include <catalog/namespace.h>
 #include <catalog/storage.h>
+#include <common/int.h>
+#include <fmgr.h>
 #include <inttypes.h>
 #include <lib/dshash.h>
 #include <miscadmin.h>
@@ -22,15 +26,18 @@
 #include <storage/indexfsm.h>
 #include <storage/lock.h>
 #include <unistd.h>
+#include <utils/builtins.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
+#include <utils/resowner.h>
 #include <utils/timestamp.h>
 
 #include "debug/dump.h"
 #include "debug/injection.h"
 #include "index/freepage.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "segment/alive_bitset.h"
 #include "segment/compaction.h"
@@ -39,11 +46,180 @@
 #include "segment/docmap.h"
 #include "segment/fieldnorm.h"
 #include "segment/io.h"
+#include "segment/merge.h"
 #include "segment/pagemapper.h"
 #include "segment/segment.h"
 
 /* External: compression GUC from mod.c */
 extern bool tp_compress_segments;
+
+static void
+tp_segment_init_legacy_field_metadata(TpSegmentHeader *header)
+{
+	header->field_count		   = 1;
+	header->_field_padding	   = 0;
+	header->field_stats_offset = 0;
+}
+
+/* V3 and V4 headers differ only in the width of their size and offsets */
+#define TP_SEGMENT_WIDEN_HEADER(out, src)                       \
+	do                                                          \
+	{                                                           \
+		(out)->magic			   = (src).magic;               \
+		(out)->version			   = (src).version;             \
+		(out)->created_at		   = (src).created_at;          \
+		(out)->num_pages		   = (src).num_pages;           \
+		(out)->data_size		   = (src).data_size;           \
+		(out)->level			   = (src).level;               \
+		(out)->next_segment		   = (src).next_segment;        \
+		(out)->dictionary_offset   = (src).dictionary_offset;   \
+		(out)->strings_offset	   = (src).strings_offset;      \
+		(out)->entries_offset	   = (src).entries_offset;      \
+		(out)->postings_offset	   = (src).postings_offset;     \
+		(out)->skip_index_offset   = (src).skip_index_offset;   \
+		(out)->fieldnorm_offset	   = (src).fieldnorm_offset;    \
+		(out)->ctid_pages_offset   = (src).ctid_pages_offset;   \
+		(out)->ctid_offsets_offset = (src).ctid_offsets_offset; \
+		(out)->num_terms		   = (src).num_terms;           \
+		(out)->num_docs			   = (src).num_docs;            \
+		(out)->total_tokens		   = (src).total_tokens;        \
+		(out)->page_index		   = (src).page_index;          \
+	} while (0)
+
+/*
+ * Widen a raw V3 or V4 header to the in-memory V6 shape.  Neither version
+ * has an alive bitset or per-field statistics.
+ */
+static void
+tp_segment_widen_legacy_header(
+		const char *raw, uint32 version, TpSegmentHeader *out)
+{
+	if (version <= TP_SEGMENT_FORMAT_VERSION_3)
+	{
+		TpSegmentHeaderV3 v3;
+
+		memcpy(&v3, raw, sizeof(v3));
+		TP_SEGMENT_WIDEN_HEADER(out, v3);
+	}
+	else
+	{
+		TpSegmentHeaderV4 v4;
+
+		memcpy(&v4, raw, sizeof(v4));
+		TP_SEGMENT_WIDEN_HEADER(out, v4);
+	}
+	out->alive_bitset_offset = 0;
+	out->alive_count		 = out->num_docs;
+	tp_segment_init_legacy_field_metadata(out);
+}
+
+static void
+tp_segment_error_corrupted(const char *detail)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INDEX_CORRUPTED),
+			 errmsg("corrupt segment: %s", detail)));
+}
+
+static void
+tp_segment_validate_v6_layout(TpSegmentHeader *header)
+{
+	uint64 end_offset;
+	uint64 fieldnorm_bytes;
+	uint64 ctid_pages_bytes;
+	uint64 ctid_offsets_bytes;
+
+	if (header->field_count == 0 || header->field_count > INDEX_MAX_KEYS)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("corrupt segment: field count %u is invalid",
+						header->field_count)));
+
+	if (header->skip_index_offset < sizeof(TpSegmentHeader))
+		tp_segment_error_corrupted(
+				"skip index starts inside the segment header");
+
+	if (header->field_stats_offset < header->skip_index_offset ||
+		header->field_stats_offset > header->fieldnorm_offset)
+		tp_segment_error_corrupted(
+				"field statistics offset is outside the v6 metadata range");
+
+	if (pg_add_u64_overflow(
+				header->field_stats_offset,
+				(uint64)header->field_count * sizeof(TpSegmentFieldStats),
+				&end_offset) ||
+		end_offset > header->fieldnorm_offset)
+		tp_segment_error_corrupted(
+				"field statistics section overruns the fieldnorm matrix");
+
+	if (!tp_fieldnorm_matrix_bytes(
+				header->field_count, header->num_docs, &fieldnorm_bytes) ||
+		pg_add_u64_overflow(
+				header->fieldnorm_offset, fieldnorm_bytes, &end_offset) ||
+		end_offset > header->ctid_pages_offset)
+		tp_segment_error_corrupted(
+				"fieldnorm matrix overruns the CTID page array");
+
+	ctid_pages_bytes = (uint64)header->num_docs * sizeof(BlockNumber);
+	if (pg_add_u64_overflow(
+				header->ctid_pages_offset, ctid_pages_bytes, &end_offset) ||
+		end_offset > header->ctid_offsets_offset)
+		tp_segment_error_corrupted(
+				"CTID page array overruns the CTID offset array");
+
+	if (header->ctid_offsets_offset > header->alive_bitset_offset)
+		tp_segment_error_corrupted(
+				"CTID offset array starts after the alive bitset");
+
+	ctid_offsets_bytes = (uint64)header->num_docs * sizeof(OffsetNumber);
+	if (pg_add_u64_overflow(
+				header->ctid_offsets_offset,
+				ctid_offsets_bytes,
+				&end_offset) ||
+		end_offset > header->alive_bitset_offset)
+		tp_segment_error_corrupted(
+				"CTID offset array overruns the alive bitset");
+
+	if (pg_add_u64_overflow(
+				header->alive_bitset_offset,
+				(uint64)tp_alive_bitset_size(header->num_docs),
+				&end_offset) ||
+		end_offset > header->data_size)
+		tp_segment_error_corrupted("alive bitset overruns segment data");
+}
+
+/* On-disk header size for a segment version, or 0 if unsupported */
+static Size
+tp_segment_header_raw_size(uint32 version)
+{
+	if (version <= TP_SEGMENT_FORMAT_VERSION_3)
+		return sizeof(TpSegmentHeaderV3);
+	if (version <= TP_SEGMENT_FORMAT_VERSION_4)
+		return sizeof(TpSegmentHeaderV4);
+	if (version <= TP_SEGMENT_FORMAT_VERSION_5)
+		return sizeof(TpSegmentHeaderV5);
+	if (version <= TP_SEGMENT_FORMAT_VERSION)
+		return sizeof(TpSegmentHeader);
+	return 0;
+}
+
+/* Decode a supported raw header into the in-memory V6 shape */
+static void
+tp_segment_decode_header(const char *raw, uint32 version, TpSegmentHeader *out)
+{
+	if (version <= TP_SEGMENT_FORMAT_VERSION_4)
+		tp_segment_widen_legacy_header(raw, version, out);
+	else if (version <= TP_SEGMENT_FORMAT_VERSION_5)
+	{
+		memcpy(out, raw, TP_SEGMENT_V5_PREFIX_SIZE);
+		tp_segment_init_legacy_field_metadata(out);
+	}
+	else
+	{
+		memcpy(out, raw, sizeof(*out));
+		tp_segment_validate_v6_layout(out);
+	}
+}
 
 void
 tp_segment_log_dirty_buffer(Relation index, Buffer buffer)
@@ -190,7 +366,8 @@ tp_segment_open_internal(
 
 	/*
 	 * Read raw magic and version first to determine format, then
-	 * read the correct header struct and widen to V4 if needed.
+	 * read the correct header struct and widen to the in-memory V6
+	 * shape for legacy segments.
 	 */
 	{
 		uint32 raw_magic;
@@ -216,88 +393,9 @@ tp_segment_open_internal(
 		}
 
 		reader->segment_version = raw_version;
-		reader->header			= palloc(sizeof(TpSegmentHeader));
-
-		if (raw_version <= TP_SEGMENT_FORMAT_VERSION_3)
-		{
-			/* V3: read legacy struct and widen to V4 */
-			TpSegmentHeaderV3 v3;
-
-			memcpy(&v3,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeaderV3));
-
-			header						= reader->header;
-			header->magic				= v3.magic;
-			header->version				= v3.version;
-			header->created_at			= v3.created_at;
-			header->num_pages			= v3.num_pages;
-			header->data_size			= (uint64)v3.data_size;
-			header->level				= v3.level;
-			header->next_segment		= v3.next_segment;
-			header->dictionary_offset	= (uint64)v3.dictionary_offset;
-			header->strings_offset		= (uint64)v3.strings_offset;
-			header->entries_offset		= (uint64)v3.entries_offset;
-			header->postings_offset		= (uint64)v3.postings_offset;
-			header->skip_index_offset	= (uint64)v3.skip_index_offset;
-			header->fieldnorm_offset	= (uint64)v3.fieldnorm_offset;
-			header->ctid_pages_offset	= (uint64)v3.ctid_pages_offset;
-			header->ctid_offsets_offset = (uint64)v3.ctid_offsets_offset;
-			header->num_terms			= v3.num_terms;
-			header->num_docs			= v3.num_docs;
-			header->total_tokens		= v3.total_tokens;
-			header->page_index			= v3.page_index;
-
-			/* V3 has no alive bitset */
-			header->alive_bitset_offset = 0;
-			header->alive_count			= header->num_docs;
-		}
-		else if (raw_version <= TP_SEGMENT_FORMAT_VERSION_4)
-		{
-			/* V4: read legacy struct and widen to V5 */
-			TpSegmentHeaderV4 v4;
-
-			memcpy(&v4,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeaderV4));
-
-			header						= reader->header;
-			header->magic				= v4.magic;
-			header->version				= v4.version;
-			header->created_at			= v4.created_at;
-			header->num_pages			= v4.num_pages;
-			header->data_size			= v4.data_size;
-			header->level				= v4.level;
-			header->next_segment		= v4.next_segment;
-			header->dictionary_offset	= v4.dictionary_offset;
-			header->strings_offset		= v4.strings_offset;
-			header->entries_offset		= v4.entries_offset;
-			header->postings_offset		= v4.postings_offset;
-			header->skip_index_offset	= v4.skip_index_offset;
-			header->fieldnorm_offset	= v4.fieldnorm_offset;
-			header->ctid_pages_offset	= v4.ctid_pages_offset;
-			header->ctid_offsets_offset = v4.ctid_offsets_offset;
-			header->num_terms			= v4.num_terms;
-			header->num_docs			= v4.num_docs;
-			header->total_tokens		= v4.total_tokens;
-			header->page_index			= v4.page_index;
-
-			/* V4 has no alive bitset */
-			header->alive_bitset_offset = 0;
-			header->alive_count			= header->num_docs;
-		}
-		else if (raw_version <= TP_SEGMENT_FORMAT_VERSION)
-		{
-			/* V5+: full header */
-			memcpy(reader->header,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeader));
-			header = reader->header;
-		}
-		else
+		if (tp_segment_header_raw_size(raw_version) == 0)
 		{
 			UnlockReleaseBuffer(header_buf);
-			pfree(reader->header);
 			pfree(reader);
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
@@ -306,6 +404,10 @@ tp_segment_open_internal(
 							raw_version,
 							root_block)));
 		}
+		reader->header = palloc(sizeof(TpSegmentHeader));
+		header		   = reader->header;
+		tp_segment_decode_header(
+				PageGetContents(header_page), raw_version, header);
 	}
 
 	reader->num_pages = header->num_pages;
@@ -483,6 +585,17 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 {
 	TpSegmentReader *reader;
 	TpSegmentHeader *header;
+	uint32			 raw_magic;
+	uint32			 raw_version;
+	Size			 raw_size;
+
+	union
+	{
+		TpSegmentHeaderV3 v3;
+		TpSegmentHeaderV4 v4;
+		TpSegmentHeaderV5 v5;
+		TpSegmentHeader	  v6;
+	} raw;
 
 	reader							  = palloc0(sizeof(TpSegmentReader));
 	reader->index					  = NULL;
@@ -502,8 +615,7 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 	reader->buffile		 = file;
 	reader->buffile_base = base_offset;
 
-	/* Read header from BufFile */
-	header = palloc(sizeof(TpSegmentHeader));
+	header = palloc0(sizeof(TpSegmentHeader));
 	{
 		int				fileno;
 		TpBufFileOffset offset;
@@ -511,9 +623,11 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 		tp_buffile_decompose_offset(base_offset, &fileno, &offset);
 		BufFileSeek(file, fileno, offset, SEEK_SET);
 	}
-	BufFileReadExact(file, header, sizeof(TpSegmentHeader));
+	BufFileReadExact(file, &raw, 2 * sizeof(uint32));
+	memcpy(&raw_magic, &raw, sizeof(uint32));
+	memcpy(&raw_version, (char *)&raw + sizeof(uint32), sizeof(uint32));
 
-	if (header->magic != TP_SEGMENT_MAGIC)
+	if (raw_magic != TP_SEGMENT_MAGIC)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("invalid segment header in temp file "
@@ -521,11 +635,24 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 						base_offset),
 				 errdetail(
 						 "magic=0x%08X, expected 0x%08X",
-						 header->magic,
+						 raw_magic,
 						 TP_SEGMENT_MAGIC)));
 
+	raw_size = tp_segment_header_raw_size(raw_version);
+	if (raw_size == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unsupported segment format version %u in temp file",
+						raw_version)));
+
+	BufFileReadExact(
+			file,
+			(char *)&raw + 2 * sizeof(uint32),
+			raw_size - 2 * sizeof(uint32));
+	tp_segment_decode_header((char *)&raw, raw_version, header);
+
 	reader->header			= header;
-	reader->segment_version = header->version;
+	reader->segment_version = raw_version;
 
 	/* No CTID caches for temp file segments */
 	reader->cached_ctid_pages	= NULL;
@@ -533,6 +660,887 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 	reader->cached_num_docs		= 0;
 
 	return reader;
+}
+
+/*
+ * Opening validated the header: a pre-V6 segment has field_count 1, and a
+ * V6 fieldnorm matrix fits inside the segment, so a field-major offset for
+ * an in-range field and document always stays inside the matrix.
+ */
+static uint8
+tp_segment_get_fieldnorm(
+		TpSegmentReader *reader, TpFieldId field_id, uint32 doc_id)
+{
+	uint8 fieldnorm = 0;
+
+	Assert(reader != NULL);
+
+	if (doc_id >= reader->header->num_docs)
+		return 0;
+	if (field_id >= reader->header->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("corrupt segment: requested field ID %u exceeds "
+						"field count %u",
+						field_id,
+						reader->header->field_count)));
+
+	tp_segment_read(
+			reader,
+			reader->header->fieldnorm_offset +
+					tp_field_major_offset(
+							field_id, doc_id, reader->header->num_docs),
+			&fieldnorm,
+			sizeof(fieldnorm));
+	return fieldnorm;
+}
+
+void
+tp_segment_read_field_stats(
+		TpSegmentReader		*reader,
+		TpFieldId			 field_id,
+		TpSegmentFieldStats *stats)
+{
+	Assert(reader != NULL);
+	Assert(stats != NULL);
+
+	if (field_id >= reader->header->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("corrupt segment: requested field ID %u exceeds "
+						"field count %u",
+						field_id,
+						reader->header->field_count)));
+
+	if (reader->segment_version <= TP_SEGMENT_FORMAT_VERSION_5)
+	{
+		stats->populated_docs = reader->header->num_docs;
+		stats->total_tokens	  = reader->header->total_tokens;
+		return;
+	}
+
+	tp_segment_read(
+			reader,
+			reader->header->field_stats_offset +
+					(uint64)field_id * sizeof(*stats),
+			stats,
+			sizeof(*stats));
+}
+
+static Relation
+tp_test_open_index(const char *index_name)
+{
+	Oid oid = tp_resolve_index_name_shared(index_name);
+
+	if (!OidIsValid(oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("pg_textsearch index \"%s\" not found", index_name)));
+
+	return index_open(oid, RowExclusiveLock);
+}
+
+TpSegmentReader *
+tp_test_open_segment_bytes(const char *bytes, uint64 size, BufFile **file_out)
+{
+	BufFile *file = BufFileCreateTemp(false);
+
+	BufFileWrite(file, bytes, size);
+	if (file_out != NULL)
+		*file_out = file;
+	return tp_segment_open_from_buffile(file, 0);
+}
+
+/*
+ * Run fn in a subtransaction and check that it raises sqlerrcode and, when
+ * message_prefix is given, a message starting with it.
+ */
+static char *
+tp_test_expect_error(
+		void (*fn)(void *),
+		void	   *arg,
+		int			sqlerrcode,
+		const char *message_prefix)
+{
+	ErrorData	 *edata	   = NULL;
+	MemoryContext oldcxt   = CurrentMemoryContext;
+	ResourceOwner oldowner = CurrentResourceOwner;
+	char		 *result;
+
+	BeginInternalSubTransaction(NULL);
+	PG_TRY();
+	{
+		fn(arg);
+		ReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+		result				 = pstrdup("FAIL: no error was raised");
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(oldcxt);
+		edata = CopyErrorData();
+		FlushErrorState();
+		RollbackAndReleaseCurrentSubTransaction();
+		MemoryContextSwitchTo(oldcxt);
+		CurrentResourceOwner = oldowner;
+		if (edata->sqlerrcode != sqlerrcode)
+			result = psprintf(
+					"FAIL: unexpected SQLSTATE %s",
+					unpack_sql_state(edata->sqlerrcode));
+		else if (
+				message_prefix != NULL && strncmp(edata->message,
+												  message_prefix,
+												  strlen(message_prefix)) != 0)
+			result = psprintf("FAIL: unexpected message: %s", edata->message);
+		else
+			result = pstrdup("OK");
+	}
+	PG_END_TRY();
+
+	if (edata != NULL)
+		FreeErrorData(edata);
+	return result;
+}
+
+char *
+tp_test_expect_sqlstate(void (*fn)(void *), void *arg, int sqlerrcode)
+{
+	return tp_test_expect_error(fn, arg, sqlerrcode, NULL);
+}
+
+static BlockNumber
+tp_test_write_sample_segment(Relation index)
+{
+	ItemPointerData ctid_alpha[1];
+	ItemPointerData ctid_title_shared[2];
+	ItemPointerData ctid_beta[1];
+	ItemPointerData ctid_body_shared[1];
+	ItemPointerData ctid_docs[4];
+	int32			freq_alpha[1]		 = {1};
+	int32			freq_title_shared[2] = {1, 1};
+	int32			freq_beta[1]		 = {1};
+	int32			freq_body_shared[1]	 = {1};
+	TermInfo		terms[]				 = {
+			{.key	   = {0, 0, "alpha", 5},
+								 .ctids	   = ctid_alpha,
+								 .freqs	   = freq_alpha,
+								 .count	   = 1,
+								 .doc_freq = 1},
+			{.key	   = {0, 0, "shared", 6},
+								 .ctids	   = ctid_title_shared,
+								 .freqs	   = freq_title_shared,
+								 .count	   = 2,
+								 .doc_freq = 2},
+			{.key	   = {1, 0, "beta", 4},
+								 .ctids	   = ctid_beta,
+								 .freqs	   = freq_beta,
+								 .count	   = 1,
+								 .doc_freq = 1},
+			{.key	   = {1, 0, "shared", 6},
+								 .ctids	   = ctid_body_shared,
+								 .freqs	   = freq_body_shared,
+								 .count	   = 1,
+								 .doc_freq = 1},
+	};
+	TpDocMapBuilder *docmap;
+	BlockNumber		 root;
+	uint32			 doc_id;
+
+	ItemPointerSet(&ctid_alpha[0], 101, 1);
+	ItemPointerSet(&ctid_title_shared[0], 101, 1);
+	ItemPointerSet(&ctid_title_shared[1], 102, 2);
+	ItemPointerSet(&ctid_beta[0], 101, 1);
+	ItemPointerSet(&ctid_body_shared[0], 101, 1);
+	ItemPointerSet(&ctid_docs[0], 101, 1);
+	ItemPointerSet(&ctid_docs[1], 102, 2);
+	ItemPointerSet(&ctid_docs[2], 103, 3);
+	ItemPointerSet(&ctid_docs[3], 104, 4);
+
+	docmap = tp_docmap_create(2);
+	doc_id = tp_docmap_add(docmap, &ctid_docs[0]);
+	tp_docmap_set_fieldnorm(docmap, doc_id, 0, 2);
+	tp_docmap_set_fieldnorm(docmap, doc_id, 1, 2);
+	doc_id = tp_docmap_add(docmap, &ctid_docs[1]);
+	tp_docmap_set_fieldnorm(docmap, doc_id, 0, 1);
+	doc_id = tp_docmap_add(docmap, &ctid_docs[2]);
+	doc_id = tp_docmap_add(docmap, &ctid_docs[3]);
+	(void)doc_id;
+	tp_docmap_finalize(docmap);
+
+	root = tp_write_segment(index, terms, lengthof(terms), docmap);
+	tp_docmap_destroy(docmap);
+	return root;
+}
+
+static char *
+tp_test_copy_segment_bytes(Relation index, BlockNumber root, uint64 *size_out)
+{
+	TpSegmentReader *reader;
+	char			*bytes;
+
+	reader = tp_segment_open(index, root);
+	if (reader == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("could not open test segment at block %u", root)));
+
+	bytes = palloc(reader->header->data_size);
+	tp_segment_read(reader, 0, bytes, reader->header->data_size);
+	*size_out = reader->header->data_size;
+	tp_segment_close(reader);
+	return bytes;
+}
+
+static void
+tp_test_free_prefix_candidates(TpSegmentPrefixCandidates *candidates)
+{
+	uint32 i;
+
+	if (candidates->iterators != NULL)
+	{
+		for (i = 0; i < candidates->iterator_count; i++)
+			tp_segment_posting_iterator_free(&candidates->iterators[i]);
+		pfree(candidates->iterators);
+	}
+	if (candidates->doc_bitmap != NULL)
+		pfree(candidates->doc_bitmap);
+}
+
+static char *
+tp_test_verify_sample_segment(
+		Relation	index,
+		BlockNumber root,
+		bool		check_prefix,
+		bool		require_compressed)
+{
+	TpSegmentReader	   *reader;
+	TpSegmentFieldStats stats;
+	TpDictEntry			entry;
+	ItemPointerData		ctid;
+	char			   *result = NULL;
+
+	reader = tp_segment_open(index, root);
+	if (reader == NULL)
+		return psprintf("FAIL: could not open segment at block %u", root);
+
+	if (reader->header->field_count != 2)
+		result = psprintf(
+				"FAIL: field_count=%u, expected 2",
+				reader->header->field_count);
+	else if (tp_segment_roots_get_doc_freq(index, &root, 1, 0, "shared") != 2)
+		result = pstrdup("FAIL: title/shared DF was not 2");
+	else if (tp_segment_roots_get_doc_freq(index, &root, 1, 1, "shared") != 1)
+		result = pstrdup("FAIL: body/shared DF was not 1");
+	else if (
+			decode_fieldnorm(tp_segment_get_fieldnorm(reader, 1, 1)) != 0 ||
+			decode_fieldnorm(tp_segment_get_fieldnorm(reader, 1, 2)) != 0 ||
+			decode_fieldnorm(tp_segment_get_fieldnorm(reader, 0, 3)) != 0)
+		result = pstrdup("FAIL: missing fieldnorms did not decode to zero");
+
+	if (result == NULL)
+	{
+		tp_segment_read_field_stats(reader, 0, &stats);
+		if (stats.populated_docs != 2 || stats.total_tokens != 3)
+			result = pstrdup("FAIL: title field stats mismatch");
+		else
+		{
+			tp_segment_read_field_stats(reader, 1, &stats);
+			if (stats.populated_docs != 1 || stats.total_tokens != 2)
+				result = pstrdup("FAIL: body field stats mismatch");
+		}
+	}
+
+	if (result == NULL && check_prefix)
+	{
+		TpSegmentPrefixCandidates title_candidates = {0};
+		TpSegmentPrefixCandidates body_candidates  = {0};
+
+		tp_segment_prefix_candidates_init(
+				reader, 0, "sh", 2, 1, &title_candidates);
+		tp_segment_prefix_candidates_init(
+				reader, 1, "sh", 2, 1, &body_candidates);
+		if (title_candidates.iterator_count != 1 ||
+			title_candidates.iterators[0].dict_entry.doc_freq != 2)
+			result = pstrdup("FAIL: title prefix lookup mismatch");
+		else if (
+				body_candidates.iterator_count != 1 ||
+				body_candidates.iterators[0].dict_entry.doc_freq != 1)
+			result = pstrdup("FAIL: body prefix lookup mismatch");
+		tp_test_free_prefix_candidates(&title_candidates);
+		tp_test_free_prefix_candidates(&body_candidates);
+	}
+
+	if (result == NULL)
+	{
+		uint32 doc_id;
+
+		for (doc_id = 0; result == NULL && doc_id < 4; doc_id++)
+		{
+			tp_segment_lookup_ctid(reader, doc_id, &ctid);
+			if (ItemPointerGetBlockNumber(&ctid) != 101 + doc_id ||
+				ItemPointerGetOffsetNumber(&ctid) != doc_id + 1)
+				result = psprintf("FAIL: doc_id %u CTID mismatch", doc_id);
+		}
+	}
+
+	if (result == NULL && require_compressed)
+	{
+		TpSkipEntry skip;
+
+		if (!tp_segment_lookup_term(
+					reader, reader->header, 0, "shared", NULL, &entry))
+			result = pstrdup("FAIL: compressed title/shared lookup failed");
+		else
+		{
+			tp_segment_read_skip_entry(
+					reader, entry.skip_index_offset, 0, &skip);
+			if (skip.flags != TP_BLOCK_FLAG_DELTA)
+				result = pstrdup("FAIL: expected compressed skip flag");
+		}
+	}
+
+	tp_segment_close(reader);
+	if (result == NULL)
+		result = pstrdup("OK");
+	return result;
+}
+
+/*
+ * Fill a legacy header for a one-term, one-document image: 9 string
+ * bytes, then the dictionary entry, then the document's fieldnorm, CTID
+ * page and CTID offset.
+ */
+#define TP_TEST_FILL_LEGACY(h, e)                                            \
+	do                                                                       \
+	{                                                                        \
+		memset(&(h), 0, sizeof(h));                                          \
+		(h).magic				= TP_SEGMENT_MAGIC;                          \
+		(h).version				= version;                                   \
+		(h).data_size			= data_size;                                 \
+		(h).next_segment		= InvalidBlockNumber;                        \
+		(h).dictionary_offset	= header_size;                               \
+		(h).strings_offset		= header_size;                               \
+		(h).entries_offset		= header_size + string_bytes;                \
+		(h).postings_offset		= (h).entries_offset + sizeof(e);            \
+		(h).skip_index_offset	= (h).postings_offset;                       \
+		(h).fieldnorm_offset	= (h).postings_offset;                       \
+		(h).ctid_pages_offset	= (h).fieldnorm_offset + sizeof(fieldnorm);  \
+		(h).ctid_offsets_offset = (h).ctid_pages_offset + sizeof(ctid_page); \
+		(h).num_terms			= 1;                                         \
+		(h).num_docs			= 1;                                         \
+		(h).total_tokens		= 3;                                         \
+		(h).page_index			= InvalidBlockNumber;                        \
+		memset(&(e), 0, sizeof(e));                                          \
+		(e).block_count = 1;                                                 \
+		(e).doc_freq	= 1;                                                 \
+		memcpy(bytes, &(h), sizeof(h));                                      \
+		memcpy(bytes + (h).entries_offset, &(e), sizeof(e));                 \
+		doc_offset = (h).fieldnorm_offset;                                   \
+	} while (0)
+
+void
+tp_test_build_legacy_segment(
+		uint32 version, char **bytes_out, uint64 *size_out)
+{
+	const uint32 string_bytes = 9;
+	BlockNumber	 ctid_page	  = 42;
+	OffsetNumber ctid_offset  = 7;
+	uint8		 fieldnorm	  = encode_fieldnorm(3);
+	uint8		 alive_bits[1];
+	uint64		 header_size;
+	uint64		 data_size;
+	uint64		 doc_offset;
+	char		*bytes;
+
+	if (version == TP_SEGMENT_FORMAT_VERSION_3)
+		header_size = sizeof(TpSegmentHeaderV3);
+	else if (version == TP_SEGMENT_FORMAT_VERSION_4)
+		header_size = sizeof(TpSegmentHeaderV4);
+	else
+		header_size = sizeof(TpSegmentHeaderV5);
+
+	data_size = header_size + string_bytes +
+				((version == TP_SEGMENT_FORMAT_VERSION_3)
+						 ? sizeof(TpDictEntryV3)
+						 : sizeof(TpDictEntry)) +
+				sizeof(fieldnorm) + sizeof(ctid_page) + sizeof(ctid_offset) +
+				((version >= TP_SEGMENT_FORMAT_VERSION_5) ? sizeof(alive_bits)
+														  : 0);
+	bytes = palloc0(data_size);
+
+	if (version == TP_SEGMENT_FORMAT_VERSION_3)
+	{
+		TpSegmentHeaderV3 header;
+		TpDictEntryV3	  entry;
+
+		TP_TEST_FILL_LEGACY(header, entry);
+	}
+	else if (version == TP_SEGMENT_FORMAT_VERSION_4)
+	{
+		TpSegmentHeaderV4 header;
+		TpDictEntry		  entry;
+
+		TP_TEST_FILL_LEGACY(header, entry);
+	}
+	else
+	{
+		TpSegmentHeaderV5 header;
+		TpDictEntry		  entry;
+
+		TP_TEST_FILL_LEGACY(header, entry);
+		header.alive_bitset_offset = header.ctid_offsets_offset +
+									 sizeof(ctid_offset);
+		header.alive_count = 1;
+		memcpy(bytes, &header, sizeof(header));
+	}
+
+	memcpy(bytes + doc_offset, &fieldnorm, sizeof(fieldnorm));
+	memcpy(bytes + doc_offset + sizeof(fieldnorm),
+		   &ctid_page,
+		   sizeof(ctid_page));
+	memcpy(bytes + doc_offset + sizeof(fieldnorm) + sizeof(ctid_page),
+		   &ctid_offset,
+		   sizeof(ctid_offset));
+	if (version >= TP_SEGMENT_FORMAT_VERSION_5)
+	{
+		tp_alive_bitset_init_data(alive_bits, 1);
+		memcpy(bytes + doc_offset + sizeof(fieldnorm) + sizeof(ctid_page) +
+					   sizeof(ctid_offset),
+			   alive_bits,
+			   sizeof(alive_bits));
+	}
+
+	*bytes_out = bytes;
+	*size_out  = data_size;
+}
+
+#undef TP_TEST_FILL_LEGACY
+
+static char *
+tp_test_legacy_v3_v5_normalization(void)
+{
+	uint32 version;
+
+	for (version = TP_SEGMENT_FORMAT_VERSION_3;
+		 version <= TP_SEGMENT_FORMAT_VERSION_5;
+		 version++)
+	{
+		BufFile			   *file   = NULL;
+		TpSegmentReader	   *reader = NULL;
+		TpSegmentFieldStats stats;
+		ItemPointerData		ctid;
+		char			   *bytes;
+		uint64				size;
+		char			   *failure = NULL;
+
+		tp_test_build_legacy_segment(version, &bytes, &size);
+		reader = tp_test_open_segment_bytes(bytes, size, &file);
+		if (reader->header->field_count != 1)
+			failure = psprintf(
+					"FAIL: legacy v%u field_count=%u, expected 1",
+					version,
+					reader->header->field_count);
+		if (failure == NULL)
+			tp_segment_read_field_stats(reader, 0, &stats);
+		if (failure == NULL &&
+			(stats.populated_docs != 1 || stats.total_tokens != 3))
+			failure = psprintf(
+					"FAIL: legacy v%u stats=(%llu,%llu), expected (1,3)",
+					version,
+					(unsigned long long)stats.populated_docs,
+					(unsigned long long)stats.total_tokens);
+		if (failure == NULL &&
+			decode_fieldnorm(tp_segment_get_fieldnorm(reader, 0, 0)) != 3)
+			failure = psprintf(
+					"FAIL: legacy v%u fieldnorm did not decode to 3", version);
+		tp_segment_lookup_ctid(reader, 0, &ctid);
+		if (failure == NULL && (ItemPointerGetBlockNumber(&ctid) != 42 ||
+								ItemPointerGetOffsetNumber(&ctid) != 7))
+			failure = psprintf("FAIL: legacy v%u CTID mismatch", version);
+		tp_segment_close(reader);
+		BufFileClose(file);
+		pfree(bytes);
+		if (failure != NULL)
+			return failure;
+	}
+
+	return pstrdup("OK");
+}
+
+typedef struct TpTestCorruptSegment
+{
+	const char *bytes;
+	uint64		size;
+	bool		read_term;
+} TpTestCorruptSegment;
+
+static void
+tp_test_open_corrupt_segment(void *arg)
+{
+	TpTestCorruptSegment *corrupt = arg;
+	BufFile				 *file	  = NULL;
+	TpSegmentReader		 *reader;
+
+	reader = tp_test_open_segment_bytes(corrupt->bytes, corrupt->size, &file);
+	if (corrupt->read_term)
+	{
+		TpTermKey key;
+
+		tp_segment_read_term_key_at_index(
+				reader, reader->header, NULL, 0, &key);
+		pfree((char *)key.lexeme);
+	}
+	else
+		tp_segment_validate_v6_layout(reader->header);
+	tp_segment_close(reader);
+	BufFileClose(file);
+}
+
+static char *
+tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
+{
+	TpTestCorruptSegment corrupt;
+	char				*bytes;
+	uint64				 size;
+	char				*result;
+	TpSegmentHeader		*header;
+	BlockNumber			 root;
+
+	root   = tp_test_write_sample_segment(index);
+	bytes  = tp_test_copy_segment_bytes(index, root, &size);
+	header = (TpSegmentHeader *)bytes;
+
+	if (strcmp(case_name, "v6_corrupt_field_id") == 0)
+		*(TpFieldId *)(bytes + header->strings_offset) = header->field_count;
+	else if (strcmp(case_name, "v6_corrupt_string_bounds") == 0)
+		*(uint32 *)(bytes + header->dictionary_offset + sizeof(uint32)) =
+				(uint32)(header->entries_offset - header->strings_offset - 1);
+	else if (strcmp(case_name, "v6_corrupt_field_count") == 0)
+		header->field_count = 0;
+	else if (strcmp(case_name, "v6_corrupt_offsets") == 0)
+		header->field_stats_offset = header->fieldnorm_offset + 1;
+	else if (strcmp(case_name, "v6_corrupt_header_offsets") == 0)
+	{
+		header->skip_index_offset  = 0;
+		header->field_stats_offset = 0;
+	}
+	else if (strcmp(case_name, "v6_corrupt_matrix_size") == 0)
+		header->ctid_pages_offset = header->fieldnorm_offset + 7;
+	else
+		return psprintf("FAIL: unknown corruption case '%s'", case_name);
+
+	corrupt.bytes	  = bytes;
+	corrupt.size	  = size;
+	corrupt.read_term = strcmp(case_name, "v6_corrupt_field_id") == 0 ||
+						strcmp(case_name, "v6_corrupt_string_bounds") == 0;
+	result = tp_test_expect_sqlstate(
+			tp_test_open_corrupt_segment, &corrupt, ERRCODE_INDEX_CORRUPTED);
+	pfree(bytes);
+	return result;
+}
+
+/*
+ * Write a one-document, one-term segment with the given field count.  A
+ * single-field segment builds a field-count mismatch against
+ * tp_test_write_sample_segment()'s two-field segment; a two-field one on
+ * distinct CTIDs agrees with that segment but can still disagree with the
+ * publishing index's own metapage field_count.
+ */
+static BlockNumber
+tp_test_write_one_term_segment(
+		Relation	index,
+		uint16		field_count,
+		BlockNumber block,
+		const char *lexeme)
+{
+	ItemPointerData ctid_term[1];
+	ItemPointerData ctid_docs[1];
+	int32			freq_term[1] = {1};
+	TermInfo		terms[]		 = {
+			{.key	   = {0, 0, lexeme, strlen(lexeme)},
+						 .ctids	   = ctid_term,
+						 .freqs	   = freq_term,
+						 .count	   = 1,
+						 .doc_freq = 1}};
+	TpDocMapBuilder *docmap;
+	BlockNumber		 root;
+	uint32			 doc_id;
+
+	ItemPointerSet(&ctid_term[0], block, 1);
+	ItemPointerSet(&ctid_docs[0], block, 1);
+
+	docmap = tp_docmap_create(field_count);
+	doc_id = tp_docmap_add(docmap, &ctid_docs[0]);
+	tp_docmap_set_fieldnorm(docmap, doc_id, 0, 1);
+	tp_docmap_finalize(docmap);
+
+	root = tp_write_segment(index, terms, lengthof(terms), docmap);
+	tp_docmap_destroy(docmap);
+	return root;
+}
+
+/*
+ * Merging sources whose field counts disagree is a corruption case that
+ * must be rejected by the merge layer itself, before any output page is
+ * written.  Consistent multi-field input is supported and is covered by
+ * the end-to-end multi-field compaction regressions.
+ */
+typedef struct TpTestMergeBatch
+{
+	Relation	 index;
+	BlockNumber *roots;
+	uint16		 field_count;
+} TpTestMergeBatch;
+
+static void
+tp_test_merge_batch(void *arg)
+{
+	TpTestMergeBatch	 *merge = arg;
+	TpMergedSegmentResult result;
+
+	(void)tp_merge_segment_batch(
+			merge->index,
+			merge->roots,
+			2,
+			1,
+			InvalidBlockNumber,
+			merge->field_count,
+			&result);
+}
+
+static char *
+tp_test_v6_merge_field_mismatch(Relation index)
+{
+	BlockNumber		 roots[2];
+	TpIndexMetaPage	 metap;
+	TpTestMergeBatch merge;
+
+	roots[0] = tp_test_write_sample_segment(index);
+	roots[1] = tp_test_write_one_term_segment(index, 1, 201, "solo");
+
+	metap			  = tp_get_metapage(index);
+	merge.index		  = index;
+	merge.roots		  = roots;
+	merge.field_count = metap->field_count;
+	pfree(metap);
+
+	return tp_test_expect_sqlstate(
+			tp_test_merge_batch, &merge, ERRCODE_DATA_CORRUPTED);
+}
+
+typedef struct TpTestSegmentAt
+{
+	Relation	index;
+	BlockNumber root;
+	char	   *bytes;
+	uint64		size;
+} TpTestSegmentAt;
+
+static void
+tp_test_set_segment_version(Relation index, BlockNumber root, uint32 version)
+{
+	Buffer			  buf;
+	GenericXLogState *state;
+	Page			  page;
+
+	buf = ReadBuffer(index, root);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, 0);
+	memcpy(PageGetContents(page) + sizeof(uint32), &version, sizeof(version));
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+}
+
+static void
+tp_test_open_segment_at(void *arg)
+{
+	TpTestSegmentAt *at = arg;
+
+	tp_segment_close(tp_segment_open(at->index, at->root));
+}
+
+static void
+tp_test_dump_segment_at(void *arg)
+{
+	TpTestSegmentAt *at = arg;
+	StringInfoData	 str;
+	DumpOutput		 out;
+
+	initStringInfo(&str);
+	dump_init_string(&out, &str);
+	tp_dump_segment_to_output(at->index, at->root, &out);
+}
+
+static void
+tp_test_open_segment_copy(void *arg)
+{
+	TpTestSegmentAt *at = arg;
+	BufFile			*file;
+
+	tp_segment_close(tp_test_open_segment_bytes(at->bytes, at->size, &file));
+	BufFileClose(file);
+}
+
+/*
+ * A header version newer than this build understands must be rejected by
+ * every header reader -- page open, dump, and temp-file open -- rather
+ * than decoded as the current format.
+ */
+static char *
+tp_test_v6_unknown_version(Relation index)
+{
+	TpTestSegmentAt at;
+	uint32			unknown = TP_SEGMENT_FORMAT_VERSION + 1;
+	char		   *at_block;
+	char		   *in_file;
+	char		   *result;
+
+	at.index = index;
+	at.root	 = tp_test_write_sample_segment(index);
+	at.bytes = tp_test_copy_segment_bytes(index, at.root, &at.size);
+	memcpy(at.bytes + sizeof(uint32), &unknown, sizeof(unknown));
+	at_block = psprintf(
+			"unsupported segment format version %u at block", unknown);
+	in_file = psprintf(
+			"unsupported segment format version %u in temp file", unknown);
+
+	tp_test_set_segment_version(index, at.root, unknown);
+	result = tp_test_expect_error(
+			tp_test_open_segment_at, &at, ERRCODE_DATA_CORRUPTED, at_block);
+	if (strcmp(result, "OK") == 0)
+		result = tp_test_expect_error(
+				tp_test_dump_segment_at,
+				&at,
+				ERRCODE_DATA_CORRUPTED,
+				at_block);
+	if (strcmp(result, "OK") == 0)
+		result = tp_test_expect_error(
+				tp_test_open_segment_copy,
+				&at,
+				ERRCODE_DATA_CORRUPTED,
+				in_file);
+	tp_test_set_segment_version(index, at.root, TP_SEGMENT_FORMAT_VERSION);
+
+	pfree(at.bytes);
+	return result;
+}
+
+static char *
+tp_test_publish_sample_l0(Relation index)
+{
+	BlockNumber root;
+
+	root = tp_test_write_sample_segment(index);
+	tp_link_l0_chain_head(index, root, NULL);
+	return pstrdup("OK");
+}
+
+/*
+ * Publish two disjoint two-field segments as the entire L0 chain of a
+ * fresh index.  Both sources agree with each other on field_count, so
+ * the existing "do the selected sources agree with each other" preflight
+ * cannot catch a mismatch against a single-field index; only comparing
+ * against the index's own metapage field_count can.
+ */
+static char *
+tp_test_publish_two_field_pair_l0(Relation index)
+{
+	BlockNumber root_a;
+	BlockNumber root_b;
+
+	root_a = tp_test_write_sample_segment(index);
+	tp_link_l0_chain_head(index, root_a, NULL);
+	root_b = tp_test_write_one_term_segment(index, 2, 301, "gammavariant");
+	tp_link_l0_chain_head(index, root_b, NULL);
+	return pstrdup("OK");
+}
+
+static char *
+tp_test_verify_serial_fieldnorms(Relation index)
+{
+	TpIndexMetaPage	 metap;
+	TpSegmentReader *reader;
+	BlockNumber		 root;
+	char			*result = NULL;
+
+	metap = tp_get_metapage(index);
+	root  = metap->level_heads[0];
+	pfree(metap);
+
+	if (!BlockNumberIsValid(root))
+		return pstrdup("FAIL: serial build has no L0 segment");
+
+	reader = tp_segment_open(index, root);
+	if (reader == NULL)
+		return psprintf("FAIL: could not open segment at block %u", root);
+
+	if (reader->header->field_count < 3 || reader->header->num_docs != 4)
+		result = psprintf(
+				"FAIL: field_count=%u num_docs=%u, expected 3 fields and 4 "
+				"docs",
+				reader->header->field_count,
+				reader->header->num_docs);
+	else if (decode_fieldnorm(tp_segment_get_fieldnorm(reader, 1, 0)) != 1)
+		result = pstrdup("FAIL: field 1 doc 0 norm was not 1");
+	else if (decode_fieldnorm(tp_segment_get_fieldnorm(reader, 1, 1)) != 3)
+		result = pstrdup("FAIL: field 1 doc 1 norm was not 3");
+	else if (decode_fieldnorm(tp_segment_get_fieldnorm(reader, 2, 0)) != 1)
+		result = pstrdup("FAIL: field 2 doc 0 norm was not 1");
+
+	tp_segment_close(reader);
+	return result != NULL ? result : pstrdup("OK");
+}
+
+PG_FUNCTION_INFO_V1(bm25_test_segment_format);
+
+static const struct
+{
+	const char *name;
+	char *(*fn)(Relation index);
+} tp_test_index_cases[] = {
+		{"v6_publish_sample_l0", tp_test_publish_sample_l0},
+		{"v6_publish_two_field_pair_l0", tp_test_publish_two_field_pair_l0},
+		{"v6_merge_field_mismatch", tp_test_v6_merge_field_mismatch},
+		{"v6_unknown_version", tp_test_v6_unknown_version},
+		{"v6_serial_fieldnorms", tp_test_verify_serial_fieldnorms},
+};
+
+Datum
+bm25_test_segment_format(PG_FUNCTION_ARGS)
+{
+	char	*index_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char	*case_name	= text_to_cstring(PG_GETARG_TEXT_PP(1));
+	char	*result;
+	Relation index;
+	size_t	 i;
+
+	if (strcmp(case_name, "legacy_v3_v5_normalization") == 0)
+		PG_RETURN_TEXT_P(
+				cstring_to_text(tp_test_legacy_v3_v5_normalization()));
+
+	index = tp_test_open_index(index_name);
+	if (strcmp(case_name, "v6_roundtrip") == 0 ||
+		strcmp(case_name, "v6_prefix_lookup") == 0 ||
+		strcmp(case_name, "v6_compressed_roundtrip") == 0)
+		result = tp_test_verify_sample_segment(
+				index,
+				tp_test_write_sample_segment(index),
+				strcmp(case_name, "v6_roundtrip") != 0,
+				strcmp(case_name, "v6_compressed_roundtrip") == 0);
+	else
+	{
+		for (i = 0; i < lengthof(tp_test_index_cases); i++)
+			if (strcmp(case_name, tp_test_index_cases[i].name) == 0)
+				break;
+		result = i < lengthof(tp_test_index_cases)
+					   ? tp_test_index_cases[i].fn(index)
+					   : tp_test_v6_expect_index_corrupted(index, case_name);
+	}
+
+	index_close(index, RowExclusiveLock);
+	PG_RETURN_TEXT_P(cstring_to_text(result));
 }
 
 void
@@ -1256,8 +2264,19 @@ validate_terms(TermInfo *terms, uint32 num_terms)
 
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
+		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 		uint64 blocks	  = tp_posting_block_count(terms[i].count);
+
+		if (terms[i].key.field_id == TP_FIELD_ID_INVALID)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid bm25 field identifier in segment term")));
+		if (i > 0 &&
+			tp_term_key_compare(&terms[i - 1].key, &terms[i].key) >= 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("segment terms are not sorted by "
+							"(field_id, lexeme)")));
 
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
@@ -1339,13 +2358,16 @@ tp_write_segment(
 
 	/* Initialize header */
 	memset(&header, 0, sizeof(TpSegmentHeader));
-	header.magic		= TP_SEGMENT_MAGIC;
-	header.version		= TP_SEGMENT_FORMAT_VERSION;
-	header.created_at	= GetCurrentTimestamp();
-	header.num_pages	= 0;
-	header.num_terms	= num_terms;
-	header.level		= 0;
-	header.next_segment = InvalidBlockNumber;
+	header.magic			  = TP_SEGMENT_MAGIC;
+	header.version			  = TP_SEGMENT_FORMAT_VERSION;
+	header.created_at		  = GetCurrentTimestamp();
+	header.num_pages		  = 0;
+	header.num_terms		  = num_terms;
+	header.level			  = 0;
+	header.next_segment		  = InvalidBlockNumber;
+	header.field_count		  = docmap->field_count;
+	header._field_padding	  = 0;
+	header.field_stats_offset = 0;
 
 	/* Dictionary immediately follows header */
 	header.dictionary_offset = sizeof(TpSegmentHeader);
@@ -1376,7 +2398,7 @@ tp_write_segment(
 	string_pos = 0;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
+		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
@@ -1398,11 +2420,15 @@ tp_write_segment(
 	header.strings_offset = writer.current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint32 length	   = terms[i].term_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		TpFieldId field_id	  = terms[i].key.field_id;
+		uint16	  padding	  = 0;
+		uint32	  length	  = terms[i].key.lexeme_len;
+		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
+		tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
+		tp_segment_writer_write(&writer, &padding, sizeof(padding));
 		tp_segment_writer_write(&writer, &length, sizeof(uint32));
-		tp_segment_writer_write(&writer, terms[i].term, length);
+		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
 		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
 	}
 
@@ -1469,7 +2495,8 @@ tp_write_segment(
 						 ItemPointerGetBlockNumber(&terms[i].ctids[j]),
 						 ItemPointerGetOffsetNumber(&terms[i].ctids[j]));
 
-				norm = tp_docmap_get_fieldnorm(docmap, doc_id);
+				norm = tp_docmap_get_fieldnorm(
+						docmap, terms[i].key.field_id, doc_id);
 
 				block_postings[j].doc_id	= doc_id;
 				block_postings[j].frequency = (uint16)terms[i].freqs[j];
@@ -1597,12 +2624,27 @@ tp_write_segment(
 
 	pfree(all_skip_entries);
 
+	/* Write per-field statistics */
+	header.field_stats_offset = writer.current_offset;
+	tp_segment_writer_write(
+			&writer,
+			docmap->field_stats,
+			docmap->field_count * sizeof(TpSegmentFieldStats));
+
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
 	if (docmap->num_docs > 0)
 	{
+		uint64 fieldnorm_bytes;
+
+		if (!tp_fieldnorm_matrix_bytes(
+					docmap->field_count, docmap->num_docs, &fieldnorm_bytes))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("bm25 fieldnorm matrix exceeds addressable "
+							"size")));
 		tp_segment_writer_write(
-				&writer, docmap->fieldnorms, docmap->num_docs * sizeof(uint8));
+				&writer, docmap->fieldnorms, (Size)fieldnorm_bytes);
 	}
 
 	/* Write CTID pages array */
@@ -1838,11 +2880,14 @@ tp_write_segment(
 			existing_header->entries_offset		 = header.entries_offset;
 			existing_header->postings_offset	 = header.postings_offset;
 			existing_header->skip_index_offset	 = header.skip_index_offset;
+			existing_header->field_stats_offset	 = header.field_stats_offset;
 			existing_header->fieldnorm_offset	 = header.fieldnorm_offset;
 			existing_header->ctid_pages_offset	 = header.ctid_pages_offset;
 			existing_header->ctid_offsets_offset = header.ctid_offsets_offset;
 			existing_header->alive_bitset_offset = header.alive_bitset_offset;
 			existing_header->alive_count		 = header.alive_count;
+			existing_header->field_count		 = header.field_count;
+			existing_header->_field_padding		 = 0;
 			existing_header->num_docs			 = header.num_docs;
 			existing_header->total_tokens		 = v5_total_tokens;
 			existing_header->data_size			 = header.data_size;
@@ -1999,71 +3044,18 @@ tp_dump_segment_to_output(
 			   (char *)PageGetContents(header_page) + sizeof(uint32),
 			   sizeof(uint32));
 
-		if (raw_version <= TP_SEGMENT_FORMAT_VERSION_3)
+		if (tp_segment_header_raw_size(raw_version) == 0)
 		{
-			TpSegmentHeaderV3 v3;
-			memcpy(&v3,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeaderV3));
-
-			header.magic			   = v3.magic;
-			header.version			   = v3.version;
-			header.created_at		   = v3.created_at;
-			header.num_pages		   = v3.num_pages;
-			header.data_size		   = (uint64)v3.data_size;
-			header.level			   = v3.level;
-			header.next_segment		   = v3.next_segment;
-			header.dictionary_offset   = (uint64)v3.dictionary_offset;
-			header.strings_offset	   = (uint64)v3.strings_offset;
-			header.entries_offset	   = (uint64)v3.entries_offset;
-			header.postings_offset	   = (uint64)v3.postings_offset;
-			header.skip_index_offset   = (uint64)v3.skip_index_offset;
-			header.fieldnorm_offset	   = (uint64)v3.fieldnorm_offset;
-			header.ctid_pages_offset   = (uint64)v3.ctid_pages_offset;
-			header.ctid_offsets_offset = (uint64)v3.ctid_offsets_offset;
-			header.alive_bitset_offset = 0;
-			header.alive_count		   = v3.num_docs;
-			header.num_terms		   = v3.num_terms;
-			header.num_docs			   = v3.num_docs;
-			header.total_tokens		   = v3.total_tokens;
-			header.page_index		   = v3.page_index;
+			UnlockReleaseBuffer(header_buf);
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("unsupported segment format version %u "
+							"at block %u",
+							raw_version,
+							segment_root)));
 		}
-		else if (raw_version <= TP_SEGMENT_FORMAT_VERSION_4)
-		{
-			TpSegmentHeaderV4 v4;
-
-			memcpy(&v4,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeaderV4));
-
-			header.magic			   = v4.magic;
-			header.version			   = v4.version;
-			header.created_at		   = v4.created_at;
-			header.num_pages		   = v4.num_pages;
-			header.data_size		   = v4.data_size;
-			header.level			   = v4.level;
-			header.next_segment		   = v4.next_segment;
-			header.dictionary_offset   = v4.dictionary_offset;
-			header.strings_offset	   = v4.strings_offset;
-			header.entries_offset	   = v4.entries_offset;
-			header.postings_offset	   = v4.postings_offset;
-			header.skip_index_offset   = v4.skip_index_offset;
-			header.fieldnorm_offset	   = v4.fieldnorm_offset;
-			header.ctid_pages_offset   = v4.ctid_pages_offset;
-			header.ctid_offsets_offset = v4.ctid_offsets_offset;
-			header.alive_bitset_offset = 0;
-			header.alive_count		   = v4.num_docs;
-			header.num_terms		   = v4.num_terms;
-			header.num_docs			   = v4.num_docs;
-			header.total_tokens		   = v4.total_tokens;
-			header.page_index		   = v4.page_index;
-		}
-		else
-		{
-			memcpy(&header,
-				   PageGetContents(header_page),
-				   sizeof(TpSegmentHeader));
-		}
+		tp_segment_decode_header(
+				PageGetContents(header_page), raw_version, &header);
 	}
 
 	/* Hex dump in full mode (file output) */
@@ -2108,6 +3100,7 @@ tp_dump_segment_to_output(
 	dump_printf(out, "Data size: %" PRIu64 " bytes\n", header.data_size);
 	dump_printf(out, "Level: %u\n", header.level);
 	dump_printf(out, "Page index: block %u\n", header.page_index);
+	dump_printf(out, "Field count: %u\n", header.field_count);
 	dump_printf(
 			out, "Alive: %u / %u docs\n", header.alive_count, header.num_docs);
 	if (header.alive_bitset_offset > 0)
@@ -2125,6 +3118,27 @@ tp_dump_segment_to_output(
 			out,
 			"Total tokens: %llu\n",
 			(unsigned long long)header.total_tokens);
+	if (header.version >= TP_SEGMENT_FORMAT_VERSION_6 &&
+		header.field_stats_offset > 0)
+	{
+		TpSegmentReader *reader = tp_segment_open(index, segment_root);
+		TpFieldId		 field_id;
+
+		dump_printf(out, "\n=== FIELD STATISTICS ===\n");
+		for (field_id = 0; field_id < header.field_count; field_id++)
+		{
+			TpSegmentFieldStats stats;
+
+			tp_segment_read_field_stats(reader, field_id, &stats);
+			dump_printf(
+					out,
+					"  field %u: populated=%llu total_tokens=%llu\n",
+					field_id,
+					(unsigned long long)stats.populated_docs,
+					(unsigned long long)stats.total_tokens);
+		}
+		tp_segment_close(reader);
+	}
 
 	/* Section offsets */
 	dump_printf(out, "\n=== SECTION OFFSETS ===\n");
@@ -2137,6 +3151,11 @@ tp_dump_segment_to_output(
 	dump_printf(out, "Postings offset: %" PRIu64 "\n", header.postings_offset);
 	dump_printf(
 			out, "Fieldnorm offset: %" PRIu64 "\n", header.fieldnorm_offset);
+	if (header.version >= TP_SEGMENT_FORMAT_VERSION_6)
+		dump_printf(
+				out,
+				"Field stats offset: %" PRIu64 "\n",
+				header.field_stats_offset);
 	dump_printf(
 			out, "CTID pages offset: %" PRIu64 "\n", header.ctid_pages_offset);
 	dump_printf(
@@ -2222,15 +3241,15 @@ tp_dump_segment_to_output(
 
 		for (i = 0; i < terms_to_show; i++)
 		{
-			char *term_text;
+			TpTermKey key;
 
-			term_text = tp_segment_read_term_at_index(
-					reader, &header, string_offsets, i);
+			tp_segment_read_term_key_at_index(
+					reader, &header, string_offsets, i, &key);
 
-			if (strlen(term_text) > 1024)
+			if (strlen(key.lexeme) > 1024)
 			{
 				dump_printf(out, "  [%u] ERROR: Invalid string length\n", i);
-				pfree(term_text);
+				pfree((char *)key.lexeme);
 				continue;
 			}
 
@@ -2241,9 +3260,10 @@ tp_dump_segment_to_output(
 
 				dump_printf(
 						out,
-						"  [%04u] '%-30s' (docs=%4u, blocks=%4u)\n",
+						"  [%04u] field=%u '%-30s' (docs=%4u, blocks=%4u)\n",
 						i,
-						term_text,
+						key.field_id,
+						key.lexeme,
 						entry.doc_freq,
 						entry.block_count);
 
@@ -2316,7 +3336,7 @@ tp_dump_segment_to_output(
 				}
 			}
 
-			pfree(term_text);
+			pfree((char *)key.lexeme);
 		}
 
 		if (header.num_terms > terms_to_show)

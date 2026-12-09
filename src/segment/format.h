@@ -12,6 +12,7 @@
 #include <utils/timestamp.h>
 
 #include "compat.h"
+#include "index/fields.h"
 
 /*
  * Page types for segment pages.
@@ -43,7 +44,9 @@ typedef struct TpPageIndexSpecial
  */
 #define TP_SEGMENT_FORMAT_VERSION_3 3 /* Legacy: uint32 offsets */
 #define TP_SEGMENT_FORMAT_VERSION_4 4 /* Legacy: no alive bitset */
-#define TP_SEGMENT_FORMAT_VERSION	5 /* Current: alive bitset */
+#define TP_SEGMENT_FORMAT_VERSION_5 5 /* Legacy: alive bitset */
+#define TP_SEGMENT_FORMAT_VERSION_6 6 /* Field-aware segments */
+#define TP_SEGMENT_FORMAT_VERSION	TP_SEGMENT_FORMAT_VERSION_6
 
 /*
  * V3 legacy segment header - preserved for reading old segments.
@@ -102,7 +105,7 @@ typedef struct TpSegmentHeaderV4
 /*
  * Segment header - stored on the first page (V5: alive bitset)
  */
-typedef struct TpSegmentHeader
+typedef struct TpSegmentHeaderV5
 {
 	/* Metadata */
 	uint32		magic;		/* TP_SEGMENT_MAGIC */
@@ -138,7 +141,50 @@ typedef struct TpSegmentHeader
 
 	/* Page index reference */
 	BlockNumber page_index; /* First page of the page index */
+} TpSegmentHeaderV5;
+
+typedef struct TpSegmentFieldStats
+{
+	uint64 populated_docs;
+	uint64 total_tokens;
+} TpSegmentFieldStats;
+
+/*
+ * Segment header - stored on the first page (V6: field-aware segments)
+ */
+typedef struct TpSegmentHeader
+{
+	/* V5 prefix */
+	uint32		magic;				 /* TP_SEGMENT_MAGIC */
+	uint32		version;			 /* Format version */
+	TimestampTz created_at;			 /* Creation time */
+	uint32		num_pages;			 /* Total pages in segment */
+	uint64		data_size;			 /* Total data bytes */
+	uint32		level;				 /* Storage level (0 for memtable flush) */
+	BlockNumber next_segment;		 /* Next segment in chain */
+	uint64		dictionary_offset;	 /* Offset to TpDictionary */
+	uint64		strings_offset;		 /* Offset to string pool */
+	uint64		entries_offset;		 /* Offset to TpDictEntry array */
+	uint64		postings_offset;	 /* Offset to posting data (blocks) */
+	uint64		skip_index_offset;	 /* Offset to skip index */
+	uint64		fieldnorm_offset;	 /* Offset to fieldnorm table */
+	uint64		ctid_pages_offset;	 /* Offset to BlockNumber array */
+	uint64		ctid_offsets_offset; /* Offset to OffsetNumber array */
+	uint64		alive_bitset_offset; /* Offset to alive bitset data */
+	uint32		alive_count;		 /* Number of alive docs (bits set) */
+	uint32		num_terms;			 /* Total unique terms */
+	uint32		num_docs;			 /* Total documents */
+	uint64		total_tokens;		 /* Sum of all document lengths */
+	BlockNumber page_index;			 /* First page of the page index */
+
+	/* V6 append-only tail */
+	uint16 field_count;
+	uint16 _field_padding;
+	uint64 field_stats_offset;
 } TpSegmentHeader;
+
+/* Bytes of a V6 header laid out exactly like TpSegmentHeaderV5 */
+#define TP_SEGMENT_V5_PREFIX_SIZE offsetof(TpSegmentHeader, field_count)
 
 /*
  * Dictionary structure for fast term lookup
@@ -172,6 +218,15 @@ typedef struct TpStringEntry
 	char   text[FLEXIBLE_ARRAY_MEMBER]; /* String text (variable length) */
 	/* Immediately after text: uint32 dict_entry_offset */
 } TpStringEntry;
+
+typedef struct TpStringEntryV6
+{
+	TpFieldId field_id;
+	uint16	  _padding;
+	uint32	  length;
+	char	  text[FLEXIBLE_ARRAY_MEMBER];
+	/* Immediately after text: uint32 dict_entry_offset */
+} TpStringEntryV6;
 
 /*
  * V3 legacy dictionary entry - 12 bytes

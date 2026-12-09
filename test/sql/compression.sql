@@ -201,7 +201,6 @@ SELECT count(*) FROM (SELECT 1 FROM mixed_docs2
 ORDER BY content <@> to_bm25query('date', 'mixed_idx2')) sub;
 
 -- Clean up
-DROP TABLE mixed_docs2;
 
 -- Small compressed blocks near the last data page must not read a full
 -- maximum-size block from disk. Long lexemes place postings near that boundary.
@@ -240,4 +239,24 @@ ORDER BY content <@> to_bm25query(repeat('h', 1950),
 DROP TABLE compression_boundary;
 RESET enable_seqscan;
 RESET default_text_search_config;
+\set VERBOSITY terse
+CREATE FUNCTION bm25_test_segment_format(index_name text, case_name text)
+RETURNS text
+AS '$libdir/pg_textsearch', 'bm25_test_segment_format'
+LANGUAGE C STRICT;
+\set VERBOSITY default
+
+\a
+\t
+
+SELECT bm25_test_segment_format('mixed_idx2', 'v6_compressed_roundtrip');
+
+\a
+\t
+
+DROP FUNCTION bm25_test_segment_format(text, text);
+
+-- Clean up
+DROP TABLE mixed_docs2;
+
 DROP EXTENSION pg_textsearch CASCADE;

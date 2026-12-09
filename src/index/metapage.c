@@ -9,25 +9,55 @@
  */
 #include <postgres.h>
 
+#include <access/genam.h>
+#include <access/generic_xlog.h>
 #include <miscadmin.h>
 #include <nodes/pg_list.h>
 #include <storage/bufmgr.h>
 #include <storage/bufpage.h>
+#include <utils/builtins.h>
 #include <utils/memutils.h>
 #include <utils/rel.h>
 
 #include "constants.h"
 #include "debug/injection.h"
+#include "index/fields.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
+#include "segment/segment.h"
+
+static void
+tp_metapage_init_legacy_dense(Relation index, TpIndexMetaPage metap)
+{
+	/*
+	 * Pre-v10 pages persist the analyzer OID; prefer it over the mutable
+	 * reloption name so a renamed text search configuration still works.
+	 */
+	memset(metap->field_stats, 0, sizeof(metap->field_stats));
+	if (OidIsValid(metap->text_config_oid))
+	{
+		memset(metap->fields, 0, sizeof(metap->fields));
+		metap->fields[0].input_type = index->rd_opcintype[0];
+	}
+	else
+		tp_index_load_fields(index, metap->fields);
+	metap->field_count					 = 1;
+	metap->_field_padding				 = 0;
+	metap->fields[0].text_config_oid	 = metap->text_config_oid;
+	metap->field_stats[0].populated_docs = metap->total_docs;
+	metap->field_stats[0].total_tokens	 = metap->total_len;
+	metap->capabilities |= TP_METAPAGE_LEGACY_DENSE_STATS;
+}
 
 /*
  * Initialize Tapir index metapage
  */
 void
-tp_init_metapage(Page page, Oid text_config_oid)
+tp_init_metapage(Relation index, Page page)
 {
 	TpIndexMetaPage metap;
 	PageHeader		phdr;
+	uint16			field_count;
 	int				i;
 
 	/*
@@ -38,7 +68,6 @@ tp_init_metapage(Page page, Oid text_config_oid)
 
 	metap->magic			   = TP_METAPAGE_MAGIC;
 	metap->version			   = TP_METAPAGE_VERSION;
-	metap->text_config_oid	   = text_config_oid;
 	metap->total_docs		   = 0;
 	metap->_unused_total_terms = 0;
 	metap->total_len		   = 0;
@@ -61,6 +90,11 @@ tp_init_metapage(Page page, Oid text_config_oid)
 	metap->memtable_tail_blkno = InvalidBlockNumber;
 	metap->pending_free_head   = InvalidBlockNumber;
 	metap->capabilities		   = TP_METAPAGE_ALL_DOCUMENTS_INDEXED;
+	field_count				   = tp_index_field_count(index);
+	tp_index_load_fields(index, metap->fields);
+	metap->field_count	   = field_count;
+	metap->_field_padding  = 0;
+	metap->text_config_oid = metap->fields[0].text_config_oid;
 
 	/* Update page header to reflect that we've used space for metapage */
 	phdr		   = (PageHeader)page;
@@ -100,17 +134,12 @@ tp_validate_metapage_version(Relation index, TpIndexMetaPage metap)
 	/*
 	 * Check version compatibility.
 	 *
-	 * v9 appends capability flags.  v8 and v7 are read-compatible;
-	 * v7 is the on-disk memtable redesign (issue #374), while v8
-	 * adds pending_free_head.  v6 is read-compatible (issue #383):
-	 * the layout is
-	 * byte-identical up through level_counts[]; v7 only appends
-	 * memtable_head_blkno and memtable_tail_blkno.  We accept
-	 * v6 here and normalize the missing fields to
-	 * InvalidBlockNumber in the returned copy.  The first
-	 * metapage mutation upgrades the on-disk page to v7
-	 * atomically via tp_metapage_upgrade_to_current() inside
-	 * the surrounding GenericXLog record.
+	 * v10 appends field descriptors/statistics.  v9 appends capability
+	 * flags.  v8 and v7 are read-compatible; v7 is the on-disk memtable
+	 * redesign (issue #374), while v8 adds pending_free_head.  v6 is
+	 * read-compatible (issue #383): the layout is byte-identical up
+	 * through level_counts[]; v7 only appends memtable_head_blkno and
+	 * memtable_tail_blkno.
 	 *
 	 * v6 with a non-Invalid _unused_docid_page (formerly
 	 * first_docid_page) is also accepted here.  It indicates
@@ -129,6 +158,7 @@ tp_validate_metapage_version(Relation index, TpIndexMetaPage metap)
 	 * REINDEX as before.
 	 */
 	if (metap->version != TP_METAPAGE_VERSION &&
+		metap->version != TP_METAPAGE_VERSION_V9 &&
 		metap->version != TP_METAPAGE_VERSION_V8 &&
 		metap->version != TP_METAPAGE_VERSION_V7 &&
 		metap->version != TP_METAPAGE_VERSION_V6)
@@ -179,12 +209,40 @@ tp_metapage_copy_from_page(Relation index, Page page)
 	result = palloc0(sizeof(TpIndexMetaPageData));
 	if (metap->version == TP_METAPAGE_VERSION)
 	{
+		/*
+		 * field_count indexes the fixed fields[]/field_stats[] arrays, and
+		 * GenericXLog replays only up to pd_lower, so a page whose used area
+		 * stops short of the struct has an unreliable tail.
+		 */
+		if (metap->field_count == 0 || metap->field_count > INDEX_MAX_KEYS)
+			ereport(ERROR,
+					(errcode(ERRCODE_INDEX_CORRUPTED),
+					 errmsg("corrupt pg_textsearch metapage for \"%s\": %s",
+							RelationGetRelationName(index),
+							"field count is out of range")));
+		if ((Size)((PageHeader)page)->pd_lower <
+			SizeOfPageHeaderData + sizeof(TpIndexMetaPageData))
+			ereport(ERROR,
+					(errcode(ERRCODE_INDEX_CORRUPTED),
+					 errmsg("corrupt pg_textsearch metapage for \"%s\": %s",
+							RelationGetRelationName(index),
+							"field descriptor and statistics arrays are "
+							"truncated")));
+
 		memcpy(result, metap, sizeof(TpIndexMetaPageData));
+		/* Legacy query consumers also address persisted key ordinal zero. */
+		result->text_config_oid = result->fields[0].text_config_oid;
+	}
+	else if (metap->version == TP_METAPAGE_VERSION_V9)
+	{
+		memcpy(result, metap, TP_INDEX_METAPAGE_DATA_SIZE_V9);
+		tp_metapage_init_legacy_dense(index, result);
 	}
 	else if (metap->version == TP_METAPAGE_VERSION_V8)
 	{
 		memcpy(result, metap, TP_INDEX_METAPAGE_DATA_SIZE_V8);
 		result->capabilities = 0;
+		tp_metapage_init_legacy_dense(index, result);
 	}
 	else if (metap->version == TP_METAPAGE_VERSION_V7)
 	{
@@ -192,6 +250,7 @@ tp_metapage_copy_from_page(Relation index, Page page)
 		memcpy(result, metap, TP_INDEX_METAPAGE_DATA_SIZE_V7);
 		result->pending_free_head = InvalidBlockNumber;
 		result->capabilities	  = 0;
+		tp_metapage_init_legacy_dense(index, result);
 	}
 	else
 	{
@@ -201,6 +260,7 @@ tp_metapage_copy_from_page(Relation index, Page page)
 		result->memtable_tail_blkno = InvalidBlockNumber;
 		result->pending_free_head	= InvalidBlockNumber;
 		result->capabilities		= 0;
+		tp_metapage_init_legacy_dense(index, result);
 	}
 
 	return result;
@@ -278,6 +338,7 @@ tp_metapage_upgrade_to_current(Relation index, Page page)
 		return;
 
 	if (metap->version != TP_METAPAGE_VERSION_V6 &&
+		metap->version != TP_METAPAGE_VERSION_V9 &&
 		metap->version != TP_METAPAGE_VERSION_V7 &&
 		metap->version != TP_METAPAGE_VERSION_V8)
 		ereport(ERROR,
@@ -334,7 +395,10 @@ tp_metapage_upgrade_to_current(Relation index, Page page)
 	if (metap->version < TP_METAPAGE_VERSION_V8)
 		metap->pending_free_head = InvalidBlockNumber;
 
-	metap->capabilities = 0;
+	if (metap->version < TP_METAPAGE_VERSION_V9)
+		metap->capabilities = 0;
+
+	tp_metapage_init_legacy_dense(index, metap);
 
 	metap->version = TP_METAPAGE_VERSION;
 
@@ -344,11 +408,182 @@ tp_metapage_upgrade_to_current(Relation index, Page page)
 	 * and would otherwise zero the new fields on replay.
 	 */
 	{
-		Size v8_pd_lower = SizeOfPageHeaderData + sizeof(TpIndexMetaPageData);
-		phdr			 = (PageHeader)page;
-		if (phdr->pd_lower < v8_pd_lower)
-			phdr->pd_lower = v8_pd_lower;
+		Size current_pd_lower = SizeOfPageHeaderData +
+								sizeof(TpIndexMetaPageData);
+		phdr = (PageHeader)page;
+		if (phdr->pd_lower < current_pd_lower)
+			phdr->pd_lower = current_pd_lower;
 	}
+}
+
+PG_FUNCTION_INFO_V1(tp_test_force_legacy_dense_v9);
+
+Datum
+tp_test_force_legacy_dense_v9(PG_FUNCTION_ARGS)
+{
+	char			 *index_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	Oid				  index_oid;
+	Relation		  index;
+	Buffer			  buf;
+	Page			  page;
+	PageHeader		  phdr;
+	GenericXLogState *state;
+	TpIndexMetaPage	  metap;
+
+	index_oid = tp_resolve_index_name_shared(index_name);
+	if (!OidIsValid(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("index \"%s\" not found", index_name)));
+
+	index = index_open(index_oid, RowExclusiveLock);
+	if (tp_index_field_count(index) != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("legacy dense v9 fixture requires a single-key "
+						"index")));
+
+	buf = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+	metap = (TpIndexMetaPage)PageGetContents(page);
+	phdr  = (PageHeader)page;
+
+	if (metap->version != TP_METAPAGE_VERSION)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("legacy dense v9 fixture requires a v%u metapage",
+						TP_METAPAGE_VERSION)));
+
+	memset(metap->fields, 0, sizeof(metap->fields));
+	memset(metap->field_stats, 0, sizeof(metap->field_stats));
+	metap->field_count	  = 0;
+	metap->_field_padding = 0;
+	metap->capabilities &= ~TP_METAPAGE_LEGACY_DENSE_STATS;
+	metap->version = TP_METAPAGE_VERSION_V9;
+	phdr->pd_lower = SizeOfPageHeaderData + TP_INDEX_METAPAGE_DATA_SIZE_V9;
+
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+	index_close(index, RowExclusiveLock);
+
+	PG_RETURN_INT32(TP_METAPAGE_VERSION_V9);
+}
+
+/*
+ * Replace the whole metapage image (contents plus pd_lower).
+ *
+ * Test-only.  The corruption fixture below writes states the production
+ * writers never produce so the read path's fail-closed checks can be
+ * proven from SQL, and then puts the original bytes back.  The restore
+ * has to rewrite the full image, not just the corrupted scalars: a
+ * write that lowers pd_lower makes GenericXLog treat the rest of the
+ * page as a hole and zero it, which would otherwise drop the field
+ * descriptors and statistics permanently.
+ */
+static void
+tp_test_write_metapage_image(
+		Relation index, const TpIndexMetaPageData *in, uint16 pd_lower)
+{
+	Buffer			  buf;
+	Page			  page;
+	GenericXLogState *state;
+
+	buf = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+
+	memcpy(PageGetContents(page), in, sizeof(*in));
+	((PageHeader)page)->pd_lower = pd_lower;
+
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+}
+
+static void
+tp_test_read_metapage(void *index)
+{
+	pfree(tp_get_metapage((Relation)index));
+}
+
+PG_FUNCTION_INFO_V1(bm25_test_metapage_corruption);
+
+/*
+ * Corrupt one piece of the v10 field metadata, confirm tp_get_metapage()
+ * rejects the page with ERRCODE_INDEX_CORRUPTED, then restore the
+ * original bytes so the index stays usable for the rest of the test.
+ */
+Datum
+bm25_test_metapage_corruption(PG_FUNCTION_ARGS)
+{
+	char			   *index_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	char			   *case_name  = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	Oid					index_oid;
+	Relation			index;
+	TpIndexMetaPageData saved;
+	TpIndexMetaPageData corrupt;
+	uint16				saved_pd_lower;
+	uint16				corrupt_pd_lower;
+	char			   *result;
+	Buffer				buf;
+	Page				page;
+
+	index_oid = tp_resolve_index_name_shared(index_name);
+	if (!OidIsValid(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("index \"%s\" not found", index_name)));
+
+	index = index_open(index_oid, RowExclusiveLock);
+
+	buf = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	page = BufferGetPage(buf);
+	memcpy(&saved, PageGetContents(page), sizeof(saved));
+	saved_pd_lower = ((PageHeader)page)->pd_lower;
+	UnlockReleaseBuffer(buf);
+
+	if (saved.version != TP_METAPAGE_VERSION)
+	{
+		index_close(index, RowExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("metapage corruption fixture requires a v%u metapage",
+						TP_METAPAGE_VERSION)));
+	}
+
+	memcpy(&corrupt, &saved, sizeof(corrupt));
+	corrupt_pd_lower = saved_pd_lower;
+
+	if (strcmp(case_name, "field_count_zero") == 0)
+		corrupt.field_count = 0;
+	else if (strcmp(case_name, "field_count_overflow") == 0)
+		corrupt.field_count = (uint16)INDEX_MAX_KEYS + 1;
+	else if (strcmp(case_name, "truncated_fields") == 0)
+		corrupt_pd_lower = SizeOfPageHeaderData + sizeof(TpIndexMetaPageData) -
+						   1;
+	else
+	{
+		index_close(index, RowExclusiveLock);
+		PG_RETURN_TEXT_P(cstring_to_text(psprintf(
+				"FAIL: unknown metapage corruption case '%s'", case_name)));
+	}
+
+	tp_test_write_metapage_image(index, &corrupt, corrupt_pd_lower);
+
+	result = tp_test_expect_sqlstate(
+			tp_test_read_metapage, index, ERRCODE_INDEX_CORRUPTED);
+
+	/* Restore the page before anything else can read it. */
+	tp_test_write_metapage_image(index, &saved, saved_pd_lower);
+
+	index_close(index, RowExclusiveLock);
+
+	PG_RETURN_TEXT_P(cstring_to_text(result));
 }
 
 /*

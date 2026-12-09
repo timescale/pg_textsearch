@@ -711,3 +711,476 @@ BEGIN
     DROP TABLE IF EXISTS comp_tapir;
 END;
 $$ LANGUAGE plpgsql;
+
+-- ---------------------------------------------------------------------
+-- Multi-field weighted BM25 reference scorer (correctness oracle check)
+-- ---------------------------------------------------------------------
+--
+-- multi_field_bm25_reference() recomputes, purely in SQL from the heap,
+-- the same weighted multi-field BM25 ranking that the internal exhaustive
+-- scorer produces, so the C implementation can be compared against an
+-- independent implementation instead of against itself.
+--
+-- p_columns / p_configs are ordered by index key ordinal: p_columns[f + 1]
+-- is the heap column indexed at zero-based field ordinal f and
+-- p_configs[f + 1] is that ordinal's text search configuration.
+--
+-- p_clauses uses the internal scaffold grammar consumed by
+-- bm25_test_score_fields():
+--
+--     field_id ':' weight ':' term [' ' term]...  [';' <next clause>]
+--
+-- Terms are already-analyzed lexemes; a repeated term raises that term's
+-- query frequency, exactly like a repeated lexeme in a query vector.
+--
+-- Statistics follow the field-scoped sparse rule: a field's average
+-- document length divides that field's raw token total by the number of
+-- documents that produced at least one token for the field, so empty,
+-- NULL and stopword-only fields do not drag the average down.  The IDF
+-- corpus size stays the index-wide document count, and every per-document
+-- length is fieldnorm-quantized exactly like the stored norm byte.
+--
+-- A document that has no term in a clause's field contributes exactly
+-- zero for that clause (the LEFT JOIN yields NULL, which SUM skips), and
+-- the candidate set is the union of the ranked fields' postings.
+CREATE OR REPLACE FUNCTION multi_field_bm25_reference(
+    p_table_name text,
+    p_columns text[],
+    p_configs text[],
+    p_clauses text,
+    p_k1 float8,
+    p_b float8
+) RETURNS TABLE(rank integer, doc_ctid tid, score float8) AS $$
+DECLARE
+    v_field integer;
+    v_clause text;
+    v_parts text[];
+    v_total_docs bigint;
+BEGIN
+    CREATE TEMP TABLE mf_ref_docs(
+        doc_ctid tid,
+        field_id integer,
+        raw_len integer,
+        quant_len integer) ON COMMIT DROP;
+    CREATE TEMP TABLE mf_ref_tf(
+        doc_ctid tid,
+        field_id integer,
+        term text,
+        tf integer) ON COMMIT DROP;
+    CREATE TEMP TABLE mf_ref_clause(
+        field_id integer,
+        weight float8,
+        term text,
+        qf integer) ON COMMIT DROP;
+
+    -- One heap row is one document, including rows whose indexed columns
+    -- are all NULL or empty.
+    EXECUTE format('SELECT count(*) FROM %I', p_table_name)
+    INTO v_total_docs;
+
+    FOR v_field IN 0 .. array_length(p_columns, 1) - 1 LOOP
+        EXECUTE format($sql$
+            INSERT INTO mf_ref_docs
+            SELECT t.ctid,
+                   %s,
+                   COALESCE(s.raw_len, 0),
+                   fieldnorm_quantize(COALESCE(s.raw_len, 0))
+            FROM %I t
+            LEFT JOIN LATERAL (
+                SELECT SUM(COALESCE(array_length(
+                           string_to_array(v.positions::text, ','), 1),
+                           1))::integer AS raw_len
+                FROM unnest(to_tsvector(%L, t.%I))
+                    AS v(lexeme, positions, weights)
+            ) s ON true
+        $sql$, v_field, p_table_name, p_configs[v_field + 1],
+              p_columns[v_field + 1]);
+
+        EXECUTE format($sql$
+            INSERT INTO mf_ref_tf
+            SELECT t.ctid,
+                   %s,
+                   v.lexeme,
+                   COALESCE(array_length(
+                       string_to_array(v.positions::text, ','), 1),
+                       1)::integer
+            FROM %I t,
+                 LATERAL unnest(to_tsvector(%L, t.%I))
+                     AS v(lexeme, positions, weights)
+        $sql$, v_field, p_table_name, p_configs[v_field + 1],
+              p_columns[v_field + 1]);
+    END LOOP;
+
+    FOREACH v_clause IN ARRAY string_to_array(p_clauses, ';') LOOP
+        v_parts := string_to_array(v_clause, ':');
+        INSERT INTO mf_ref_clause
+        SELECT v_parts[1]::integer,
+               v_parts[2]::float8,
+               t.term,
+               count(*)::integer
+        FROM unnest(string_to_array(v_parts[3], ' ')) AS t(term)
+        WHERE t.term <> ''
+        GROUP BY t.term;
+    END LOOP;
+
+    RETURN QUERY
+    WITH field_stats AS (
+        SELECT d.field_id,
+               SUM(d.raw_len)::float8 AS tokens,
+               SUM(CASE WHEN d.raw_len > 0 THEN 1 ELSE 0 END)::float8
+                   AS populated
+        FROM mf_ref_docs d
+        GROUP BY d.field_id
+    ),
+    field_df AS (
+        SELECT f.field_id,
+               f.term,
+               count(DISTINCT f.doc_ctid)::float8 AS doc_freq
+        FROM mf_ref_tf f
+        GROUP BY f.field_id, f.term
+    ),
+    candidates AS (
+        SELECT DISTINCT f.doc_ctid
+        FROM mf_ref_tf f
+        JOIN mf_ref_clause c
+          ON c.field_id = f.field_id AND c.term = f.term
+    ),
+    scored AS (
+        SELECT cd.doc_ctid,
+               COALESCE(SUM(
+                   c.weight * c.qf *
+                   ln(1 + (v_total_docs - fd.doc_freq + 0.5)
+                          / (fd.doc_freq + 0.5)) *
+                   (f.tf * (p_k1 + 1)) /
+                   (f.tf + p_k1 * (1 - p_b + p_b * d.quant_len /
+                                   (fs.tokens / fs.populated)))
+               ), 0)::float8 AS score
+        FROM candidates cd
+        CROSS JOIN mf_ref_clause c
+        JOIN field_df fd
+          ON fd.field_id = c.field_id AND fd.term = c.term
+        JOIN field_stats fs
+          ON fs.field_id = c.field_id AND fs.populated > 0
+        JOIN mf_ref_docs d
+          ON d.doc_ctid = cd.doc_ctid AND d.field_id = c.field_id
+        LEFT JOIN mf_ref_tf f
+          ON f.doc_ctid = cd.doc_ctid
+         AND f.field_id = c.field_id
+         AND f.term = c.term
+        GROUP BY cd.doc_ctid
+    )
+    SELECT (row_number() OVER (ORDER BY sc.score DESC, sc.doc_ctid))::integer,
+           sc.doc_ctid,
+           sc.score
+    FROM scored sc
+    ORDER BY sc.score DESC, sc.doc_ctid;
+
+    DROP TABLE IF EXISTS mf_ref_docs;
+    DROP TABLE IF EXISTS mf_ref_tf;
+    DROP TABLE IF EXISTS mf_ref_clause;
+END;
+$$ LANGUAGE plpgsql;
+
+-- Compare the internal exhaustive scorer against the SQL reference above.
+-- Both sides are ordered (score DESC, CTID ASC), so ranks line up and a
+-- mismatch in CTID identity, score or ordering fails the comparison.
+--
+-- The comparison fails closed: a clause whose terms match nothing leaves
+-- both sides empty, which must not report success, so a non-empty oracle
+-- result is required.  Callers that legitimately expect no candidate must
+-- assert that directly instead of through this validator.
+CREATE OR REPLACE FUNCTION validate_multi_field_bm25(
+    p_index_name text,
+    p_table_name text,
+    p_columns text[],
+    p_configs text[],
+    p_clauses text,
+    p_k1 float8,
+    p_b float8,
+    p_limit integer DEFAULT 100
+) RETURNS boolean AS $$
+DECLARE
+    v_match boolean;
+    v_oracle_count bigint;
+    v_reference_count bigint;
+BEGIN
+    SELECT count(o.rank), count(r.rank), bool_and(
+        o.doc_ctid IS NOT DISTINCT FROM r.doc_ctid
+        AND ROUND(o.score::numeric, 4)
+            IS NOT DISTINCT FROM ROUND(r.score::numeric, 4)
+    ) INTO v_oracle_count, v_reference_count, v_match
+    FROM bm25_test_score_fields(p_index_name, p_clauses, p_limit) o
+    FULL OUTER JOIN (
+        SELECT r.rank, r.doc_ctid, r.score
+        FROM multi_field_bm25_reference(
+                 p_table_name, p_columns, p_configs, p_clauses, p_k1, p_b) r
+        WHERE r.rank <= p_limit
+    ) r USING (rank);
+
+    RETURN v_oracle_count > 0
+       AND v_oracle_count = v_reference_count
+       AND COALESCE(v_match, false);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Compare the internal exhaustive scorer against the public <@> index
+-- scan for a single-field query on field ordinal zero.  <@> exposes the
+-- negation of the internal positive score and orders ascending, so the
+-- two orderings coincide and the scores must be exact negations.
+--
+-- LIMITATION: this validator does not actually exercise the index
+-- scan's internal Block-Max WAND (BMW) computation. Its "index scan"
+-- side casts the <@> expression (`(t.col <@> ...)::float8`), and the
+-- planner only substitutes the AM's cached BMW score into a SELECTed
+-- <@> expression when that expression is byte-for-byte identical to a
+-- separate ORDER BY entry (see replace_scores_in_targetlist() in
+-- src/planner/hooks.c); the cast breaks that match, so Postgres
+-- re-evaluates the SELECTed value via the standalone scorer instead of
+-- reading BMW's cached score/order. This validator therefore compares
+-- the oracle against the standalone scorer, not against BMW -- it
+-- cannot catch a BMW-internal scoring or ranking regression. Use a
+-- direct BMW index-scan order comparison (see the mf_wrap_* section in
+-- multi_field_ranking.sql) to validate BMW itself.
+--
+-- The comparison fails closed: a query whose terms match nothing leaves
+-- both sides empty, which must not report success, and a query that
+-- analyzes to no lexeme at all is a test-authoring error and raises.
+CREATE OR REPLACE FUNCTION validate_field_oracle_vs_index(
+    p_table_name text,
+    p_text_column text,
+    p_index_name text,
+    p_query text,
+    p_text_config text,
+    p_limit integer DEFAULT 10
+) RETURNS boolean AS $$
+DECLARE
+    v_terms text;
+    v_match boolean;
+    v_oracle_count bigint;
+    v_index_count bigint;
+    v_saved_log_scores text;
+BEGIN
+    -- Keep per-row BM25 NOTICEs out of the helper's internal queries.
+    v_saved_log_scores := current_setting('pg_textsearch.log_scores', true);
+    IF v_saved_log_scores IS DISTINCT FROM 'off' THEN
+        BEGIN
+            PERFORM set_config('pg_textsearch.log_scores', 'off', true);
+        EXCEPTION WHEN insufficient_privilege THEN
+            v_saved_log_scores := NULL;
+        END;
+    END IF;
+
+    -- Repeat each lexeme once per position so the scaffold derives the
+    -- same query frequencies the query vector carries.
+    EXECUTE format($sql$
+        SELECT string_agg(l.lexeme, ' ')
+        FROM (
+            SELECT v.lexeme,
+                   COALESCE(array_length(
+                       string_to_array(v.positions::text, ','), 1), 1) AS n
+            FROM unnest(to_tsvector(%L, %L))
+                AS v(lexeme, positions, weights)
+        ) l, LATERAL generate_series(1, l.n)
+    $sql$, p_text_config, p_query) INTO v_terms;
+
+    IF v_terms IS NULL THEN
+        RAISE EXCEPTION 'query "%" analyzes to no lexeme under text '
+                        'search configuration "%", so the oracle '
+                        'comparison would be vacuous', p_query,
+                        p_text_config;
+    END IF;
+
+    EXECUTE format($sql$
+        CREATE TEMP TABLE mf_oracle_index_scan ON COMMIT DROP AS
+        SELECT t.ctid AS doc_ctid,
+               (t.%I <@> to_bm25query(%L, %L))::float8 AS score
+        FROM %I t
+        WHERE t.%I IS NOT NULL
+        ORDER BY t.%I <@> to_bm25query(%L, %L)
+        LIMIT %s
+    $sql$, p_text_column, p_query, p_index_name,
+          p_table_name, p_text_column,
+          p_text_column, p_query, p_index_name, p_limit);
+
+    SELECT count(o.rank), count(i.rank), bool_and(
+        o.doc_ctid IS NOT DISTINCT FROM i.doc_ctid
+        AND ROUND(o.score::numeric, 4)
+            IS NOT DISTINCT FROM ROUND((-i.score)::numeric, 4)
+    ) INTO v_oracle_count, v_index_count, v_match
+    FROM bm25_test_score_fields(
+             p_index_name, '0:1.0:' || v_terms, p_limit) o
+    FULL OUTER JOIN (
+        SELECT row_number() OVER (ORDER BY score, doc_ctid)::integer AS rank,
+               doc_ctid,
+               score
+        FROM mf_oracle_index_scan
+    ) i USING (rank);
+
+    DROP TABLE IF EXISTS mf_oracle_index_scan;
+
+    IF v_saved_log_scores IS NOT NULL THEN
+        BEGIN
+            PERFORM set_config('pg_textsearch.log_scores',
+                              v_saved_log_scores, true);
+        EXCEPTION WHEN insufficient_privilege THEN
+            NULL;
+        END;
+    END IF;
+
+    RETURN v_oracle_count > 0
+       AND v_oracle_count = v_index_count
+       AND COALESCE(v_match, false);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Compare the optimized field-aware scorer (Block-Max WAND, pruning) with
+-- the exhaustive scorer (no pruning) on the SAME clause list.  The
+-- exhaustive scorer is the correctness authority: pruning may only save
+-- work, never change the answer, so result count, CTID identity, positive
+-- float8 score and (score DESC, CTID ASC) order must all agree.
+--
+-- Scores are compared with EXACT float8 equality, not rounded: both
+-- scorers sum the same float4 per-term contributions scaled by the same
+-- float8 weights, so any difference is real drift and must fail.
+--
+-- Both sides are internal C scaffolds, so neither is subject to the
+-- planner's score-substitution quirk documented above; this validator
+-- therefore does exercise the optimized path's own arithmetic and
+-- ordering, unlike validate_field_oracle_vs_index().
+--
+-- The comparison fails closed: clauses that match nothing leave both
+-- sides empty, which must not report success.  Callers that legitimately
+-- expect no candidate must assert that directly.
+CREATE OR REPLACE FUNCTION validate_field_bmw_vs_oracle(
+    p_index_name text,
+    p_clauses text,
+    p_limit integer DEFAULT 100
+) RETURNS boolean AS $$
+DECLARE
+    v_match boolean;
+    v_oracle_count bigint;
+    v_bmw_count bigint;
+BEGIN
+    SELECT count(o.rank), count(w.rank), bool_and(
+        o.doc_ctid IS NOT DISTINCT FROM w.doc_ctid
+        AND o.score IS NOT DISTINCT FROM w.score
+    ) INTO v_oracle_count, v_bmw_count, v_match
+    FROM bm25_test_score_fields(p_index_name, p_clauses, p_limit) o
+    FULL OUTER JOIN bm25_test_score_fields_bmw(
+                        p_index_name, p_clauses, p_limit) w USING (rank);
+
+    RETURN v_oracle_count > 0
+       AND v_oracle_count = v_bmw_count
+       AND COALESCE(v_match, false);
+END;
+$$ LANGUAGE plpgsql;
+
+-- Compare the integrated filtered scorer (weighted Block-Max WAND plus
+-- exact field-qualified Boolean AND filtering plus the zero-score tail)
+-- against a reference that is built WITHOUT the filtering C code:
+--
+--   * every ranked candidate and its score come from the unfiltered
+--     exhaustive oracle, and
+--   * the filter decision is PostgreSQL's own `to_tsvector(config, col)
+--     @@ tsquery` evaluated on the heap row, per field ordinal, ANDed
+--     across filters, and
+--   * a heap row that satisfies every filter but carries no ranked
+--     contribution enters the reference with score 0.0.
+--
+-- The reference is then ordered (score DESC, CTID ASC) and truncated to
+-- p_limit, which is exactly the contract the C path must meet.  Scores
+-- are compared with EXACT float8 equality because the optimized scorer
+-- already agrees bit-for-bit with the oracle on unfiltered queries.
+--
+-- p_columns / p_configs are ordered by index key ordinal, like
+-- multi_field_bm25_reference().  p_filters uses the internal scaffold
+-- grammar consumed by bm25_test_score_fields_bmw():
+--
+--     field_id ':' tsquery-text [';' <next filter>]
+--
+-- The comparison fails closed: an empty reference must not report
+-- success, so callers that legitimately expect no row (for example a
+-- cross-field AND whose terms occur in different rows) must assert that
+-- directly instead of through this validator.  Truncation of the oracle
+-- side would silently turn ranked rows into score-zero tail rows, so a
+-- candidate set that reaches the oracle limit raises instead.
+CREATE OR REPLACE FUNCTION validate_field_bmw_filtered(
+    p_index_name text,
+    p_table_name text,
+    p_columns text[],
+    p_configs text[],
+    p_clauses text,
+    p_filters text,
+    p_limit integer DEFAULT 20
+) RETURNS boolean AS $$
+DECLARE
+    v_oracle_limit constant integer := 1000;
+    v_filter text;
+    v_field integer;
+    v_query text;
+    v_predicates text := '';
+    v_oracle_count bigint;
+    v_reference_count bigint;
+    v_bmw_count bigint;
+    v_match boolean;
+BEGIN
+    SELECT count(*) INTO v_oracle_count
+    FROM bm25_test_score_fields(p_index_name, p_clauses, v_oracle_limit);
+
+    IF v_oracle_count >= v_oracle_limit THEN
+        RAISE EXCEPTION 'ranking candidates reached the oracle limit %, so '
+                        'unranked reference rows cannot be told apart from '
+                        'truncated ones', v_oracle_limit;
+    END IF;
+
+    FOREACH v_filter IN ARRAY string_to_array(p_filters, ';') LOOP
+        IF v_filter = '' THEN
+            CONTINUE;
+        END IF;
+        v_field := split_part(v_filter, ':', 1)::integer;
+        v_query := substr(v_filter, strpos(v_filter, ':') + 1);
+        v_predicates := v_predicates || format(
+            ' AND to_tsvector(%L, t.%I) @@ %L::tsquery',
+            p_configs[v_field + 1], p_columns[v_field + 1], v_query);
+    END LOOP;
+
+    IF v_predicates = '' THEN
+        RAISE EXCEPTION 'validate_field_bmw_filtered requires at least one '
+                        'field-qualified filter';
+    END IF;
+
+    EXECUTE format($sql$
+        CREATE TEMP TABLE mf_filter_ref ON COMMIT DROP AS
+        SELECT row_number() OVER (ORDER BY s.score DESC, s.doc_ctid)::integer
+                   AS rank,
+               s.doc_ctid,
+               s.score
+        FROM (
+            SELECT t.ctid AS doc_ctid,
+                   COALESCE(o.score, 0.0)::float8 AS score
+            FROM %I t
+            LEFT JOIN bm25_test_score_fields(%L, %L, %s) o
+                   ON o.doc_ctid = t.ctid
+            WHERE true%s
+            ORDER BY 2 DESC, 1
+            LIMIT %s
+        ) s
+    $sql$, p_table_name, p_index_name, p_clauses, v_oracle_limit,
+          v_predicates, p_limit);
+
+    SELECT count(r.rank), count(w.rank), bool_and(
+        r.doc_ctid IS NOT DISTINCT FROM w.doc_ctid
+        AND r.score IS NOT DISTINCT FROM w.score
+    ) INTO v_reference_count, v_bmw_count, v_match
+    FROM mf_filter_ref r
+    FULL OUTER JOIN bm25_test_score_fields_bmw(
+                        p_index_name, p_clauses, p_limit, p_filters) w
+         USING (rank);
+
+    DROP TABLE IF EXISTS mf_filter_ref;
+
+    RETURN v_reference_count > 0
+       AND v_reference_count = v_bmw_count
+       AND COALESCE(v_match, false);
+END;
+$$ LANGUAGE plpgsql;

@@ -39,17 +39,18 @@
 #include "memtable/chain_source.h"
 #include "memtable/chain_walker.h"
 #include "memtable/page.h"
+#include "segment/dictionary.h"
 #include "types/vector.h"
 
 /*
  * One row in the per-term accumulator hash table.  The key is a
- * NUL-terminated lexeme C string copied into the source memory
- * context; the value carries parallel (ctid, freq) arrays plus
- * the rolling doc_freq.  Arrays grow geometrically.
+ * TpTermKey (field, lexeme) whose lexeme is copied into the source
+ * memory context; the value carries parallel (ctid, freq) arrays
+ * plus the rolling doc_freq.  Arrays grow geometrically.
  */
 typedef struct ChainTermEntry
 {
-	const char		*term;		  /* hash key; pointer into source mcxt */
+	TpTermKey		 key;
 	ItemPointerData *ctids;		  /* count slots; in source mcxt */
 	int32			*frequencies; /* count slots; in source mcxt */
 	int32			 count;		  /* records in this term */
@@ -57,39 +58,51 @@ typedef struct ChainTermEntry
 	int32			 doc_freq;	  /* documents containing the term */
 } ChainTermEntry;
 
+typedef struct ChainDocLenKey
+{
+	ItemPointerData ctid;
+	TpFieldId		field_id;
+} ChainDocLenKey;
+
+StaticAssertDecl(
+		sizeof(ChainDocLenKey) == sizeof(ItemPointerData) + sizeof(TpFieldId),
+		"ChainDocLenKey must be padding-free for HASH_BLOBS");
+
 /*
- * One row in the per-ctid doc-length hash table.  Keyed by raw
- * ItemPointerData (HASH_BLOBS).  Records (ctid → doc_length);
+ * One row in the per-(ctid, field) doc-length hash table.  The
+ * padding-free key is hashed as a blob (HASH_BLOBS).
+ * Records (ctid, field → doc_length);
  * duplicate ctids are an invariant violation (each heap tuple
  * writes exactly one chain record) and we surface them as
  * DATA_CORRUPTED at open time.
  */
 typedef struct ChainDocLenEntry
 {
-	ItemPointerData ctid;
-	int32			doc_length;
+	ChainDocLenKey key;
+	int32		   doc_length;
 } ChainDocLenEntry;
 
 typedef struct TpMemtableChainSource
 {
-	TpDataSource  base;			   /* must be first */
-	MemoryContext mcxt;			   /* private context, deleted in close() */
-	HTAB		 *term_ht;		   /* char* → ChainTermEntry */
-	HTAB		 *doclen_ht;	   /* ItemPointerData → ChainDocLenEntry */
-	uint32		  chain_pages;	   /* total chain pages walked
-									* (regular + continuation); used to
-									* seed shared->chain_page_count when
-									* a backend reopens an index whose
-									* counter atomic was reset to 0 by
-									* shmem init. */
-	bool filter_terms;			   /* true when constructor was passed
-									* a non-NULL query_terms[]: the
-									* term HTAB is pre-populated with
-									* those terms (and only those) at
-									* construction time, and ingest_terms
-									* uses HASH_FIND (not HASH_ENTER) so
-									* non-query terms are skipped.  See
-									* issue #374, query-term filtering. */
+	TpDataSource  base;		   /* must be first */
+	MemoryContext mcxt;		   /* private context, deleted in close() */
+	HTAB		 *term_ht;	   /* TpTermKey → ChainTermEntry */
+	HTAB		 *doclen_ht;   /* ChainDocLenKey → ChainDocLenEntry */
+	uint32		  chain_pages; /* total chain pages walked
+								* (regular + continuation); used to
+								* seed shared->chain_page_count when
+								* a backend reopens an index whose
+								* counter atomic was reset to 0 by
+								* shmem init. */
+	bool filter_terms;		   /* true when constructor was passed
+								* a non-NULL query_terms[]: the
+								* term HTAB is pre-populated with
+								* those terms (and only those) at
+								* construction time, and ingest_terms
+								* uses HASH_FIND (not HASH_ENTER) so
+								* non-query terms are skipped.  See
+								* issue #374, query-term filtering. */
+	bool			   legacy_dense;
 	TpLocalIndexState *lock_state; /* state we acquired the per-index
 									* LWLock on (NULL if the lock was
 									* already held by an outer caller
@@ -101,42 +114,46 @@ typedef struct TpMemtableChainSource
 static uint32
 chain_term_hash(const void *key, Size keysize)
 {
-	const char *term = *(const char *const *)key;
+	const TpTermKey *term_key = (const TpTermKey *)key;
+	uint32			 hash;
 
 	(void)keysize;
-	return DatumGetUInt32(hash_any((const unsigned char *)term, strlen(term)));
+	hash = DatumGetUInt32(hash_any(
+			(const unsigned char *)term_key->lexeme, term_key->lexeme_len));
+	return hash_combine(hash, (uint32)term_key->field_id);
 }
 
 static int
 chain_term_match(const void *key1, const void *key2, Size keysize)
 {
-	const char *t1 = *(const char *const *)key1;
-	const char *t2 = *(const char *const *)key2;
+	const TpTermKey *t1 = (const TpTermKey *)key1;
+	const TpTermKey *t2 = (const TpTermKey *)key2;
 
 	(void)keysize;
-	return strcmp(t1, t2);
+	return tp_term_key_compare(t1, t2);
 }
 
 /* ---------- term-table append helpers ---------- */
 
 static ChainTermEntry *
 lookup_or_create_term(
-		TpMemtableChainSource *src, const char *term, int term_len)
+		TpMemtableChainSource *src,
+		TpFieldId			   field_id,
+		const char			  *term,
+		int					   term_len)
 {
 	bool			found;
-	const char	   *key;
+	TpTermKey		key;
 	ChainTermEntry *entry;
 
 	/*
-	 * The HTAB key is `const char *` stored in the entry's
-	 * first field.  At HASH_ENTER, dynahash memcpy's `*keyPtr`
-	 * (i.e. the pointer value `term`) into entry->term.  Since
-	 * `term` here may be a transient stack buffer we must
-	 * overwrite entry->term with a durable copy living in
-	 * src->mcxt before any subsequent lookup.  Overwriting the
-	 * first field is safe because the hash bucket is determined
-	 * by the *bytes* the pointer references, not the pointer
-	 * address, and the bytes are unchanged after we copy them.
+	 * The HTAB key is a TpTermKey stored in the entry's first
+	 * field.  At HASH_ENTER, dynahash memcpy's the key, including
+	 * the caller's `term` pointer, into entry->key.  Since `term`
+	 * points into transient vector bytes we must overwrite
+	 * entry->key.lexeme with a durable copy living in src->mcxt
+	 * before any subsequent lookup.  The hash and match read only
+	 * the lexeme bytes, which are unchanged by the copy.
 	 *
 	 * Filter mode (set when the constructor was passed a
 	 * non-NULL query_terms[]): query terms have already been
@@ -150,7 +167,7 @@ lookup_or_create_term(
 	 * legacy unfiltered path.  HASH_FIND is materially cheaper
 	 * (no allocator traffic, no bucket-split rehash).
 	 */
-	key = term;
+	key = tp_term_key_make(field_id, term, (uint32)term_len);
 	if (src->filter_terms)
 	{
 		entry = (ChainTermEntry *)
@@ -163,15 +180,11 @@ lookup_or_create_term(
 
 	if (!found)
 	{
-		MemoryContext old = MemoryContextSwitchTo(src->mcxt);
-		char		 *copy;
+		MemoryContext old  = MemoryContextSwitchTo(src->mcxt);
+		char		 *copy = pnstrdup(term, term_len);
 
-		copy = palloc(term_len + 1);
-		memcpy(copy, term, term_len);
-		copy[term_len] = '\0';
-
-		entry->term		   = copy; /* overwrites the HTAB key slot */
-		entry->ctids	   = NULL;
+		entry->key	 = tp_term_key_make(field_id, copy, (uint32)term_len);
+		entry->ctids = NULL;
 		entry->frequencies = NULL;
 		entry->count	   = 0;
 		entry->capacity	   = 0;
@@ -219,6 +232,154 @@ term_entry_append(
 
 /* ---------- record ingestion ---------- */
 
+/* Return bytes, or a MAXALIGNed copy in mcxt when they are misaligned. */
+static const char *
+chain_aligned_bytes(MemoryContext mcxt, const char *bytes, uint32 len)
+{
+	char *aligned;
+
+	if (len == 0 ||
+		(uintptr_t)bytes == TYPEALIGN(MAXIMUM_ALIGNOF, (uintptr_t)bytes))
+		return bytes;
+	aligned = MemoryContextAlloc(mcxt, len);
+	memcpy(aligned, bytes, len);
+	return aligned;
+}
+
+void
+tp_memtable_decode_document(
+		const TpChainWalkerRecord *record,
+		uint16					   expected_field_count,
+		MemoryContext			   mcxt,
+		TpMemtableDocument		  *document)
+{
+	const char *cursor;
+	const char *end;
+	uint64		total_tokens = 0;
+
+	Assert(record != NULL);
+	Assert(document != NULL);
+	Assert(expected_field_count > 0);
+
+	memset(document, 0, sizeof(*document));
+	document->ctid = record->ctid;
+
+	if ((record->flags & TP_MEMTABLE_RECORD_FLAG_FIELDS) == 0)
+	{
+		if (record->doc_length < 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("pg_textsearch legacy memtable record has "
+							"negative "
+							"document length %d",
+							record->doc_length)));
+
+		document->field_count = expected_field_count;
+		document->fields	  = MemoryContextAllocZero(
+				 mcxt, expected_field_count * sizeof(TpMemtableFieldView));
+		for (TpFieldId field_id = 0; field_id < expected_field_count;
+			 field_id++)
+			document->fields[field_id].field_id = field_id;
+		document->fields[0].token_count	 = (uint32)record->doc_length;
+		document->fields[0].vector_bytes = chain_aligned_bytes(
+				mcxt, record->vector_bytes, record->vector_len);
+		document->fields[0].vector_len = record->vector_len;
+		return;
+	}
+
+	if (record->vector_len < sizeof(TpMemtableFieldsHeader))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("pg_textsearch multi-field memtable payload is "
+						"truncated")));
+
+	cursor = record->vector_bytes;
+	end	   = cursor + record->vector_len;
+	{
+		TpMemtableFieldsHeader header;
+
+		memcpy(&header, cursor, sizeof(header));
+		cursor += sizeof(header);
+		if (header.version != TP_MEMTABLE_FIELDS_VERSION)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("unsupported pg_textsearch memtable fields "
+							"version %u",
+							header.version)));
+		if (header.field_count == 0 ||
+			header.field_count != expected_field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("pg_textsearch memtable field count %u does not "
+							"match index field count %u",
+							header.field_count,
+							expected_field_count)));
+
+		document->field_count = header.field_count;
+		document->fields	  = MemoryContextAllocZero(
+				 mcxt, header.field_count * sizeof(TpMemtableFieldView));
+	}
+
+	for (TpFieldId field_id = 0; field_id < document->field_count; field_id++)
+	{
+		TpMemtableFieldHeader header;
+		TpMemtableFieldView	 *view = &document->fields[field_id];
+		Size				  remaining;
+
+		if ((Size)(end - cursor) < sizeof(header))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("pg_textsearch memtable field header %u is "
+							"truncated",
+							field_id)));
+		memcpy(&header, cursor, sizeof(header));
+		cursor += sizeof(header);
+
+		if (header.field_id != field_id || header._padding != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("invalid pg_textsearch memtable field ID %u at "
+							"ordinal %u",
+							header.field_id,
+							field_id)));
+
+		remaining = (Size)(end - cursor);
+		if (header.vector_len > remaining)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("pg_textsearch memtable field %u vector length %u "
+							"exceeds remaining payload %zu",
+							field_id,
+							header.vector_len,
+							remaining)));
+		view->vector_bytes =
+				chain_aligned_bytes(mcxt, cursor, header.vector_len);
+		if (header.vector_len > 0)
+			tpvector_validate_v2_buffer(view->vector_bytes, header.vector_len);
+
+		view->field_id	  = field_id;
+		view->token_count = header.token_count;
+		view->vector_len  = header.vector_len;
+		cursor += header.vector_len;
+		total_tokens += header.token_count;
+	}
+
+	if (cursor != end)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("pg_textsearch multi-field memtable payload has %zu "
+						"trailing bytes",
+						(Size)(end - cursor))));
+	if (total_tokens > PG_INT32_MAX ||
+		record->doc_length != (int32)total_tokens)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("pg_textsearch memtable document length %d does not "
+						"match field token total " UINT64_FORMAT,
+						record->doc_length,
+						total_tokens)));
+}
+
 /*
  * Record one (ctid → doc_length) row in the source's
  * doc-length HTAB.  Duplicate ctids in the chain would indicate
@@ -226,19 +387,26 @@ term_entry_append(
  * record); ereport on collision.
  */
 static void
-ingest_doclen(TpMemtableChainSource *src, ItemPointer ctid, int32 doc_length)
+ingest_doclen(
+		TpMemtableChainSource *src,
+		ItemPointer			   ctid,
+		TpFieldId			   field_id,
+		int32				   doc_length)
 {
 	bool			  found;
+	ChainDocLenKey	  key = {.ctid = *ctid, .field_id = field_id};
 	ChainDocLenEntry *dle;
 
 	dle = (ChainDocLenEntry *)
-			hash_search(src->doclen_ht, ctid, HASH_ENTER, &found);
+			hash_search(src->doclen_ht, &key, HASH_ENTER, &found);
 	if (found)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("pg_textsearch chain has duplicate ctid (%u,%u)",
+				 errmsg("pg_textsearch chain has duplicate ctid (%u,%u) "
+						"for field %u",
 						ItemPointerGetBlockNumber(ctid),
-						ItemPointerGetOffsetNumber(ctid))));
+						ItemPointerGetOffsetNumber(ctid),
+						field_id)));
 	dle->doc_length = doc_length;
 }
 
@@ -251,6 +419,7 @@ static void
 ingest_terms(
 		TpMemtableChainSource *src,
 		ItemPointer			   ctid,
+		TpFieldId			   field_id,
 		const char			  *vector_bytes,
 		uint32				   vector_len)
 {
@@ -280,8 +449,6 @@ ingest_terms(
 	{
 		TpVectorEntryView v;
 		ChainTermEntry	 *te;
-		char			  stackbuf[256];
-		char			 *term_cstr;
 
 		/*
 		 * Decode-and-advance in a single pass: returns the next
@@ -295,27 +462,9 @@ ingest_terms(
 		 */
 		entry = tpvector_entry_decode_advance(entry, &v);
 
-		/*
-		 * Stack-allocate the lookup key for short lexemes
-		 * (the common case in English / European text after
-		 * stemming).  Fall back to a palloc for unusually
-		 * long ones.  The stack copy is reused per record
-		 * and not retained.
-		 */
-		if (v.lexeme_len < sizeof(stackbuf))
-			term_cstr = stackbuf;
-		else
-			term_cstr = palloc(v.lexeme_len + 1);
-
-		memcpy(term_cstr, v.lexeme, v.lexeme_len);
-		term_cstr[v.lexeme_len] = '\0';
-
-		te = lookup_or_create_term(src, term_cstr, (int)v.lexeme_len);
+		te = lookup_or_create_term(src, field_id, v.lexeme, (int)v.lexeme_len);
 		if (te != NULL)
 			term_entry_append(src, te, ctid, (int32)v.frequency);
-
-		if (term_cstr != stackbuf)
-			pfree(term_cstr);
 	}
 }
 
@@ -336,6 +485,18 @@ walk_chain(
 {
 	TpChainWalker	   *walker;
 	TpChainWalkerRecord rec;
+	MemoryContext		decode_cxt;
+
+	{
+		TpIndexMetaPage metap = tp_get_metapage(rel);
+		src->legacy_dense	  = (metap->capabilities &
+							 TP_METAPAGE_LEGACY_DENSE_STATS) != 0;
+		pfree(metap);
+	}
+	decode_cxt = AllocSetContextCreate(
+			src->mcxt,
+			"pg_textsearch chain source decode",
+			ALLOCSET_SMALL_SIZES);
 
 	if (snapshot != NULL)
 		walker = tp_chain_walker_open_bounded(rel, snapshot, src->mcxt, false);
@@ -349,37 +510,56 @@ walk_chain(
 	}
 	while (tp_chain_walker_next(walker, &rec))
 	{
-		ingest_doclen(src, &rec.ctid, rec.doc_length);
-		ingest_terms(src, &rec.ctid, rec.vector_bytes, rec.vector_len);
+		TpMemtableDocument document;
 
-		/*
-		 * Fragment payloads are palloc'd in src->mcxt by the
-		 * walker; the buffer survives until src is closed.  We
-		 * could pfree() here to bound peak usage, but the source
-		 * mcxt is short-lived (per-query) and fragment payloads
-		 * are rare enough that the bookkeeping isn't worth it.
-		 */
+		MemoryContextReset(decode_cxt);
+		tp_memtable_decode_document(
+				&rec, src->base.field_count, decode_cxt, &document);
+		src->base.total_docs++;
+
+		for (TpFieldId field_id = 0; field_id < document.field_count;
+			 field_id++)
+		{
+			TpMemtableFieldView *field = &document.fields[field_id];
+
+			ingest_doclen(
+					src, &document.ctid, field_id, (int32)field->token_count);
+			ingest_terms(
+					src,
+					&document.ctid,
+					field_id,
+					field->vector_bytes,
+					field->vector_len);
+			if (field->token_count > 0 || (src->legacy_dense && field_id == 0))
+				src->base.field_stats[field_id].populated_docs++;
+			src->base.field_stats[field_id].total_tokens += field->token_count;
+			src->base.total_len += field->token_count;
+		}
+
+		if (rec.owns_vector)
+			pfree((void *)rec.vector_bytes);
 	}
 
 	src->chain_pages = tp_chain_walker_pages_visited(walker);
 	tp_chain_walker_close(walker);
+	MemoryContextDelete(decode_cxt);
 }
 
 /* ---------- TpDataSourceOps implementations ---------- */
 
 static TpPostingData *
-chain_get_postings(TpDataSource *source, const char *term)
+chain_get_postings(TpDataSource *source, TpFieldId field_id, const char *term)
 {
 	TpMemtableChainSource *src = (TpMemtableChainSource *)source;
 	ChainTermEntry		  *entry;
-	const char			  *key;
+	TpTermKey			   key;
 	bool				   found;
 	TpPostingData		  *data;
 
 	if (term == NULL || term[0] == '\0')
 		return NULL;
 
-	key	  = term;
+	key	  = tp_term_key_make(field_id, term, (uint32)strlen(term));
 	entry = (ChainTermEntry *)
 			hash_search(src->term_ht, &key, HASH_FIND, &found);
 	if (!found || entry->count == 0)
@@ -403,31 +583,33 @@ chain_free_postings(TpDataSource *source, TpPostingData *data)
 }
 
 static int32
-chain_get_doc_length(TpDataSource *source, ItemPointer ctid)
+chain_get_doc_length(
+		TpDataSource *source, TpFieldId field_id, ItemPointer ctid)
 {
 	TpMemtableChainSource *src = (TpMemtableChainSource *)source;
+	ChainDocLenKey		   key = {.ctid = *ctid, .field_id = field_id};
 	ChainDocLenEntry	  *dle;
 	bool				   found;
 
 	dle = (ChainDocLenEntry *)
-			hash_search(src->doclen_ht, ctid, HASH_FIND, &found);
+			hash_search(src->doclen_ht, &key, HASH_FIND, &found);
 	if (!found)
 		return -1;
 	return dle->doc_length;
 }
 
 static uint32
-chain_get_doc_freq(TpDataSource *source, const char *term)
+chain_get_doc_freq(TpDataSource *source, TpFieldId field_id, const char *term)
 {
 	TpMemtableChainSource *src = (TpMemtableChainSource *)source;
 	ChainTermEntry		  *entry;
-	const char			  *key;
+	TpTermKey			   key;
 	bool				   found;
 
 	if (term == NULL || term[0] == '\0')
 		return 0;
 
-	key	  = term;
+	key	  = tp_term_key_make(field_id, term, (uint32)strlen(term));
 	entry = (ChainTermEntry *)
 			hash_search(src->term_ht, &key, HASH_FIND, &found);
 	if (!found)
@@ -445,7 +627,10 @@ chain_foreach_document(
 
 	hash_seq_init(&sequence, src->doclen_ht);
 	while ((entry = hash_seq_search(&sequence)) != NULL)
-		callback(&entry->ctid, arg);
+	{
+		if (entry->key.field_id == 0)
+			callback(&entry->key.ctid, arg);
+	}
 }
 
 static void
@@ -577,10 +762,11 @@ tp_memtable_chain_source_create_internal(
 			CurrentMemoryContext,
 			"pg_textsearch chain source",
 			ALLOCSET_DEFAULT_SIZES);
-	src->mcxt		  = mcxt;
-	src->base.ops	  = &chain_source_ops;
-	src->lock_state	  = lock_state_to_release;
-	src->filter_terms = (query_terms != NULL);
+	src->mcxt			  = mcxt;
+	src->base.ops		  = &chain_source_ops;
+	src->base.field_count = tp_index_field_count(rel);
+	src->lock_state		  = lock_state_to_release;
+	src->filter_terms	  = (query_terms != NULL);
 
 	{
 		MemoryContext old = MemoryContextSwitchTo(mcxt);
@@ -597,7 +783,7 @@ tp_memtable_chain_source_create_internal(
 												 : 1024L;
 
 		memset(&info, 0, sizeof(info));
-		info.keysize   = sizeof(char *);
+		info.keysize   = sizeof(TpTermKey);
 		info.entrysize = sizeof(ChainTermEntry);
 		info.hash	   = chain_term_hash;
 		info.match	   = chain_term_match;
@@ -609,7 +795,7 @@ tp_memtable_chain_source_create_internal(
 				  HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
 
 		memset(&info, 0, sizeof(info));
-		info.keysize   = sizeof(ItemPointerData);
+		info.keysize   = sizeof(ChainDocLenKey);
 		info.entrysize = sizeof(ChainDocLenEntry);
 		info.hcxt	   = mcxt;
 		src->doclen_ht = hash_create(
@@ -617,6 +803,8 @@ tp_memtable_chain_source_create_internal(
 				1024,
 				&info,
 				HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		src->base.field_stats = palloc0(
+				src->base.field_count * sizeof(TpFieldStats));
 
 		MemoryContextSwitchTo(old);
 	}
@@ -643,7 +831,7 @@ tp_memtable_chain_source_create_internal(
 			Size			qt_len;
 			char		   *copy;
 			ChainTermEntry *entry;
-			const char	   *key;
+			TpTermKey		key;
 			bool			found;
 
 			if (qt == NULL || qt[0] == '\0')
@@ -659,13 +847,13 @@ tp_memtable_chain_source_create_internal(
 			 * uses HASH_FIND-only.
 			 */
 			src->filter_terms = false;
-			key				  = copy;
+			key				  = tp_term_key_make(0, copy, (uint32)qt_len);
 			entry			  = (ChainTermEntry *)
 					hash_search(src->term_ht, &key, HASH_ENTER, &found);
 			src->filter_terms = true;
 			if (!found)
 			{
-				entry->term		   = copy;
+				entry->key		   = tp_term_key_make(0, copy, (uint32)qt_len);
 				entry->ctids	   = NULL;
 				entry->frequencies = NULL;
 				entry->count	   = 0;
@@ -687,28 +875,6 @@ tp_memtable_chain_source_create_internal(
 	}
 
 	walk_chain(src, rel, snapshot);
-
-	/*
-	 * Corpus-level counters: report just the in-flight memtable
-	 * contribution (derived from this chain).  Scoring callers
-	 * (bm25.c, types/query.c) layer this on top of the
-	 * persisted-segment totals stored on the metapage to obtain
-	 * whole-index totals.
-	 */
-	{
-		long			  doc_count;
-		int64			  total_len = 0;
-		HASH_SEQ_STATUS	  seq;
-		ChainDocLenEntry *dle;
-
-		doc_count = hash_get_num_entries(src->doclen_ht);
-		hash_seq_init(&seq, src->doclen_ht);
-		while ((dle = (ChainDocLenEntry *)hash_seq_search(&seq)) != NULL)
-			total_len += dle->doc_length;
-
-		src->base.total_docs = (int32)doc_count;
-		src->base.total_len	 = total_len;
-	}
 
 	return (TpDataSource *)src;
 }
@@ -762,7 +928,6 @@ tp_memtable_chain_source_page_count(TpDataSource *base)
 
 /* ---------- public extractor ---------- */
 
-#include "segment/dictionary.h"
 #include "segment/docmap.h"
 
 static int
@@ -770,9 +935,8 @@ term_info_cmp(const void *a, const void *b)
 {
 	const TermInfo *ta = (const TermInfo *)a;
 	const TermInfo *tb = (const TermInfo *)b;
-	int				r  = strcmp(ta->term, tb->term);
 
-	return r;
+	return tp_term_key_compare(&ta->key, &tb->key);
 }
 
 void
@@ -800,10 +964,15 @@ tp_memtable_chain_source_extract(
 	old = MemoryContextSwitchTo(dest_mcxt);
 
 	/* Build docmap from the doclen HTAB. */
-	docmap = tp_docmap_create();
+	docmap = tp_docmap_create(base->field_count);
 	hash_seq_init(&seq, src->doclen_ht);
 	while ((dle = (ChainDocLenEntry *)hash_seq_search(&seq)) != NULL)
-		tp_docmap_add(docmap, &dle->ctid, (uint32)dle->doc_length);
+	{
+		uint32 doc_id = tp_docmap_add(docmap, &dle->key.ctid);
+
+		tp_docmap_set_fieldnorm(
+				docmap, doc_id, dle->key.field_id, (uint32)dle->doc_length);
+	}
 	tp_docmap_finalize(docmap);
 
 	/* Materialize the term dictionary. */
@@ -825,9 +994,10 @@ tp_memtable_chain_source_extract(
 	{
 		uint32 c = (uint32)te->count;
 
-		terms[i].term_len = (uint32)strlen(te->term);
-		terms[i].term	  = (char *)palloc(terms[i].term_len + 1);
-		memcpy(terms[i].term, te->term, terms[i].term_len + 1);
+		terms[i].key = tp_term_key_make(
+				te->key.field_id,
+				pnstrdup(te->key.lexeme, te->key.lexeme_len),
+				te->key.lexeme_len);
 		terms[i].count	  = c;
 		terms[i].doc_freq = (uint32)te->doc_freq;
 
@@ -922,7 +1092,7 @@ test_append_terms(
 	for (int i = 0; i < n_terms; i++)
 		doc_length += freqs[i];
 
-	tp_memtable_append(rel, ctid, doc_length, (const char *)v, VARSIZE(v));
+	tp_memtable_append(rel, ctid, 0, doc_length, (const char *)v, VARSIZE(v));
 	pfree(v);
 	return doc_length;
 }
@@ -949,7 +1119,23 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 	if (state == NULL)
 		TEST_FAIL("local index state not available");
 
-	if (strcmp(case_name, "empty_chain") == 0)
+	if (strcmp(case_name, "documents") == 0 ||
+		strncmp(case_name, "term:", 5) == 0 ||
+		strncmp(case_name, "field:", 6) == 0 ||
+		strncmp(case_name, "norm:", 5) == 0)
+	{
+		char *summary;
+
+		src = tp_memtable_chain_source_create(state, rel, NULL, 0);
+		if (src == NULL)
+			TEST_FAIL("chain source NULL");
+		summary = tp_source_test_summary(src, case_name);
+		tp_source_close(src);
+		src = NULL;
+		index_close(rel, RowExclusiveLock);
+		PG_RETURN_TEXT_P(cstring_to_text(summary));
+	}
+	else if (strcmp(case_name, "empty_chain") == 0)
 	{
 		ItemPointerData any_ctid;
 
@@ -985,7 +1171,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 					(long long)src->total_len,
 					expected_doc_length);
 
-		post = tp_source_get_postings(src, "alpha");
+		post = tp_source_get_postings(src, 0, "alpha");
 		if (post == NULL)
 			TEST_FAIL("get_postings(alpha) returned NULL");
 		if (post->count != 1)
@@ -998,7 +1184,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 			TEST_FAIL("freq=%d, expected 3", post->frequencies[0]);
 		tp_source_free_postings(src, post);
 
-		if (tp_source_get_doc_length(src, &ctid) != expected_doc_length)
+		if (tp_source_get_doc_length(src, 0, &ctid) != expected_doc_length)
 			TEST_FAIL("get_doc_length mismatch");
 		TEST_OK();
 	}
@@ -1009,7 +1195,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 
 		ItemPointerSet(&ctid, 800, 1);
 		v = test_make_tpvector(idx_name, 0, NULL, NULL);
-		tp_memtable_append(rel, &ctid, 7, (const char *)v, VARSIZE(v));
+		tp_memtable_append(rel, &ctid, 0, 7, (const char *)v, VARSIZE(v));
 		pfree(v);
 
 		src = tp_memtable_chain_source_create(state, rel, NULL, 0);
@@ -1043,7 +1229,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 		if (src == NULL)
 			TEST_FAIL("chain source NULL");
 
-		post = tp_source_get_postings(src, "shared");
+		post = tp_source_get_postings(src, 0, "shared");
 		if (post == NULL)
 			TEST_FAIL("get_postings(shared) NULL");
 		if (post->count != N)
@@ -1079,7 +1265,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 
 		for (int i = 0; i < 3; i++)
 		{
-			post = tp_source_get_postings(src, terms[i]);
+			post = tp_source_get_postings(src, 0, terms[i]);
 			if (post == NULL)
 				TEST_FAIL("get_postings(%s) NULL", terms[i]);
 			if (post->count != 1)
@@ -1118,9 +1304,9 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 							((TpMemtableChainSource *)src)->term_ht));
 		if (src->total_docs != 1)
 			TEST_FAIL("total_docs=%d, expected 1", src->total_docs);
-		if (tp_source_get_doc_length(src, &ctid) != 2)
+		if (tp_source_get_doc_length(src, 0, &ctid) != 2)
 			TEST_FAIL("get_doc_length mismatch");
-		if (tp_source_get_postings(src, "alpha") != NULL)
+		if (tp_source_get_postings(src, 0, "alpha") != NULL)
 			TEST_FAIL("documents-only source materialized postings");
 		TEST_OK();
 	}
@@ -1158,7 +1344,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 		if (src->total_docs != N)
 			TEST_FAIL("total_docs=%d, expected %d", src->total_docs, N);
 
-		post = tp_source_get_postings(src, big_term);
+		post = tp_source_get_postings(src, 0, big_term);
 		if (post == NULL)
 			TEST_FAIL("get_postings(big_term) NULL");
 		if (post->count != N)
@@ -1180,7 +1366,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 		if (src == NULL)
 			TEST_FAIL("chain source NULL");
 
-		post = tp_source_get_postings(src, "absent");
+		post = tp_source_get_postings(src, 0, "absent");
 		if (post != NULL)
 			TEST_FAIL("get_postings(absent) returned non-NULL");
 		TEST_OK();
@@ -1203,15 +1389,15 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 		if (src == NULL)
 			TEST_FAIL("chain source NULL");
 
-		if (tp_source_get_doc_length(src, &ctid_a) != 7)
+		if (tp_source_get_doc_length(src, 0, &ctid_a) != 7)
 			TEST_FAIL(
 					"doc_length(ctid_a)=%d, expected 7",
-					tp_source_get_doc_length(src, &ctid_a));
-		if (tp_source_get_doc_length(src, &ctid_b) != 7)
+					tp_source_get_doc_length(src, 0, &ctid_a));
+		if (tp_source_get_doc_length(src, 0, &ctid_b) != 7)
 			TEST_FAIL(
 					"doc_length(ctid_b)=%d, expected 7",
-					tp_source_get_doc_length(src, &ctid_b));
-		if (tp_source_get_doc_length(src, &ctid_missing) != -1)
+					tp_source_get_doc_length(src, 0, &ctid_b));
+		if (tp_source_get_doc_length(src, 0, &ctid_missing) != -1)
 			TEST_FAIL("doc_length(missing) != -1");
 		TEST_OK();
 	}
@@ -1282,10 +1468,10 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 					"total_len=%lld, expected %d",
 					(long long)src->total_len,
 					expected);
-		if (tp_source_get_doc_length(src, &ctid) != expected)
+		if (tp_source_get_doc_length(src, 0, &ctid) != expected)
 			TEST_FAIL(
 					"doc_length=%d, expected %d",
-					tp_source_get_doc_length(src, &ctid),
+					tp_source_get_doc_length(src, 0, &ctid),
 					expected);
 
 		/* Spot-check a handful of terms across the payload. */
@@ -1298,7 +1484,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 				int			i = probe_idx[k];
 				const char *t = terms[i];
 
-				post = tp_source_get_postings(src, t);
+				post = tp_source_get_postings(src, 0, t);
 				if (post == NULL)
 					TEST_FAIL("get_postings(%s) returned NULL", t);
 				if (post->count != 1)

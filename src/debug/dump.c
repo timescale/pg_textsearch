@@ -18,6 +18,7 @@
 #include <utils/builtins.h>
 #include <utils/dsa.h>
 #include <utils/lsyscache.h>
+#include <utils/regproc.h>
 
 #include "access/am.h"
 #include "debug/dump.h"
@@ -157,6 +158,114 @@ dump_memtable(DumpOutput *out, TpLocalIndexState *index_state, Relation rel)
 }
 
 /*
+ * Does any published segment carry dead documents?
+ *
+ * VACUUM clears alive bits but leaves the per-segment and metapage
+ * statistics untouched until the next merge, so the counters reported
+ * below are an upper bound once this returns true.  Short-circuits on
+ * the first segment with dead bits; only segment headers are read.  It
+ * walks the caller's bounded root snapshot, as the rest of the dump does.
+ */
+static bool
+dump_index_has_dead_docs(Relation index_rel, TpSegmentGraphSnapshot *snapshot)
+{
+	int level;
+
+	for (level = 0; level < TP_MAX_LEVELS; level++)
+	{
+		uint32			   root_count;
+		const BlockNumber *roots =
+				tp_segment_graph_snapshot_level(snapshot, level, &root_count);
+
+		for (uint32 root_idx = 0; root_idx < root_count; root_idx++)
+		{
+			TpSegmentReader *reader;
+			bool			 dead;
+
+			CHECK_FOR_INTERRUPTS();
+
+			reader = tp_segment_open(index_rel, roots[root_idx]);
+			if (reader == NULL || reader->header == NULL)
+			{
+				if (reader != NULL)
+					tp_segment_close(reader);
+				break;
+			}
+
+			dead = reader->header->alive_count < reader->header->num_docs;
+			tp_segment_close(reader);
+			if (dead)
+				return true;
+		}
+	}
+
+	return false;
+}
+
+/*
+ * Report the index's field metadata.
+ *
+ * Both diagnostics print this, so neither has to assume a single field
+ * or that field zero is the only one.  The per-field counters come from
+ * the metapage and therefore cover published segments only; when dead
+ * bits exist they are an upper bound, which the scope line says
+ * explicitly rather than presenting them as live totals.  A legacy
+ * dense index carries no real field metadata: the read path normalizes
+ * it into a synthetic field zero mirroring the scalar corpus totals, so
+ * label the mode instead of implying a configured field.
+ */
+static void
+dump_field_metadata(DumpOutput *out, TpIndexMetaPage metap, bool stats_stale)
+{
+	bool   legacy_dense;
+	uint16 i;
+
+	legacy_dense = (metap->capabilities & TP_METAPAGE_LEGACY_DENSE_STATS) != 0;
+
+	dump_printf(out, "Fields:\n");
+	dump_printf(out, "  count: %u\n", metap->field_count);
+	dump_printf(
+			out,
+			"  statistics: %s\n",
+			legacy_dense ? "legacy_dense (synthetic field 0)" : "per_field");
+	dump_printf(
+			out,
+			"  scope: persisted_segments%s\n",
+			stats_stale ? " (stale_after_vacuum)" : "");
+
+	for (i = 0; i < metap->field_count; i++)
+	{
+		const TpFieldStats *stats	   = &metap->field_stats[i];
+		double				avg_tokens = 0.0;
+		char			   *type_name;
+		char			   *config_name;
+
+		type_name	= format_type_be(metap->fields[i].input_type);
+		config_name = DatumGetCString(DirectFunctionCall1(
+				regconfigout,
+				ObjectIdGetDatum(metap->fields[i].text_config_oid)));
+
+		if (stats->populated_docs > 0)
+			avg_tokens = (double)stats->total_tokens /
+						 (double)stats->populated_docs;
+
+		dump_printf(
+				out,
+				"  field %u: type=%s analyzer=%s populated_docs=" UINT64_FORMAT
+				" total_tokens=" UINT64_FORMAT " avg_tokens=%.2f\n",
+				i,
+				type_name,
+				config_name,
+				stats->populated_docs,
+				stats->total_tokens,
+				avg_tokens);
+
+		pfree(type_name);
+		pfree(config_name);
+	}
+}
+
+/*
  * Summarize index statistics without dumping content
  */
 void
@@ -269,6 +378,11 @@ tp_summarize_index_to_output(const char *index_name, DumpOutput *out)
 		dump_printf(out, "  k1: %.2f\n", metap->k1);
 		dump_printf(out, "  b: %.2f\n", metap->b);
 	}
+
+	/* Field metadata */
+	dump_printf(out, "\n");
+	dump_field_metadata(
+			out, metap, dump_index_has_dead_docs(index_rel, snapshot));
 
 	/* Memory usage */
 	if (index_state->dsa)
@@ -573,6 +687,10 @@ tp_dump_index_to_output(const char *index_name, DumpOutput *out)
 				"  memtable_tail_blkno: %u\n",
 				metap->memtable_tail_blkno);
 	}
+
+	/* Field metadata */
+	dump_field_metadata(
+			out, metap, dump_index_has_dead_docs(index_rel, snapshot));
 
 	/* Memtable contents */
 	dump_memtable(out, index_state, index_rel);

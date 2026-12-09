@@ -6,13 +6,31 @@
  */
 #pragma once
 
+#include "index/fields.h"
 #include "postgres.h"
+#include "segment/format.h"
 #include "storage/itemptr.h"
 
 /* Forward declarations */
 struct TpDataSource;
 struct TpSegmentReader;
 struct TpSegmentHeader;
+
+typedef struct TpTermKey
+{
+	TpFieldId	field_id;
+	uint16		_padding;
+	const char *lexeme;
+	uint32		lexeme_len;
+} TpTermKey;
+
+static inline TpTermKey
+tp_term_key_make(TpFieldId field_id, const char *lexeme, uint32 lexeme_len)
+{
+	TpTermKey key = {field_id, 0, lexeme, lexeme_len};
+
+	return key;
+}
 
 /*
  * Term info for building a segment dictionary.
@@ -24,8 +42,7 @@ struct TpSegmentHeader;
  */
 typedef struct TermInfo
 {
-	char			*term;			 /* The term text */
-	uint32			 term_len;		 /* Term length */
+	TpTermKey		 key;			 /* Field-qualified term key */
 	ItemPointerData *ctids;			 /* Array of doc CTIDs (len = count) */
 	int32			*freqs;			 /* Array of term freqs (len = count) */
 	uint32			 count;			 /* Length of ctids/freqs */
@@ -41,6 +58,7 @@ typedef struct TermInfo
  * when that context is reset.
  */
 extern void tp_free_dictionary(TermInfo *terms, uint32 num_terms);
+extern int	tp_term_key_compare(const TpTermKey *left, const TpTermKey *right);
 
 /* Shared term-reading helper */
 extern char *tp_segment_read_term_at_index(
@@ -48,3 +66,16 @@ extern char *tp_segment_read_term_at_index(
 		struct TpSegmentHeader *header,
 		uint32				   *string_offsets,
 		uint32					index);
+extern char *tp_segment_read_term_key_at_index(
+		struct TpSegmentReader *reader,
+		struct TpSegmentHeader *header,
+		uint32				   *string_offsets,
+		uint32					index,
+		TpTermKey			   *key_out);
+extern bool tp_segment_lookup_term(
+		struct TpSegmentReader *reader,
+		struct TpSegmentHeader *header,
+		TpFieldId				field_id,
+		const char			   *term,
+		uint32				   *index_out,
+		TpDictEntry			   *entry_out);

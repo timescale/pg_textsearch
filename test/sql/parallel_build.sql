@@ -34,8 +34,49 @@ SELECT COUNT(*) AS apple_count FROM (SELECT 1 FROM parallel_test_serial
 ORDER BY content <@> to_bm25query('apple', 'parallel_test_serial_idx')) sub;
 
 --------------------------------------------------------------------------------
--- Test 2: Single worker (edge case - minimum parallelism)
+-- Test 2: Multi-field parallel build (two workers) + single worker edge case
 --------------------------------------------------------------------------------
+-- Two workers so the leader's merge exercises field-aware min-source
+-- ordering, cross-source fieldnorm concatenation, and per-field statistics
+-- summation across two independent worker segments.
+SET max_parallel_maintenance_workers = 2;
+
+CREATE TABLE parallel_test_multifield (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT
+);
+
+INSERT INTO parallel_test_multifield (title, body)
+SELECT CASE WHEN i % 2 = 0 THEN 'titlealpha' END,
+       CASE WHEN i % 3 = 0 THEN 'bodybeta bodybeta' END
+FROM generate_series(1, 100000) AS i;
+
+ANALYZE parallel_test_multifield;
+
+-- Multi-field builds should launch two workers and preserve per-field statistics.
+CREATE INDEX parallel_test_multifield_idx
+ON parallel_test_multifield USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config='simple', compaction='off');
+
+\a
+\t
+SELECT field_id || '|' || populated_docs || '|' || total_tokens
+FROM bm25_test_metapage_fields('parallel_test_multifield_idx')
+ORDER BY field_id;
+\t
+\a
+
+SELECT COUNT(*) AS titlealpha_count
+FROM (
+    SELECT 1
+    FROM parallel_test_multifield
+    ORDER BY title <@> to_bm25query('titlealpha', 'parallel_test_multifield_idx')
+) sub;
+
+-- Reset to a single worker for the dedicated 1-worker edge case below.
 SET max_parallel_maintenance_workers = 1;
 
 CREATE TABLE parallel_test_1worker (
@@ -614,11 +655,95 @@ SELECT id AS last_worker_document
 FROM parallel_many_segments
 ORDER BY content <@> to_bm25query('t001000000', 'parallel_many_segments_idx')
 LIMIT 10;
+-- Test 13: Parallel build with a text[] field (opclass-based array detection)
+--------------------------------------------------------------------------------
+-- Parallel workers must flatten each row's text[] value using the
+-- opclass-registered input type (TpFieldDescriptor.input_type from
+-- tp_index_load_fields()/rd_opcintype), not the heap column type, so
+-- array detection stays correct for parallel builds too.
+SET max_parallel_maintenance_workers = 2;
+SET maintenance_work_mem = '256MB';
+
+CREATE TABLE parallel_test_array (
+    id SERIAL PRIMARY KEY,
+    content text[]
+);
+
+INSERT INTO parallel_test_array (content)
+SELECT ARRAY[
+    'segment ' || i,
+    CASE WHEN i % 2 = 0 THEN 'arrayeven' ELSE 'arrayodd' END
+]
+FROM generate_series(1, 100000) AS i;
+
+ANALYZE parallel_test_array;
+
+-- Should show "parallel index build: launched 2 of 2 requested workers"
+CREATE INDEX parallel_test_array_idx ON parallel_test_array USING bm25(content)
+  WITH (text_config='simple');
+
+SELECT COUNT(*) AS arrayeven_count FROM (SELECT 1 FROM parallel_test_array
+ORDER BY content <@> to_bm25query('arrayeven', 'parallel_test_array_idx')) sub;
+
+SELECT COUNT(*) AS arrayodd_count FROM (SELECT 1 FROM parallel_test_array
+ORDER BY content <@> to_bm25query('arrayodd', 'parallel_test_array_idx')) sub;
 
 --------------------------------------------------------------------------------
 -- Cleanup
 --------------------------------------------------------------------------------
+-- A single NULL field is not an indexed document, regardless of ingestion.
+-- Empty and stopword-only non-NULL documents still belong to the corpus.
+SET max_parallel_maintenance_workers = 0;
+CREATE TABLE parallel_null_policy AS
+SELECT i AS id, CASE i % 4
+    WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the'
+    ELSE 'apple' END AS content
+FROM generate_series(1, 100000) i;
+ALTER TABLE parallel_null_policy SET (parallel_workers = 2);
+ANALYZE parallel_null_policy;
+CREATE INDEX parallel_null_policy_idx ON parallel_null_policy
+    USING bm25(content) WITH (text_config = 'english');
+SELECT bm25_summarize_index('parallel_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS serial_null_corpus;
+CREATE TEMP TABLE null_policy_scores AS
+SELECT id, content <@> to_bm25query(
+    'apple', 'parallel_null_policy_idx') AS score
+FROM parallel_null_policy
+ORDER BY content <@> to_bm25query('apple', 'parallel_null_policy_idx')
+LIMIT 5;
+
+SET max_parallel_maintenance_workers = 2;
+REINDEX INDEX parallel_null_policy_idx;
+SELECT bm25_summarize_index('parallel_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS parallel_null_corpus;
+SELECT bool_and(score = (SELECT score FROM null_policy_scores LIMIT 1))
+    AS parallel_null_scores FROM (
+    SELECT content <@> to_bm25query(
+        'apple', 'parallel_null_policy_idx') AS score
+    FROM parallel_null_policy
+    ORDER BY content <@> to_bm25query('apple', 'parallel_null_policy_idx')
+    LIMIT 5
+) ranked;
+
+CREATE TABLE incremental_null_policy (id integer, content text);
+CREATE INDEX incremental_null_policy_idx ON incremental_null_policy
+    USING bm25(content) WITH (text_config = 'english');
+INSERT INTO incremental_null_policy SELECT * FROM parallel_null_policy;
+SELECT bool_and(score = (SELECT score FROM null_policy_scores LIMIT 1))
+    AS incremental_null_scores FROM (
+    SELECT content <@> to_bm25query(
+        'apple', 'incremental_null_policy_idx') AS score
+    FROM incremental_null_policy
+    ORDER BY content <@> to_bm25query('apple', 'incremental_null_policy_idx')
+    LIMIT 5
+) ranked;
+SELECT bm25_spill_index('incremental_null_policy_idx') IS NOT NULL;
+SELECT bm25_summarize_index('incremental_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS incremental_null_corpus;
+DROP TABLE parallel_null_policy, incremental_null_policy, null_policy_scores;
+
 DROP TABLE parallel_test_serial CASCADE;
+DROP TABLE parallel_test_multifield CASCADE;
 DROP TABLE parallel_test_1worker CASCADE;
 DROP TABLE parallel_test_2workers CASCADE;
 DROP TABLE parallel_test_4workers CASCADE;
@@ -633,4 +758,5 @@ DROP TABLE parallel_stream_test CASCADE;
 DROP TABLE parallel_many_segments CASCADE;
 DROP TABLE parallel_stream_expected;
 DROP TYPE parallel_stream_result;
+DROP TABLE parallel_test_array CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

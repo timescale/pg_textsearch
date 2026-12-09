@@ -65,11 +65,11 @@ EXPLAIN (COSTS OFF)
 SELECT id FROM fs_docs WHERE facet_id = 6
 ORDER BY body <@> to_bm25query('alpha', 'fs_docs_idx')
 LIMIT 10;
-                         QUERY PLAN                          
--------------------------------------------------------------
+                                        QUERY PLAN                                         
+-------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using fs_docs_idx on fs_docs
-         Order By: (body <@> 'fs_docs_idx:alpha'::bm25query)
+         Order By: (body <@> 'pg_textsearch.query.v2:public.fs_docs_idx:alpha'::bm25query)
          Filter: (facet_id = 6)
 (4 rows)
 
@@ -684,12 +684,12 @@ EXPLAIN (COSTS OFF)
 SELECT id FROM fs_docs WHERE facet_id = 6 AND id % 7 = 3
 ORDER BY body <@> to_bm25query('common', 'fs_docs_idx')
 LIMIT 10 FOR UPDATE;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
  Limit
    ->  LockRows
          ->  Index Scan using fs_docs_idx on fs_docs
-               Order By: (body <@> 'fs_docs_idx:common'::bm25query)
+               Order By: (body <@> 'pg_textsearch.query.v2:public.fs_docs_idx:common'::bm25query)
                Filter: ((facet_id = 6) AND ((id % 7) = 3))
 (5 rows)
 

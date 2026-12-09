@@ -38,7 +38,9 @@ STANDBY_DIR="${SCRIPT_DIR}/../tmp_repl_342_standby"
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 # Count matching docs without the LIMIT 100 cap that search_count uses.
 search_count_full() {

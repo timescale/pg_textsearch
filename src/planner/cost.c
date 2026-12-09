@@ -63,6 +63,26 @@ tp_boolean_get_constant_query(IndexPath *path, TSQuery *query)
 	return true;
 }
 
+/*
+ * A Boolean `key @@ tsquery` scan is answered from the postings of that
+ * one index key, which were analyzed with that key's own text_config.
+ * The executor enforces the same rule, so this planner gate must use
+ * the per-field descriptor too; otherwise a key whose analyzer differs
+ * from the session default would be planned as an index scan and then
+ * rejected at execution time instead of falling back to a seq scan.
+ */
+static bool
+tp_boolean_field_config_matches(IndexPath *path, TpIndexMetaPage metap)
+{
+	IndexClause *index_clause = linitial_node(IndexClause, path->indexclauses);
+	int			 indexcol	  = index_clause->indexcol;
+
+	if (indexcol < 0 || indexcol >= (int)metap->field_count)
+		return false;
+
+	return metap->fields[indexcol].text_config_oid == getTSCurrentConfig(true);
+}
+
 static bool
 tp_boolean_query_requires_full_scan(TSQuery query)
 {
@@ -176,7 +196,28 @@ tp_boolean_ranked_path_is_complete(
 		right_type == TEXTOID)
 		return false;
 
-	ranking_query	 = (TpQuery *)PG_DETOAST_DATUM(query_const->constvalue);
+	ranking_query = (TpQuery *)PG_DETOAST_DATUM(query_const->constvalue);
+	if (tpquery_is_multifield(ranking_query))
+	{
+		QueryItem *items = GETQUERY(query);
+
+		complete = query->size > 0 &&
+				   !tp_boolean_query_requires_full_scan(query);
+		for (int i = 0; i < query->size && complete; i++)
+		{
+			if ((items[i].type == QI_VAL &&
+				 (items[i].qoperand.prefix || items[i].qoperand.weight)) ||
+				(items[i].type == QI_OPR &&
+				 items[i].qoperator.oper == OP_PHRASE))
+				complete = false;
+		}
+		if ((Pointer)ranking_query != DatumGetPointer(query_const->constvalue))
+			pfree(ranking_query);
+		return complete;
+	}
+	/* The unweighted ranked Boolean driver still evaluates field zero. */
+	if (linitial_node(IndexClause, path->indexclauses)->indexcol != 0)
+		return false;
 	ranking_text	 = get_tpquery_text(ranking_query);
 	ranking_text_arg = cstring_to_text(ranking_text);
 	ranking_terms	 = DatumGetTSVector(DirectFunctionCall2Coll(
@@ -344,7 +385,7 @@ tp_costestimate(
 		{
 			metap = tp_get_metapage(index_rel);
 			if (has_boolean &&
-				(metap->text_config_oid != getTSCurrentConfig(true) ||
+				(!tp_boolean_field_config_matches(path, metap) ||
 				 (has_orderby &&
 				  !tp_boolean_ranked_path_is_complete(
 						  path, boolean_query, metap->text_config_oid))))

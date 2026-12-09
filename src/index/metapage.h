@@ -14,6 +14,7 @@
 #include <utils/rel.h>
 
 #include "constants.h"
+#include "index/fields.h"
 
 /*
  * Tapir Index Metapage Structure
@@ -114,6 +115,11 @@ typedef struct TpIndexMetaPageData
 	 * not retain documents whose configured tsvector was empty.
 	 */
 	uint32 capabilities;
+
+	uint16			  field_count;
+	uint16			  _field_padding;
+	TpFieldDescriptor fields[INDEX_MAX_KEYS];
+	TpFieldStats	  field_stats[INDEX_MAX_KEYS];
 } TpIndexMetaPageData;
 
 typedef TpIndexMetaPageData *TpIndexMetaPage;
@@ -164,12 +170,50 @@ StaticAssertDecl(
 		"v8 metapage prefix layout changed - "
 		"backward-compat is broken");
 
+#define TP_INDEX_METAPAGE_DATA_SIZE_V9 \
+	offsetof(TpIndexMetaPageData, field_count)
+
+StaticAssertDecl(
+		TP_INDEX_METAPAGE_DATA_SIZE_V9 == 124,
+		"v9 metapage prefix layout changed - "
+		"backward-compat is broken");
+
+/*
+ * v10 appends the field descriptor and statistics arrays after the v9
+ * prefix.  A v10 reader locates both by struct offset, and
+ * tp_get_metapage() rejects a page whose pd_lower does not cover the
+ * whole struct, so any drift in this tail silently reinterprets
+ * on-disk field metadata.  Pin the tail relative to the v9 prefix
+ * rather than to absolute byte numbers, and keep the whole metapage
+ * inside one block.
+ */
+StaticAssertDecl(
+		offsetof(TpIndexMetaPageData, fields) ==
+				TP_INDEX_METAPAGE_DATA_SIZE_V9 + 2 * sizeof(uint16),
+		"v10 field descriptors no longer follow the v9 prefix");
+
+StaticAssertDecl(
+		offsetof(TpIndexMetaPageData, field_stats) ==
+				offsetof(TpIndexMetaPageData, fields) +
+						INDEX_MAX_KEYS * sizeof(TpFieldDescriptor),
+		"v10 field statistics are not packed behind the descriptors");
+
+StaticAssertDecl(
+		sizeof(TpIndexMetaPageData) ==
+				offsetof(TpIndexMetaPageData, field_stats) +
+						INDEX_MAX_KEYS * sizeof(TpFieldStats),
+		"v10 metapage gained unexpected trailing padding");
+
+StaticAssertDecl(
+		SizeOfPageHeaderData + sizeof(TpIndexMetaPageData) <= BLCKSZ,
+		"v10 metapage no longer fits in one block");
+
 /*
  * Metapage operations
  */
-extern void tp_init_metapage(Page page, Oid text_config_oid);
 /* Caller must hold at least BUFFER_LOCK_SHARE on the metapage buffer. */
 extern TpIndexMetaPage tp_metapage_copy_from_page(Relation index, Page page);
+extern void			   tp_init_metapage(Relation index, Page page);
 extern TpIndexMetaPage tp_get_metapage(Relation index);
 extern void
 tp_check_level_count_increment(TpIndexMetaPage metap, uint32 level);

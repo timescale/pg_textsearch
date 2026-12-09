@@ -603,7 +603,7 @@ tp_vacuum_rebuild_segment(
 				ExecPrepareQual(indexInfo->ii_Predicate, estate);
 
 	/* Create build context (no budget limit for VACUUM rebuild) */
-	build_ctx = tp_build_context_create(0);
+	build_ctx = tp_build_context_create(0, 1);
 
 	per_doc_ctx = AllocSetContextCreate(
 			CurrentMemoryContext,
@@ -613,6 +613,7 @@ tp_vacuum_rebuild_segment(
 	/* Iterate docmap, skip dead, fetch+tokenize live */
 	for (uint32 i = 0; i < reader->header->num_docs; i++)
 	{
+		TpAnalyzedField field;
 		ItemPointerData ctid;
 		HeapTupleData	tuple_data;
 		HeapTuple		tuple	 = &tuple_data;
@@ -689,13 +690,13 @@ tp_vacuum_rebuild_segment(
 		old_len += doc_length;
 		if (!is_dead)
 		{
-			tp_build_context_add_document(
-					build_ctx,
-					terms,
-					frequencies,
-					term_count,
-					doc_length,
-					&ctid);
+			memset(&field, 0, sizeof(field));
+			field.field_id	  = 0;
+			field.terms		  = terms;
+			field.frequencies = frequencies;
+			field.term_count  = (uint32)term_count;
+			field.token_count = (uint32)doc_length;
+			tp_build_context_add_document(build_ctx, &ctid, &field, 1);
 			docs_added++;
 			len_added += doc_length;
 		}

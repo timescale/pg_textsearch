@@ -19,23 +19,25 @@ LOGICAL_SUB_DIR="${SCRIPT_DIR}/../tmp_repl_compat_subscriber"
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-# Custom cleanup that also handles the logical-subscriber instance.
-# Capture $? on entry: the wrapper runs commands before delegating
-# to repl_cleanup, which destroys the original exit code. Restore it
-# (via a subshell `exit`) so repl_cleanup's `local exit_code=$?`
-# captures the script's real exit status, not `rm -rf`'s.
+# Custom EXIT cleanup that also handles the logical-subscriber
+# instance. Capture $? on entry: the wrapper runs commands before
+# delegating to repl_cleanup, which would otherwise observe `rm -rf`'s
+# status instead of the script's. Pass the saved status explicitly.
+# Teardown runs with errexit off and every step guarded, so a failing
+# stop or rm cannot abort the handler before the shared cleanup runs.
 compat_cleanup() {
     local rc=$?
+    set +e
     if [ -n "${LOGICAL_SUB_DIR:-}" ] && \
        [ -f "${LOGICAL_SUB_DIR}/postmaster.pid" ]; then
         pg_ctl stop -D "${LOGICAL_SUB_DIR}" -m fast 2>/dev/null \
             || true
     fi
-    rm -rf "${LOGICAL_SUB_DIR:-}"
-    (exit "$rc")
-    repl_cleanup
+    rm -rf "${LOGICAL_SUB_DIR:-}" || true
+    repl_cleanup "$rc"
 }
-trap compat_cleanup EXIT INT TERM
+trap compat_cleanup EXIT
+repl_trap_signals
 
 # Bring up a third standalone instance to act as a logical
 # subscriber.

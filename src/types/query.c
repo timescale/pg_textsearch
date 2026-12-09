@@ -19,16 +19,24 @@
 #include <catalog/pg_class.h>
 #include <catalog/pg_index.h>
 #include <catalog/pg_inherits.h>
+#include <catalog/pg_proc.h>
 #include <commands/defrem.h>
 #include <fmgr.h>
+#include <funcapi.h>
 #include <lib/stringinfo.h>
 #include <libpq/pqformat.h>
 #include <limits.h>
 #include <math.h>
+#include <mb/pg_wchar.h>
 #include <miscadmin.h>
+#include <nodes/makefuncs.h>
 #include <nodes/pg_list.h>
 #include <nodes/value.h>
+#include <optimizer/clauses.h>
+#include <optimizer/optimizer.h>
+#include <parser/parse_coerce.h>
 #include <tsearch/ts_type.h>
+#include <utils/array.h>
 #include <utils/builtins.h>
 #include <utils/fmgroids.h>
 #include <utils/hsearch.h>
@@ -86,6 +94,7 @@ typedef struct TermIdfEntry
 typedef struct QueryScoreCache
 {
 	Oid			  index_oid; /* index this cache is for */
+	TpFieldId	  field_id;
 	uint64		  snapshot_serial;
 	int32		  total_docs;  /* total docs at cache time */
 	float4		  avg_doc_len; /* avg doc length at cache time */
@@ -118,15 +127,36 @@ typedef struct ScoreCallState
 {
 	QueryScoreCache *cache; /* for an index that is not partitioned */
 	HTAB			*leaves;
+	Oid				 anchor_index; /* last anchor validated at this site */
+	int64			 anchor_desc;
+	int32			 anchor_field; /* 1 + typed clause field, or 0 */
+	int				 anchor_arg;   /* argument holding the bound field */
 } ScoreCallState;
 
-/* Local helper functions */
+typedef struct TpFieldInput
+{
+	int32  position;
+	char  *query_text;
+	float8 weight;
+} TpFieldInput;
 
+typedef struct TpTextSpan
+{
+	uint32 begin;
+	uint32 end;
+} TpTextSpan;
+
+/* Local helper functions */
 static float4 find_term_frequency_in_arrays(
 		char **doc_terms,
 		int32 *doc_frequencies,
 		int	   doc_term_count,
 		char  *query_lexeme);
+static TpQuery *create_tpquery_versioned(
+		const char *query_text,
+		Oid			index_oid,
+		bool		explicit_index,
+		uint8		version);
 
 /*
  * Look up cached IDF for a term. Returns -1.0 if not found in cache.
@@ -206,25 +236,18 @@ cache_is_valid(QueryScoreCache *cache, Oid index_oid, uint64 snapshot_serial)
 static bool
 query_cache_misses_document_term(
 		QueryScoreCache *cache,
-		TSVector		 query,
+		char		   **query_terms,
+		int				 query_term_count,
 		char		   **doc_terms,
 		int32			*doc_frequencies,
 		int				 doc_term_count)
 {
-	WordEntry *entries;
-	char	  *lexemes;
-
-	entries = ARRPTR(query);
-	lexemes = STRPTR(query);
-	for (int i = 0; i < query->size; i++)
+	for (int i = 0; i < query_term_count; i++)
 	{
-		char  *term;
 		float4 idf;
 		uint32 doc_freq;
-		float4 tf;
 
-		term = pnstrdup(lexemes + entries[i].pos, entries[i].len);
-		idf	 = lookup_cached_idf(cache, term, &doc_freq);
+		idf = lookup_cached_idf(cache, query_terms[i], &doc_freq);
 		if (idf >= 0.0f)
 		{
 			/*
@@ -233,23 +256,653 @@ query_cache_misses_document_term(
 			 * the cache first keeps the common all-cached row off the
 			 * O(doc_term_count) scan that scoring repeats anyway.
 			 */
-			pfree(term);
 			continue;
 		}
-		tf = find_term_frequency_in_arrays(
-				doc_terms, doc_frequencies, doc_term_count, term);
-		pfree(term);
-		if (tf != 0.0f)
+		if (find_term_frequency_in_arrays(
+					doc_terms,
+					doc_frequencies,
+					doc_term_count,
+					query_terms[i]) != 0.0f)
 			return true;
 	}
 
 	return false;
 }
 
+static void
+tpquery_invalid_v3_binary(const char *detail)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_BINARY_REPRESENTATION),
+			 errmsg("invalid binary representation for bm25query"),
+			 errdetail_internal("%s", detail)));
+}
+
+static int32
+tpquery_legacy_text_len(TpQuery *tpquery)
+{
+	int32 len;
+
+	memcpy(&len, tpquery->data, sizeof(len));
+	return len;
+}
+
+static char *
+tpquery_legacy_text_ptr(TpQuery *tpquery)
+{
+	return tpquery->data + sizeof(int32);
+}
+
+static void
+tpquery_validate_legacy(TpQuery *tpquery)
+{
+	Size  total_size = VARSIZE_ANY(tpquery);
+	Size  min_size	 = offsetof(TpQuery, data) + sizeof(int32) + 1;
+	int32 query_text_len;
+	Size  expected_size;
+
+	if (total_size < min_size)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query structure")));
+
+	query_text_len = tpquery_legacy_text_len(tpquery);
+	if (query_text_len < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query query text length: %d",
+						query_text_len)));
+
+	expected_size = offsetof(TpQuery, data) + sizeof(int32) +
+					(Size)query_text_len + 1;
+	if (total_size !=
+		expected_size + ((tpquery->flags & TPQUERY_FLAG_SEED_HINT)
+								 ? sizeof(TpQuerySeedHint)
+								 : 0))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query structure")));
+
+	if (tpquery_legacy_text_ptr(tpquery)[query_text_len] != '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query structure")));
+}
+
+static uint16
+tpquery_v3_clause_count_raw(TpQuery *tpquery)
+{
+	uint16 clause_count;
+
+	memcpy(&clause_count, tpquery->data, sizeof(clause_count));
+	return clause_count;
+}
+
+static uint32
+tpquery_v3_text_bytes_raw(TpQuery *tpquery)
+{
+	uint32 text_bytes;
+
+	memcpy(&text_bytes,
+		   tpquery->data + 2 * sizeof(uint16),
+		   sizeof(text_bytes));
+	return text_bytes;
+}
+
+static char *
+tpquery_v3_clause_ptr(TpQuery *tpquery, uint16 clause_index)
+{
+	return tpquery->data + 2 * sizeof(uint16) + sizeof(uint32) +
+		   ((Size)clause_index * sizeof(TpQueryClause));
+}
+
+static char *
+tpquery_v3_text_ptr(TpQuery *tpquery)
+{
+	return tpquery_v3_clause_ptr(
+			tpquery, tpquery_v3_clause_count_raw(tpquery));
+}
+
+static int
+tpquery_span_compare(const void *left, const void *right)
+{
+	const TpTextSpan *a = left;
+	const TpTextSpan *b = right;
+
+	if (a->begin < b->begin)
+		return -1;
+	if (a->begin > b->begin)
+		return 1;
+	if (a->end < b->end)
+		return -1;
+	if (a->end > b->end)
+		return 1;
+	return 0;
+}
+
+static void
+tpquery_validate_v3(TpQuery *tpquery)
+{
+	uint16		clause_count;
+	uint16		reserved;
+	uint32		text_bytes;
+	Size		header_size;
+	uint64		clause_bytes;
+	uint64		expected_size;
+	char	   *text_base;
+	TpTextSpan *spans;
+
+	clause_count = tpquery_v3_clause_count_raw(tpquery);
+	memcpy(&reserved, tpquery->data + sizeof(uint16), sizeof(reserved));
+	text_bytes	= tpquery_v3_text_bytes_raw(tpquery);
+	header_size = offsetof(TpQuery, data) + 2 * sizeof(uint16) +
+				  sizeof(uint32);
+
+	if (clause_count == 0)
+		tpquery_invalid_v3_binary("typed bm25query has no clauses");
+
+	if (reserved != 0)
+		tpquery_invalid_v3_binary(
+				"typed bm25query reserved bytes must be zero");
+
+	if (pg_mul_u64_overflow(
+				(uint64)clause_count,
+				(uint64)sizeof(TpQueryClause),
+				&clause_bytes) ||
+		pg_add_u64_overflow(
+				(uint64)header_size, clause_bytes, &expected_size) ||
+		pg_add_u64_overflow(
+				expected_size, (uint64)text_bytes, &expected_size) ||
+		expected_size + ((tpquery->flags & TPQUERY_FLAG_SEED_HINT)
+								 ? sizeof(TpQuerySeedHint)
+								 : 0) !=
+				(uint64)VARSIZE_ANY(tpquery))
+		tpquery_invalid_v3_binary("typed bm25query length is inconsistent");
+
+	text_base = tpquery_v3_text_ptr(tpquery);
+	spans	  = palloc_array(TpTextSpan, clause_count);
+
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		TpQueryClause clause;
+		uint32		  text_end;
+		uint32		  span_end = 0;
+
+		memcpy(&clause, tpquery_v3_clause_ptr(tpquery, i), sizeof(clause));
+
+		if (clause.field_id == TP_FIELD_ID_INVALID)
+			tpquery_invalid_v3_binary("typed bm25query field ID is invalid");
+
+		if (isnan(clause.weight) || isinf(clause.weight) ||
+			clause.weight < 0.0)
+			tpquery_invalid_v3_binary(
+					"typed bm25query weight must be finite and nonnegative");
+
+		if (pg_add_u32_overflow(
+					clause.text_offset, clause.text_len, &text_end) ||
+			pg_add_u32_overflow(text_end, 1U, &span_end) ||
+			span_end > text_bytes)
+			tpquery_invalid_v3_binary(
+					"typed bm25query text range exceeds payload bounds");
+
+		if (text_base[text_end] != '\0')
+			tpquery_invalid_v3_binary(
+					"typed bm25query clause text is not NUL-terminated");
+		if (memchr(text_base + clause.text_offset, '\0', clause.text_len))
+			tpquery_invalid_v3_binary(
+					"typed bm25query clause text contains an interior NUL");
+		pg_verify_mbstr(
+				GetDatabaseEncoding(),
+				text_base + clause.text_offset,
+				clause.text_len,
+				false);
+
+		spans[i].begin = clause.text_offset;
+		spans[i].end   = span_end;
+	}
+
+	qsort(spans, clause_count, sizeof(*spans), tpquery_span_compare);
+	for (uint16 i = 1; i < clause_count; i++)
+	{
+		if (spans[i - 1].end > spans[i].begin)
+			tpquery_invalid_v3_binary(
+					"typed bm25query clause text ranges overlap");
+	}
+	pfree(spans);
+}
+
+static void
+validate_bm25_field_input(
+		int32 position, const char *query_text, float8 *weight)
+{
+	if (position < 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 field position must be at least 1")));
+	if (position > TP_FIELD_ID_INVALID)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 field position must be at most %u",
+						TP_FIELD_ID_INVALID)));
+
+	if (query_text == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25 field query text must not be null")));
+
+	tpquery_validate_weight(weight);
+}
+
+/* Reject a non-finite or negative clause weight and normalize -0 to +0. */
+void
+tpquery_validate_weight(float8 *weight)
+{
+	if (isnan(*weight) || isinf(*weight) || *weight < 0.0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 clause weight must be finite and nonnegative")));
+	/* -0 would otherwise keep its sign through some score paths. */
+	if (*weight == 0.0)
+		*weight = 0.0;
+}
+
+/* Validate tpquery's layout; true for a typed (V3) value, false for legacy. */
+static bool
+tpquery_validated_is_v3(TpQuery *tpquery)
+{
+	switch (tpquery->version)
+	{
+	case TPQUERY_VERSION_1:
+	case TPQUERY_VERSION_2:
+		tpquery_validate_legacy(tpquery);
+		return false;
+	case TPQUERY_VERSION_3:
+		tpquery_validate_v3(tpquery);
+		return true;
+	default:
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unsupported bm25query in-memory format version %u",
+						tpquery->version)));
+	}
+}
+
+/* The index's key count, or 0 when it cannot be opened (checks skip it). */
+static uint16
+tpquery_index_field_count(Oid index_oid)
+{
+	Relation index_rel = try_index_open(index_oid, AccessShareLock);
+	uint16	 field_count;
+
+	if (!RelationIsValid(index_rel))
+		return 0;
+	field_count = tp_index_field_count(index_rel);
+	index_close(index_rel, AccessShareLock);
+	return field_count;
+}
+
+static void
+tpquery_validate_constructor_bounds(
+		Oid index_oid, const TpFieldInput *clauses, int nclauses)
+{
+	uint16 field_count = tpquery_index_field_count(index_oid);
+
+	for (int i = 0; field_count > 0 && i < nclauses; i++)
+	{
+		if (clauses[i].position > (int32)field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 field position %d exceeds index field count "
+							"%u",
+							clauses[i].position,
+							field_count)));
+	}
+}
+
+static void
+tpquery_maybe_validate_resolved_fields(TpQuery *tpquery)
+{
+	uint16 field_count;
+	uint16 clause_count;
+
+	if (!OidIsValid(tpquery->index_oid) ||
+		tpquery->version != TPQUERY_VERSION_3)
+		return;
+
+	field_count = tpquery_index_field_count(tpquery->index_oid);
+	if (field_count == 0)
+		return;
+
+	clause_count = tpquery_clause_count(tpquery);
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		if (tpquery_get_validated_clause(tpquery, i).field_id >= field_count)
+			tpquery_invalid_v3_binary(
+					"typed bm25query field exceeds the "
+					"referenced index field count");
+	}
+}
+
+/*
+ * Allocate a V3 query and fill its header, or return NULL when it would
+ * exceed MaxAllocSize so the caller can raise its own error.
+ */
+static TpQuery *
+tpquery_v3_alloc(
+		uint8  flags,
+		Oid	   index_oid,
+		uint16 clause_count,
+		uint16 reserved,
+		uint32 text_bytes)
+{
+	uint64 size = (uint64)offsetof(TpQuery, data) + 2 * sizeof(uint16) +
+				  sizeof(uint32) +
+				  ((uint64)clause_count * sizeof(TpQueryClause)) + text_bytes;
+	TpQuery *result;
+
+	if (size > MaxAllocSize)
+		return NULL;
+
+	result = (TpQuery *)palloc0((Size)size);
+	SET_VARSIZE(result, (Size)size);
+	result->version	  = TPQUERY_VERSION_3;
+	result->flags	  = flags;
+	result->index_oid = index_oid;
+	memcpy(result->data, &clause_count, sizeof(clause_count));
+	memcpy(result->data + sizeof(uint16), &reserved, sizeof(reserved));
+	memcpy(result->data + 2 * sizeof(uint16), &text_bytes, sizeof(text_bytes));
+	return result;
+}
+
+static TpQuery *
+create_typed_tpquery(
+		Oid					index_oid,
+		bool				explicit_index,
+		uint16				clause_count,
+		const TpFieldInput *clauses)
+{
+	uint32		  text_bytes = 0;
+	Size		  clause_offset;
+	Size		  text_base_offset;
+	Size		  text_offset;
+	TpQuery		 *result;
+	TpQueryClause encoded;
+
+	if (clause_count == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25_query requires at least one bm25_field "
+						"clause")));
+
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		uint32 len = (uint32)strlen(clauses[i].query_text);
+
+		if (pg_add_u32_overflow(text_bytes, len + 1, &text_bytes))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("typed bm25query text payload is too large")));
+	}
+
+	result = tpquery_v3_alloc(
+			explicit_index ? TPQUERY_FLAG_EXPLICIT_INDEX : 0,
+			index_oid,
+			clause_count,
+			0,
+			text_bytes);
+	if (result == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("typed bm25query is too large")));
+
+	clause_offset	 = 2 * sizeof(uint16) + sizeof(uint32);
+	text_base_offset = clause_offset +
+					   ((Size)clause_count * sizeof(TpQueryClause));
+	text_offset = text_base_offset;
+
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		Size   len			   = strlen(clauses[i].query_text);
+		uint32 public_position = (uint32)clauses[i].position;
+		char  *text_ptr		   = result->data + text_offset;
+
+		/*
+		 * The whole struct is copied into the value, so its ABI padding
+		 * is part of the representation.  Zero it before assigning any
+		 * member: otherwise two identical queries built through
+		 * different paths differ byte for byte, and PostgreSQL compares
+		 * Const datums byte-wise.
+		 */
+		memset(&encoded, 0, sizeof(encoded));
+		encoded.field_id	= (TpFieldId)(public_position - 1);
+		encoded.weight		= clauses[i].weight;
+		encoded.text_offset = (uint32)(text_offset - text_base_offset);
+		encoded.text_len	= (uint32)len;
+		memcpy(result->data + clause_offset, &encoded, sizeof(encoded));
+		memcpy(text_ptr, clauses[i].query_text, len);
+		text_ptr[len] = '\0';
+
+		clause_offset += sizeof(TpQueryClause);
+		text_offset += len + 1;
+	}
+
+	tpquery_validate_v3(result);
+	return result;
+}
+
+static char *
+tpquery_next_token(char **rest, char delim)
+{
+	char *start = *rest;
+	char *sep;
+
+	if (start == NULL)
+		return NULL;
+
+	sep = strchr(start, delim);
+	if (sep == NULL)
+		*rest = NULL;
+	else
+	{
+		*sep  = '\0';
+		*rest = sep + 1;
+	}
+
+	return start;
+}
+
+static bool
+tpquery_is_escape_sequence(char ch)
+{
+	return ch == '\\' || ch == ';';
+}
+
+static char *
+tpquery_next_escaped_token(char **rest, char delim)
+{
+	char *start = *rest;
+	char *ptr;
+
+	if (start == NULL)
+		return NULL;
+
+	for (ptr = start; *ptr != '\0'; ptr++)
+	{
+		if (*ptr == '\\' && ptr[1] != '\0' &&
+			tpquery_is_escape_sequence(ptr[1]))
+		{
+			ptr++;
+			continue;
+		}
+
+		if (*ptr == delim)
+		{
+			*ptr  = '\0';
+			*rest = ptr + 1;
+			return start;
+		}
+	}
+
+	*rest = NULL;
+	return start;
+}
+
+static void
+tpquery_unescape_clause_text(char *text)
+{
+	char *src = text;
+	char *dst = text;
+
+	while (*src != '\0')
+	{
+		if (*src == '\\' && src[1] != '\0' &&
+			tpquery_is_escape_sequence(src[1]))
+			src++;
+
+		*dst++ = *src++;
+	}
+
+	*dst = '\0';
+}
+
+static void
+tpquery_append_escaped_clause_text(
+		StringInfo str, const char *text, uint32 text_len)
+{
+	for (uint32 i = 0; i < text_len; i++)
+	{
+		if (tpquery_is_escape_sequence(text[i]))
+			appendStringInfoChar(str, '\\');
+
+		appendStringInfoChar(str, text[i]);
+	}
+}
+
+/*
+ * The old input resolver rejects three-component names, independently of
+ * catalog contents. These prefixes therefore cannot claim a successful
+ * legacy input. Binary and in-memory versions are unaffected.
+ */
+#define TPQUERY_TEXT_LEGACY "pg_textsearch.query.v2:"
+#define TPQUERY_TEXT_TYPED	"pg_textsearch.query.v3:"
+
+/* Find the payload separator outside SQL-quoted identifier components. */
+static const char *
+tpquery_text_separator(const char *str)
+{
+	bool quoted = false;
+
+	for (const char *ptr = str; *ptr != '\0'; ptr++)
+	{
+		if (*ptr == '"')
+		{
+			if (quoted && ptr[1] == '"')
+				ptr++;
+			else
+				quoted = !quoted;
+		}
+		else if (*ptr == ':' && !quoted)
+			return ptr;
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+			 errmsg("invalid input syntax for bm25query envelope")));
+	return NULL;
+}
+
+static TpQuery *
+tpquery_parse_v3_text(const char *body, Oid index_oid)
+{
+	const char	 *body_end;
+	Size		  body_len = strlen(body);
+	char		 *spec;
+	char		 *rest;
+	TpFieldInput *clauses  = NULL;
+	int			  capacity = 4;
+	int			  count	   = 0;
+
+	if (body_len < 2 || body[0] != '{' || body[body_len - 1] != '}')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid input syntax for bm25query envelope")));
+	body_end = body + body_len - 1;
+
+	spec	= pnstrdup(body + 1, body_end - body - 1);
+	rest	= spec;
+	clauses = palloc_array(TpFieldInput, capacity);
+
+	while (rest != NULL && *rest != '\0')
+	{
+		char		 *clause_text;
+		char		 *clause_rest;
+		char		 *position_text;
+		char		 *weight_text;
+		char		 *query_text;
+		char		 *end;
+		long		  position;
+		float8		  weight;
+		TpFieldInput *clause;
+
+		clause_text	  = tpquery_next_escaped_token(&rest, ';');
+		clause_rest	  = clause_text;
+		position_text = tpquery_next_token(&clause_rest, ':');
+		weight_text	  = tpquery_next_token(&clause_rest, ':');
+		query_text	  = clause_rest;
+
+		if (position_text == NULL || weight_text == NULL || query_text == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+					 errmsg("invalid input syntax for bm25query")));
+
+		errno	 = 0;
+		position = strtol(position_text, &end, 10);
+		if (errno == ERANGE || end == position_text || *end != '\0' ||
+			position > INT_MAX || position < INT_MIN)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+					 errmsg("invalid input syntax for bm25query")));
+
+		weight = DatumGetFloat8(
+				DirectFunctionCall1(float8in, CStringGetDatum(weight_text)));
+		tpquery_unescape_clause_text(query_text);
+		validate_bm25_field_input((int32)position, query_text, &weight);
+
+		if (count == UINT16_MAX)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("bm25_query supports at most %u clauses",
+							UINT16_MAX)));
+		if (count == capacity)
+		{
+			capacity *= 2;
+			clauses = repalloc_array(clauses, TpFieldInput, capacity);
+		}
+
+		clause			   = &clauses[count++];
+		clause->position   = (int32)position;
+		clause->query_text = query_text;
+		clause->weight	   = weight;
+	}
+
+	if (count == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid input syntax for bm25query")));
+
+	if (OidIsValid(index_oid))
+		tpquery_validate_constructor_bounds(index_oid, clauses, count);
+
+	return create_typed_tpquery(
+			index_oid, OidIsValid(index_oid), (uint16)count, clauses);
+}
+
 PG_FUNCTION_INFO_V1(tpquery_in);
 PG_FUNCTION_INFO_V1(tpquery_out);
 PG_FUNCTION_INFO_V1(tpquery_recv);
 PG_FUNCTION_INFO_V1(tpquery_send);
+PG_FUNCTION_INFO_V1(bm25_field);
+PG_FUNCTION_INFO_V1(bm25_query);
 PG_FUNCTION_INFO_V1(to_tpquery_text);
 PG_FUNCTION_INFO_V1(to_tpquery_text_index);
 PG_FUNCTION_INFO_V1(bm25_text_bm25query_score);
@@ -281,7 +934,8 @@ bm25_get_current_score(PG_FUNCTION_ARGS)
  * Formats:
  *   "query_text" - simple query without index (InvalidOid)
  *   "index_name:query_text" - query with index name (resolved to OID)
- * Note: If query_text contains a colon, use to_tpquery() instead
+ * Versioned output envelopes have a prefix rejected by the legacy resolver.
+ * Unmarked input retains the exact legacy delimiter and payload semantics.
  */
 Datum
 tpquery_in(PG_FUNCTION_ARGS)
@@ -289,6 +943,36 @@ tpquery_in(PG_FUNCTION_ARGS)
 	char	*str = PG_GETARG_CSTRING(0);
 	char	*colon;
 	TpQuery *result;
+	bool	 typed = strncmp(str,
+						 TPQUERY_TEXT_TYPED,
+						 strlen(TPQUERY_TEXT_TYPED)) == 0;
+
+	if (typed ||
+		strncmp(str, TPQUERY_TEXT_LEGACY, strlen(TPQUERY_TEXT_LEGACY)) == 0)
+	{
+		const char *name	  = str + (typed ? strlen(TPQUERY_TEXT_TYPED)
+											 : strlen(TPQUERY_TEXT_LEGACY));
+		const char *separator = tpquery_text_separator(name);
+		Oid			index_oid = InvalidOid;
+
+		if (separator != name)
+		{
+			char *index_name = pnstrdup(name, separator - name);
+
+			index_oid = tp_resolve_index_name_shared(index_name);
+			if (!OidIsValid(index_oid))
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("index \"%s\" does not exist", index_name)));
+			pfree(index_name);
+		}
+		result = typed ? tpquery_parse_v3_text(separator + 1, index_oid)
+					   : create_tpquery_explicit(
+								 separator + 1,
+								 index_oid,
+								 OidIsValid(index_oid));
+		PG_RETURN_POINTER(result);
+	}
 
 	/* Check for index name prefix (format: "index_name:query") */
 	colon = strchr(str, ':');
@@ -323,28 +1007,81 @@ tpquery_in(PG_FUNCTION_ARGS)
 Datum
 tpquery_out(PG_FUNCTION_ARGS)
 {
-	TpQuery	  *tpquery = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
-	StringInfo str	   = makeStringInfo();
+	TpQuery	  *tpquery	  = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	StringInfo str		  = makeStringInfo();
+	char	  *index_name = NULL;
 
 	if (OidIsValid(tpquery->index_oid))
 	{
-		/* Format with index name: "index_name:query_text" */
-		char *index_name = get_rel_name(tpquery->index_oid);
+		char *relname = get_rel_name(tpquery->index_oid);
+
+		if (relname)
+		{
+			char *namespace_name = get_namespace_name(
+					get_rel_namespace(tpquery->index_oid));
+
+			index_name = quote_qualified_identifier(namespace_name, relname);
+			pfree(relname);
+			if (namespace_name)
+				pfree(namespace_name);
+		}
+	}
+
+	if (!tpquery_validated_is_v3(tpquery))
+	{
 		char *query_text = get_tpquery_text(tpquery);
 
-		if (index_name)
-			appendStringInfo(str, "%s:%s", index_name, query_text);
-		else
-			/* Index was dropped - show OID for debugging */
-			appendStringInfo(
-					str, "[oid=%u]:%s", tpquery->index_oid, query_text);
+		appendStringInfoString(str, TPQUERY_TEXT_LEGACY);
+		if (OidIsValid(tpquery->index_oid))
+		{
+			if (index_name)
+				appendStringInfoString(str, index_name);
+			else
+				appendStringInfo(str, "[oid=%u]", tpquery->index_oid);
+		}
+		appendStringInfoChar(str, ':');
+		appendStringInfoString(str, query_text);
 	}
 	else
 	{
-		/* Format without index: just the query text */
-		char *query_text = get_tpquery_text(tpquery);
+		char  *text_base;
+		uint16 clause_count;
 
-		appendStringInfo(str, "%s", query_text);
+		tpquery_maybe_validate_resolved_fields(tpquery);
+		text_base	 = get_tpquery_text(tpquery);
+		clause_count = tpquery_clause_count(tpquery);
+		appendStringInfoString(str, TPQUERY_TEXT_TYPED);
+
+		if (OidIsValid(tpquery->index_oid))
+		{
+			if (index_name)
+				appendStringInfo(str, "%s:{", index_name);
+			else
+				appendStringInfo(str, "[oid=%u]:{", tpquery->index_oid);
+		}
+		else
+			appendStringInfoString(str, ":{");
+
+		for (uint16 i = 0; i < clause_count; i++)
+		{
+			TpQueryClause clause = tpquery_get_validated_clause(tpquery, i);
+			char		 *weight_text;
+
+			if (i > 0)
+				appendStringInfoChar(str, ';');
+
+			weight_text = DatumGetCString(DirectFunctionCall1(
+					float8out, Float8GetDatum(clause.weight)));
+			appendStringInfo(
+					str,
+					"%u:%s:",
+					(unsigned int)clause.field_id + 1,
+					weight_text);
+			tpquery_append_escaped_clause_text(
+					str, text_base + clause.text_offset, clause.text_len);
+		}
+
+		appendStringInfoChar(str, '}');
 	}
 
 	PG_RETURN_CSTRING(str->data);
@@ -360,46 +1097,119 @@ tpquery_out(PG_FUNCTION_ARGS)
 Datum
 tpquery_recv(PG_FUNCTION_ARGS)
 {
-	StringInfo buf = (StringInfo)PG_GETARG_POINTER(0);
-	TpQuery	  *result;
+	StringInfo buf	  = (StringInfo)PG_GETARG_POINTER(0);
+	TpQuery	  *result = NULL;
 	uint8	   version;
-	uint8	   flags = 0;
-	Oid		   index_oid;
-	int32	   query_text_len;
-	char	  *query_text;
-	bool	   explicit_index;
 
-	/* Read and validate version */
 	version = pq_getmsgbyte(buf);
-	if (version != 1 && version != 2)
+	switch (version)
+	{
+	case TPQUERY_VERSION_1:
+	case TPQUERY_VERSION_2:
+	{
+		uint8 flags = 0;
+		Oid	  index_oid;
+		int32 query_text_len;
+		char *query_text;
+		bool  explicit_index;
+
+		if (version >= TPQUERY_VERSION_2)
+			flags = pq_getmsgbyte(buf);
+
+		index_oid	   = pq_getmsgint(buf, sizeof(Oid));
+		query_text_len = pq_getmsgint(buf, sizeof(int32));
+		if (query_text_len < 0 || query_text_len > 1000000)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid query text length: %d", query_text_len)));
+
+		query_text = palloc(query_text_len + 1);
+		pq_copymsgbytes(buf, query_text, query_text_len);
+		query_text[query_text_len] = '\0';
+		pq_getmsgend(buf);
+
+		explicit_index = (flags & TPQUERY_FLAG_EXPLICIT_INDEX) != 0;
+		result		   = create_tpquery_versioned(
+				query_text, index_oid, explicit_index, version);
+		pfree(query_text);
+		break;
+	}
+	case TPQUERY_VERSION_3:
+	{
+		uint8  flags;
+		Oid	   index_oid;
+		uint16 clause_count;
+		uint16 reserved;
+		uint32 text_bytes;
+		uint64 packed_clause_bytes;
+		uint64 expected_remaining;
+		Size   internal_clause_offset;
+		Size   internal_text_offset;
+
+		flags = pq_getmsgbyte(buf);
+		/* Seed-hint and field-input bits are planner-owned, never wire. */
+		if (flags & ~TPQUERY_FLAG_EXPLICIT_INDEX)
+			tpquery_invalid_v3_binary("typed bm25query flags are invalid");
+		index_oid	 = pq_getmsgint(buf, sizeof(Oid));
+		clause_count = (uint16)pq_getmsgint(buf, sizeof(uint16));
+		reserved	 = (uint16)pq_getmsgint(buf, sizeof(uint16));
+		text_bytes	 = (uint32)pq_getmsgint(buf, sizeof(uint32));
+
+		if (pg_mul_u64_overflow(
+					(uint64)clause_count,
+					(uint64)(sizeof(uint16) + sizeof(float8) +
+							 2 * sizeof(uint32)),
+					&packed_clause_bytes) ||
+			pg_add_u64_overflow(
+					packed_clause_bytes,
+					(uint64)text_bytes,
+					&expected_remaining) ||
+			expected_remaining != (uint64)(buf->len - buf->cursor))
+			tpquery_invalid_v3_binary(
+					"typed bm25query length is inconsistent");
+
+		result = tpquery_v3_alloc(
+				flags, index_oid, clause_count, reserved, text_bytes);
+		if (result == NULL)
+			tpquery_invalid_v3_binary("typed bm25query is too large");
+
+		internal_clause_offset = 2 * sizeof(uint16) + sizeof(uint32);
+		internal_text_offset   = internal_clause_offset +
+							   ((Size)clause_count * sizeof(TpQueryClause));
+
+		for (uint16 i = 0; i < clause_count; i++)
+		{
+			TpQueryClause clause;
+
+			/* Zero the ABI padding this struct is copied with. */
+			memset(&clause, 0, sizeof(clause));
+			clause.field_id	   = (TpFieldId)pq_getmsgint(buf, sizeof(uint16));
+			clause.weight	   = pq_getmsgfloat8(buf);
+			clause.text_offset = (uint32)pq_getmsgint(buf, sizeof(uint32));
+			clause.text_len	   = (uint32)pq_getmsgint(buf, sizeof(uint32));
+			if (clause.weight == 0.0)
+				clause.weight = 0.0;
+			memcpy(result->data + internal_clause_offset,
+				   &clause,
+				   sizeof(clause));
+			internal_clause_offset += sizeof(TpQueryClause);
+		}
+
+		pq_copymsgbytes(buf, result->data + internal_text_offset, text_bytes);
+		pq_getmsgend(buf);
+		tpquery_validate_v3(result);
+		tpquery_maybe_validate_resolved_fields(result);
+		break;
+	}
+	default:
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_EXCEPTION),
 				 errmsg("unsupported bm25query binary format version %u",
 						version),
-				 errhint("Expected version 1 or 2. This may indicate data "
+				 errhint("Expected version 1, 2, or 3. This may indicate data "
 						 "from "
 						 "an incompatible pg_textsearch version.")));
-
-	/* Read flags for v2+ */
-	if (version >= 2)
-		flags = pq_getmsgbyte(buf);
-
-	index_oid	   = pq_getmsgint(buf, sizeof(Oid));
-	query_text_len = pq_getmsgint(buf, sizeof(int32));
-
-	/* Validate length to prevent unbounded memory allocation */
-	if (query_text_len < 0 || query_text_len > 1000000) /* 1MB limit */
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("invalid query text length: %d", query_text_len)));
-
-	query_text = palloc(query_text_len + 1);
-	pq_copymsgbytes(buf, query_text, query_text_len);
-	query_text[query_text_len] = '\0';
-
-	explicit_index = (flags & TPQUERY_FLAG_EXPLICIT_INDEX) != 0;
-	result = create_tpquery_explicit(query_text, index_oid, explicit_index);
-	pfree(query_text);
+	}
 
 	PG_RETURN_POINTER(result);
 }
@@ -414,19 +1224,283 @@ tpquery_send(PG_FUNCTION_ARGS)
 {
 	TpQuery		  *tpquery = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
 	StringInfoData buf;
-	char		  *query_text;
 
 	pq_begintypsend(&buf);
-	pq_sendint8(&buf, TPQUERY_VERSION);
-	/* Planner-only hints never cross the type's binary I/O boundary. */
-	pq_sendint8(&buf, tpquery->flags & TPQUERY_FLAG_EXPLICIT_INDEX);
-	pq_sendint32(&buf, tpquery->index_oid);
-	pq_sendint32(&buf, tpquery->query_text_len);
+	if (!tpquery_validated_is_v3(tpquery))
+	{
+		pq_sendint8(&buf, tpquery->version);
+		if (tpquery->version == TPQUERY_VERSION_2)
+			pq_sendint8(&buf, tpquery->flags & TPQUERY_FLAG_EXPLICIT_INDEX);
+		pq_sendint32(&buf, tpquery->index_oid);
+		pq_sendint32(&buf, tpquery_legacy_text_len(tpquery));
+		pq_sendbytes(
+				&buf,
+				tpquery_legacy_text_ptr(tpquery),
+				tpquery_legacy_text_len(tpquery));
+	}
+	else
+	{
+		char  *text_base;
+		uint16 clause_count;
+		uint32 text_bytes;
 
-	query_text = get_tpquery_text(tpquery);
-	pq_sendbytes(&buf, query_text, tpquery->query_text_len);
+		tpquery_maybe_validate_resolved_fields(tpquery);
+		text_base	 = get_tpquery_text(tpquery);
+		clause_count = tpquery_clause_count(tpquery);
+		text_bytes	 = tpquery_v3_text_bytes_raw(tpquery);
+
+		pq_sendint8(&buf, TPQUERY_VERSION_3);
+		pq_sendint8(&buf, tpquery->flags & TPQUERY_FLAG_EXPLICIT_INDEX);
+		pq_sendint32(&buf, tpquery->index_oid);
+		pq_sendint16(&buf, clause_count);
+		pq_sendint16(&buf, 0);
+		pq_sendint32(&buf, text_bytes);
+		for (uint16 i = 0; i < clause_count; i++)
+		{
+			TpQueryClause clause = tpquery_get_validated_clause(tpquery, i);
+
+			pq_sendint16(&buf, clause.field_id);
+			pq_sendfloat8(&buf, clause.weight);
+			pq_sendint32(&buf, clause.text_offset);
+			pq_sendint32(&buf, clause.text_len);
+		}
+		pq_sendbytes(&buf, text_base, text_bytes);
+	}
 
 	PG_RETURN_BYTEA_P(pq_endtypsend(&buf));
+}
+
+/*
+ * The weight is any value that casts explicitly to double precision, as
+ * weight::double precision would, NULL included: a non-STRICT cast can map
+ * NULL to a weight.  bm25_field() casts it here rather than in a SQL
+ * wrapper, whose body would name the extension schema and break when that
+ * schema is renamed.  bm25_field() is IMMUTABLE and PARALLEL SAFE, which the
+ * planner trusts to fold it and run it in workers, so a cast it runs out of
+ * the planner's sight must be both; any other cast must be written
+ * explicitly.  Returns false when the cast yields NULL.
+ */
+static bool
+bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
+{
+	Oid	   orig_type = get_fn_expr_argtype(fcinfo->flinfo, 2);
+	Oid	   type;
+	bool   isnull = PG_ARGISNULL(2);
+	Node  *expr;
+	Query *query;
+	Const *result;
+
+	if (!OidIsValid(orig_type))
+		elog(ERROR, "could not determine the bm25_field weight type");
+	type = getBaseType(orig_type);
+	if (type == FLOAT8OID)
+	{
+		if (!isnull)
+			*weight = PG_GETARG_FLOAT8(2);
+		return !isnull;
+	}
+
+	/* The executor checks EXECUTE on a cast function, as SQL would. */
+	expr = coerce_to_target_type(
+			NULL,
+			(Node *)makeConst(
+					type,
+					-1,
+					InvalidOid,
+					get_typlen(type),
+					isnull ? (Datum)0 : PG_GETARG_DATUM(2),
+					isnull,
+					get_typbyval(type)),
+			type,
+			FLOAT8OID,
+			-1,
+			COERCION_EXPLICIT,
+			COERCE_EXPLICIT_CAST,
+			-1);
+	if (expr == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_CANNOT_COERCE),
+				 errmsg("cannot cast type %s to %s",
+						format_type_be(orig_type),
+						format_type_be(FLOAT8OID))));
+	query			   = makeNode(Query);
+	query->commandType = CMD_SELECT;
+	query->targetList  = list_make1(
+			 makeTargetEntry((Expr *)expr, 1, NULL, false));
+	if (contain_mutable_functions(expr) ||
+		max_parallel_hazard(query) != PROPARALLEL_SAFE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cast from type %s to %s is not immutable and "
+						"parallel safe",
+						format_type_be(orig_type),
+						format_type_be(FLOAT8OID)),
+				 errdetail(
+						 "bm25_field is immutable and parallel safe, so "
+						 "the casts it applies must be too."),
+				 errhint("Cast the weight explicitly, as weight::double "
+						 "precision.")));
+	result = (Const *)evaluate_expr((Expr *)expr, FLOAT8OID, -1, InvalidOid);
+	if (!result->constisnull)
+		*weight = DatumGetFloat8(result->constvalue);
+	return !result->constisnull;
+}
+
+Datum
+bm25_field(PG_FUNCTION_ARGS)
+{
+	int32	  position;
+	text	 *query_text_arg;
+	float8	  weight = 0;
+	bool	  has_weight;
+	TupleDesc tupdesc;
+	HeapTuple tuple;
+	Datum	  values[3];
+	bool	  nulls[3] = {false};
+	char	 *query_text;
+
+	/* The cast precedes the argument checks, as it would in SQL. */
+	has_weight = bm25_field_weight(fcinfo, &weight);
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25 field position must not be null")));
+	if (PG_ARGISNULL(1))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25 field query text must not be null")));
+	if (!has_weight)
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25 clause weight must not be null")));
+
+	position	   = PG_GETARG_INT32(0);
+	query_text_arg = PG_GETARG_TEXT_PP(1);
+	query_text	   = text_to_cstring(query_text_arg);
+	validate_bm25_field_input(position, query_text, &weight);
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("bm25_field must be called in a context expecting "
+						"bm25field")));
+
+	tupdesc	  = BlessTupleDesc(tupdesc);
+	values[0] = Int32GetDatum(position);
+	values[1] = PointerGetDatum(query_text_arg);
+	values[2] = Float8GetDatum(weight);
+	tuple	  = heap_form_tuple(tupdesc, values, nulls);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(tuple));
+}
+
+Datum
+bm25_query(PG_FUNCTION_ARGS)
+{
+	char		 *index_name;
+	Oid			  index_oid;
+	ArrayType	 *clauses_array;
+	Oid			  elem_type;
+	int16		  typlen;
+	bool		  typbyval;
+	char		  typalign;
+	Datum		 *elements;
+	bool		 *nulls;
+	int			  nelems;
+	TpFieldInput *clauses;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25_query index name must not be null")));
+	if (PG_ARGISNULL(1))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("bm25_query clauses must not be null")));
+
+	index_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	index_oid  = tp_resolve_index_name_shared(index_name);
+	if (!OidIsValid(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("index \"%s\" does not exist", index_name)));
+
+	clauses_array = PG_GETARG_ARRAYTYPE_P(1);
+	if (ARR_NDIM(clauses_array) > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25_query requires a one-dimensional bm25field "
+						"array")));
+
+	elem_type = ARR_ELEMTYPE(clauses_array);
+	get_typlenbyvalalign(elem_type, &typlen, &typbyval, &typalign);
+	deconstruct_array(
+			clauses_array,
+			elem_type,
+			typlen,
+			typbyval,
+			typalign,
+			&elements,
+			&nulls,
+			&nelems);
+
+	if (nelems == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25_query requires at least one bm25_field "
+						"clause")));
+	if (nelems > UINT16_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("bm25_query supports at most %u clauses",
+						UINT16_MAX)));
+
+	clauses = palloc_array(TpFieldInput, nelems);
+	for (int i = 0; i < nelems; i++)
+	{
+		HeapTupleHeader record;
+		bool			isnull;
+		Datum			value;
+
+		if (nulls[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("bm25_query clauses must not contain null "
+							"entries")));
+
+		record = DatumGetHeapTupleHeader(elements[i]);
+
+		value = GetAttributeByNum(record, 1, &isnull);
+		if (isnull)
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("bm25 field position must not be null")));
+		clauses[i].position = DatumGetInt32(value);
+
+		value = GetAttributeByNum(record, 2, &isnull);
+		if (isnull)
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("bm25 field query text must not be null")));
+		clauses[i].query_text = text_to_cstring(DatumGetTextPP(value));
+
+		value = GetAttributeByNum(record, 3, &isnull);
+		if (isnull)
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("bm25 clause weight must not be null")));
+		clauses[i].weight = DatumGetFloat8(value);
+
+		validate_bm25_field_input(
+				clauses[i].position,
+				clauses[i].query_text,
+				&clauses[i].weight);
+	}
+
+	tpquery_validate_constructor_bounds(index_oid, clauses, nelems);
+
+	PG_RETURN_POINTER(
+			create_typed_tpquery(index_oid, true, (uint16)nelems, clauses));
 }
 
 /*
@@ -525,6 +1599,8 @@ find_partition_index(Oid parent_index_oid, Oid table_oid)
  * Find the first child BM25 index for an inheritance parent index.
  * This handles hypertables where child indexes don't have pg_inherits
  * relationship to the parent index - we find via the table hierarchy.
+ * A child index must match every parent key in order; one that only shares
+ * the first key column is reported rather than scored as a different field.
  *
  * Returns InvalidOid if no matching child index found.
  */
@@ -538,15 +1614,10 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 	HeapTuple	  idx_tuple;
 	Form_pg_index idx_form;
 	Oid			  parent_table_oid;
-	Oid			  bm25_am_oid;
-	Oid			  result = InvalidOid;
+	Oid			  result	   = InvalidOid;
+	Oid			  incompatible = InvalidOid;
 
 	if (!indexed_colname)
-		return InvalidOid;
-
-	/* Look up BM25 access method OID */
-	bm25_am_oid = get_am_oid("bm25", true);
-	if (!OidIsValid(bm25_am_oid))
 		return InvalidOid;
 
 	/* Get the table this index is on */
@@ -586,60 +1657,37 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 		{
 			Oid			  child_idx_oid = lfirst_oid(lc);
 			HeapTuple	  child_idx_tuple;
-			HeapTuple	  child_class_tuple;
 			Form_pg_index child_idx_form;
-			Form_pg_class child_class_form;
-			AttrNumber	  child_attnum;
-			char		 *child_colname;
+			char		 *child_colname = NULL;
 
-			child_idx_tuple = SearchSysCache1(
-					INDEXRELID, ObjectIdGetDatum(child_idx_oid));
-			if (!HeapTupleIsValid(child_idx_tuple))
+			if (!tp_is_bm25_index(child_idx_oid))
 				continue;
-
-			child_idx_form = (Form_pg_index)GETSTRUCT(child_idx_tuple);
+			if (tp_indexes_match_by_attribute(child_idx_oid, parent_index_oid))
+			{
+				result = child_idx_oid;
+				break;
+			}
 
 			/*
 			 * Match by column name instead of raw attnum.
 			 * Dropped columns can cause attnum drift between
 			 * parent and child tables.
 			 */
-			if (child_idx_form->indnatts < 1)
-			{
-				ReleaseSysCache(child_idx_tuple);
+			child_idx_tuple = SearchSysCache1(
+					INDEXRELID, ObjectIdGetDatum(child_idx_oid));
+			if (!HeapTupleIsValid(child_idx_tuple))
 				continue;
-			}
-
-			child_attnum  = child_idx_form->indkey.values[0];
-			child_colname = get_attname(child_table_oid, child_attnum, true);
-
-			if (!child_colname || strcmp(child_colname, indexed_colname) != 0)
-			{
-				ReleaseSysCache(child_idx_tuple);
-				continue;
-			}
-
-			/* Check it's a BM25 index */
-			child_class_tuple =
-					SearchSysCache1(RELOID, ObjectIdGetDatum(child_idx_oid));
-			if (!HeapTupleIsValid(child_class_tuple))
-			{
-				ReleaseSysCache(child_idx_tuple);
-				continue;
-			}
-
-			child_class_form = (Form_pg_class)GETSTRUCT(child_class_tuple);
-
-			if (child_class_form->relam == bm25_am_oid)
-			{
-				result = child_idx_oid;
-				ReleaseSysCache(child_class_tuple);
-				ReleaseSysCache(child_idx_tuple);
-				break;
-			}
-
-			ReleaseSysCache(child_class_tuple);
+			child_idx_form = (Form_pg_index)GETSTRUCT(child_idx_tuple);
+			if (child_idx_form->indnatts >= 1)
+				child_colname = get_attname(
+						child_table_oid,
+						child_idx_form->indkey.values[0],
+						true);
 			ReleaseSysCache(child_idx_tuple);
+
+			if (!OidIsValid(incompatible) && child_colname &&
+				strcmp(child_colname, indexed_colname) == 0)
+				incompatible = child_idx_oid;
 		}
 
 		list_free(child_indexes);
@@ -648,6 +1696,17 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 
 	systable_endscan(scan);
 	table_close(inhrel, AccessShareLock);
+
+	if (!OidIsValid(result) && OidIsValid(incompatible))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("BM25 index \"%s\" on inheritance child \"%s\" does "
+						"not match the keys of index \"%s\"",
+						get_rel_name(incompatible),
+						get_rel_name(IndexGetRelation(incompatible, false)),
+						get_rel_name(parent_index_oid)),
+				 errhint("Create the child index with the same key columns, "
+						 "in the same order, as the parent index.")));
 
 	return result;
 }
@@ -708,12 +1767,14 @@ validate_and_open_index(
 		FmgrInfo		  *flinfo,
 		TpQuery			  *query,
 		Oid				   table_oid,
+		TpFieldId		   field,
 		Oid				  *index_oid_out,
 		QueryScoreCache ***cache_slot_out)
 {
 	ScoreCallState *state;
 	Oid				index_oid = get_tpquery_index_oid(query);
 	Relation		index_rel;
+	Bitmapset	   *fields;
 	char			relkind;
 
 	if (!OidIsValid(index_oid))
@@ -735,12 +1796,14 @@ validate_and_open_index(
 						RelationGetRelationName(index_rel))));
 
 	/*
-	 * Enforce the invoking role's SELECT privilege on the indexed relation
-	 * and column before reading any index-derived data. Standalone scoring
-	 * opens the index directly, bypassing the executor's range-table
-	 * permission checks.
+	 * Enforce the invoking role's SELECT privilege on the indexed relation,
+	 * or on the scored field's columns, before reading any index-derived
+	 * data. Standalone scoring opens the index directly, bypassing the
+	 * executor's range-table permission checks.
 	 */
-	tp_check_index_read_privilege(index_oid);
+	fields = bms_make_singleton(field);
+	tp_check_index_read_privilege(index_rel, fields);
+	bms_free(fields);
 
 	state = flinfo->fn_extra;
 	if (state == NULL)
@@ -838,6 +1901,7 @@ tp_standalone_prepare_cache(
 		QueryScoreCache	 **slot,
 		MemoryContext	   parent_context,
 		Oid				   index_oid,
+		TpFieldId		   field_id,
 		TpScoringSnapshot *snapshot,
 		TpIndexMetaPage	  *metap_out,
 		Oid				  *text_config_oid,
@@ -854,14 +1918,19 @@ tp_standalone_prepare_cache(
 	Assert(total_docs != NULL);
 	Assert(avg_doc_len != NULL);
 
-	metap			 = &snapshot->graph->metapage;
-	*metap_out		 = metap;
-	*text_config_oid = metap->text_config_oid;
+	metap	   = &snapshot->graph->metapage;
+	*metap_out = metap;
+	if (field_id >= metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25query field position out of range for index")));
+	*text_config_oid = metap->fields[field_id].text_config_oid;
 	*total_docs		 = snapshot->total_docs;
-	*avg_doc_len	 = snapshot->avg_doc_len;
+	*avg_doc_len	 = snapshot->field_avg_doc_lens[field_id];
 
 	cache = *slot;
-	if (!cache_is_valid(cache, index_oid, snapshot->serial))
+	if (!cache_is_valid(cache, index_oid, snapshot->serial) ||
+		cache->field_id != field_id)
 	{
 		MemoryContext cache_context;
 
@@ -875,6 +1944,7 @@ tp_standalone_prepare_cache(
 		cache = (QueryScoreCache *)
 				MemoryContextAllocZero(cache_context, sizeof(QueryScoreCache));
 		cache->index_oid	   = index_oid;
+		cache->field_id		   = field_id;
 		cache->snapshot_serial = snapshot->serial;
 		cache->total_docs	   = *total_docs;
 		cache->avg_doc_len	   = *avg_doc_len;
@@ -896,9 +1966,9 @@ tp_standalone_prepare_cache(
 Datum
 bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 {
-	text	*text_arg	= PG_GETARG_TEXT_PP(0);
-	TpQuery *query		= (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
-	char	*query_text = get_tpquery_text(query);
+	text	*text_arg = NULL;
+	TpQuery *query;
+	char	*query_text;
 	Oid		 index_oid;
 
 	/*
@@ -914,10 +1984,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	int32				   *doc_frequencies = NULL;
 	int						doc_term_count	= 0;
 	int						raw_doc_length;
-	Datum					query_tsvector_datum;
-	TSVector				query_tsvector;
-	WordEntry			   *query_entries;
-	char				   *query_lexemes_start;
+	char				  **query_terms		  = NULL;
+	int32				   *query_frequencies = NULL;
 	TpLocalIndexState	   *index_state;
 	TpDataSource *volatile memtable_src = NULL;
 	float4			  avg_doc_len;
@@ -926,10 +1994,57 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	int				  q_i;
 	float4			  doc_length;
 	int				  query_term_count;
+	TpQueryClause	  clause = {0};
 	QueryScoreCache	 *cache;
 	QueryScoreCache **cache_slot;
 	bool			  is_partitioned;
 	char			 *indexed_colname = NULL;
+	TpFieldId		  score_field_id  = 0;
+	float8			  score_weight	  = 1.0;
+	bool			  binding		  = false;
+	int64			  anchor_desc	  = 0;
+
+	/* The anchor overload is not STRICT, so a bound field can be scored. */
+	if (PG_NARGS() >= 4 &&
+		(PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3)))
+		PG_RETURN_NULL();
+	query	   = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
+	query_text = get_tpquery_text(query);
+
+	if (tpquery_is_multifield(query))
+	{
+		if (tpquery_clause_count(query) != 1)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("standalone scoring with a weighted bm25query "
+							"requires exactly one field clause"),
+					 errdetail(
+							 "The supplied bm25query has %u clauses.",
+							 tpquery_clause_count(query)),
+					 errhint("Use a single bm25_field() clause.  A "
+							 "multi-clause query can only order a BM25 "
+							 "index scan, repeated unchanged in the select "
+							 "list if at all, and not under FOR UPDATE, FOR "
+							 "SHARE, UPDATE, DELETE or MERGE.")));
+		clause		   = tpquery_get_clause(query, 0);
+		score_field_id = clause.field_id;
+		score_weight   = clause.weight;
+	}
+
+	if (PG_NARGS() >= 4)
+		anchor_desc = PG_GETARG_INT64(3);
+	/* A ranked later field is read from the row's own column of it. */
+	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0;
+	/*
+	 * A typed anchor, or a ranked one on a real column, is validated even
+	 * when this row's operand is NULL; any other untyped score stays NULL.
+	 */
+	if (PG_ARGISNULL(0) &&
+		!(PG_NARGS() >= 4 &&
+		  (tpquery_is_multifield(query) ||
+		   (tp_anchor_desc_ranked(anchor_desc) &&
+			OidIsValid(tp_anchor_desc_relid(anchor_desc))))))
+		PG_RETURN_NULL();
 
 	is_partitioned =
 			(get_rel_relkind(get_tpquery_index_oid(query)) ==
@@ -938,9 +2053,88 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	index_rel = validate_and_open_index(
 			fcinfo->flinfo,
 			query,
-			PG_NARGS() == 3 ? PG_GETARG_OID(2) : InvalidOid,
+			PG_NARGS() >= 3 ? PG_GETARG_OID(2) : InvalidOid,
+			score_field_id,
 			&index_oid,
 			&cache_slot);
+
+	/*
+	 * A planner-supplied anchor (relid << 32 | attno << 16 | ordering) lets
+	 * a heap fallback validate a run-time query value like an index scan.
+	 * The (attno, value) pairs after it carry the anchor table's other
+	 * indexed columns, from which a ranked clause field is scored.
+	 */
+	if (PG_NARGS() >= 4)
+	{
+		ScoreCallState *state = fcinfo->flinfo->fn_extra;
+		int64			desc  = anchor_desc;
+		Oid				named = get_tpquery_index_oid(query);
+		bool			typed = tpquery_is_multifield(query);
+		int32			field = typed ? score_field_id + 1 : 0;
+		Oid				relid = tp_anchor_desc_relid(desc);
+
+		if (state->anchor_index != named || state->anchor_desc != desc ||
+			state->anchor_field != field)
+		{
+			tp_validate_anchor(
+					named,
+					relid,
+					tp_anchor_desc_attno(desc),
+					typed,
+					tp_anchor_desc_ranked(desc));
+			state->anchor_arg = 0;
+			if (binding)
+			{
+				Oid		   index_table;
+				AttrNumber attno = tp_index_key_attno(
+						named, score_field_id + 1, &index_table);
+				int i;
+
+				if (index_table != relid)
+					attno = get_attnum(
+							relid, get_attname(index_table, attno, false));
+				for (i = 4; i + 1 < PG_NARGS(); i += 2)
+				{
+					if (!PG_ARGISNULL(i) && PG_GETARG_INT16(i) == attno)
+					{
+						state->anchor_arg = i + 1;
+						break;
+					}
+				}
+				if (state->anchor_arg == 0)
+					tp_report_cannot_bind_error();
+			}
+			state->anchor_index = named;
+			state->anchor_desc	= desc;
+			state->anchor_field = field;
+		}
+		if (state->anchor_arg > 0)
+		{
+			int arg = state->anchor_arg;
+
+			if (PG_ARGISNULL(arg))
+				text_arg = cstring_to_text("");
+			else if (get_fn_expr_argtype(fcinfo->flinfo, arg) == TEXTARRAYOID)
+				text_arg = tp_flatten_text_array(PG_GETARG_DATUM(arg));
+			else
+				text_arg = PG_GETARG_TEXT_PP(arg);
+		}
+	}
+	if (text_arg == NULL)
+	{
+		/* A ranked typed clause scores a NULL row as the empty field. */
+		if (!PG_ARGISNULL(0))
+			text_arg = PG_GETARG_TEXT_PP(0);
+		else if (
+				tpquery_is_multifield(query) &&
+				tp_anchor_desc_ranked(anchor_desc))
+			text_arg = cstring_to_text("");
+		else
+		{
+			index_close(index_rel, AccessShareLock);
+			PG_RETURN_NULL();
+		}
+	}
 
 	/*
 	 * Get the indexed column name for child index matching.
@@ -1024,22 +2218,32 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				cache_slot,
 				fcinfo->flinfo->fn_mcxt,
 				index_oid,
+				score_field_id,
 				scoring,
 				&metap,
 				&text_config_oid,
 				&total_docs,
 				&avg_doc_len);
 
-		/* Tokenize the query text to get query terms (always small) */
-		query_tsvector_datum = DirectFunctionCall2Coll(
-				to_tsvector_byid,
-				InvalidOid,
-				ObjectIdGetDatum(text_config_oid),
-				PointerGetDatum(cstring_to_text(query_text)));
-
-		query_tsvector		= DatumGetTSVector(query_tsvector_datum);
-		query_entries		= ARRPTR(query_tsvector);
-		query_lexemes_start = STRPTR(query_tsvector);
+		/* A typed clause is analyzed exactly as the ordered scan does. */
+		if (tpquery_is_multifield(query))
+			(void)tpquery_analyze_clause(
+					query,
+					clause,
+					text_config_oid,
+					&query_terms,
+					&query_frequencies,
+					&query_term_count);
+		else
+			(void)tp_extract_terms_from_tsvector(
+					DatumGetTSVector(DirectFunctionCall2Coll(
+							to_tsvector_byid,
+							InvalidOid,
+							ObjectIdGetDatum(text_config_oid),
+							PointerGetDatum(cstring_to_text(query_text)))),
+					&query_terms,
+					&query_frequencies,
+					&query_term_count);
 
 		/* Cache-hit rows need no memtable source or dictionary lookups. */
 		raw_doc_length = tp_tokenize_text(
@@ -1051,7 +2255,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 
 		if (query_cache_misses_document_term(
 					cache,
-					query_tsvector,
+					query_terms,
+					query_term_count,
 					doc_terms,
 					doc_frequencies,
 					doc_term_count))
@@ -1071,42 +2276,23 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		 * produces identical scores to index scans. This quantization is
 		 * a deliberate approximation following Lucene's SmallFloat scheme.
 		 */
-		doc_length = (float4)decode_fieldnorm(
-				encode_fieldnorm(raw_doc_length));
-		query_term_count = query_tsvector->size;
+		doc_length = (float4)tp_quantize_doc_length(raw_doc_length);
 
 		/* Calculate BM25 score for each query term */
 		for (q_i = 0; q_i < query_term_count; q_i++)
 		{
-			char *query_lexeme_raw = query_lexemes_start +
-									 query_entries[q_i].pos;
-			int	   lexeme_len = query_entries[q_i].len;
-			char  *query_lexeme;
+			char  *query_lexeme = query_terms[q_i];
+			int	   query_freq	= query_frequencies[q_i];
 			float4 idf;
 			float4 tf; /* term frequency in document */
 			float4 term_score;
-			int	   query_freq;
-
-			/* Create properly null-terminated string from tsvector lexeme */
-			query_lexeme = palloc(lexeme_len + 1);
-			memcpy(query_lexeme, query_lexeme_raw, lexeme_len);
-			query_lexeme[lexeme_len] = '\0';
-
-			if (query_entries[q_i].haspos)
-				query_freq = (int32)
-						POSDATALEN(query_tsvector, &query_entries[q_i]);
-			else
-				query_freq = 1;
 
 			/* Find term frequency in the document */
 			tf = find_term_frequency_in_arrays(
 					doc_terms, doc_frequencies, doc_term_count, query_lexeme);
 
 			if (tf == 0.0f)
-			{
-				pfree(query_lexeme);
 				continue; /* Query term not in document */
-			}
 
 			/*
 			 * Get IDF from cache if available. The cache avoids repeated
@@ -1132,7 +2318,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					if (memtable_src != NULL)
 					{
 						TpPostingData *postings = tp_source_get_postings(
-								memtable_src, query_lexeme);
+								memtable_src, score_field_id, query_lexeme);
 
 						if (postings != NULL)
 						{
@@ -1147,14 +2333,12 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 							index_rel,
 							segment_snapshot->roots,
 							segment_snapshot->root_count,
+							score_field_id,
 							query_lexeme);
 
 					unified_doc_freq = memtable_doc_freq + segment_doc_freq;
 					if (unified_doc_freq == 0)
-					{
-						pfree(query_lexeme);
 						continue;
-					}
 
 					/* Calculate IDF and cache it */
 					idf = tp_calculate_idf(unified_doc_freq, total_docs);
@@ -1162,21 +2346,36 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				}
 			}
 
-			/* Calculate BM25 term score */
-			term_score = calculate_term_score(
-					tf,
-					idf,
-					doc_length,
-					avg_doc_len,
-					metap->k1,
-					metap->b,
-					query_freq);
+			/*
+			 * A typed clause rounds each term in float4 like the index
+			 * scan's term_weighted_score(); legacy keeps its double path.
+			 */
+			if (!tpquery_is_multifield(query))
+				term_score = calculate_term_score(
+						tf,
+						idf,
+						doc_length,
+						avg_doc_len,
+						metap->k1,
+						metap->b,
+						query_freq);
+			else if (avg_doc_len > 0.0f)
+				term_score = tp_bm25_term_score(
+									 idf,
+									 (int32)tf,
+									 (int32)doc_length,
+									 metap->k1,
+									 metap->b,
+									 avg_doc_len) *
+							 query_freq;
+			else
+				term_score = 0.0f;
 
-			/* Accumulate the score */
-			result += term_score;
-
-			/* Free the null-terminated string copy */
-			pfree(query_lexeme);
+			/*
+			 * Weight each term before summing, as the index scan does.
+			 * The legacy weight is 1.0, which leaves its sum unchanged.
+			 */
+			result += (float8)term_score * score_weight;
 		}
 
 		/* Clean up */
@@ -1216,11 +2415,10 @@ tpquery_eq(PG_FUNCTION_ARGS)
 	if (a->index_oid != b->index_oid)
 		PG_RETURN_BOOL(false);
 
-	/* Compare query text lengths */
-	if (a->query_text_len != b->query_text_len)
+	if (tpquery_is_multifield(a) != tpquery_is_multifield(b))
 		PG_RETURN_BOOL(false);
 
-	/* Compare query texts */
+	if (!tpquery_is_multifield(a))
 	{
 		char *query_text_a = get_tpquery_text(a);
 		char *query_text_b = get_tpquery_text(b);
@@ -1228,36 +2426,71 @@ tpquery_eq(PG_FUNCTION_ARGS)
 		if (strcmp(query_text_a, query_text_b) != 0)
 			PG_RETURN_BOOL(false);
 	}
+	else
+	{
+		char  *text_a		= get_tpquery_text(a);
+		char  *text_b		= get_tpquery_text(b);
+		uint16 clause_count = tpquery_clause_count(a);
+
+		if (clause_count != tpquery_clause_count(b))
+			PG_RETURN_BOOL(false);
+
+		for (uint16 i = 0; i < clause_count; i++)
+		{
+			TpQueryClause clause_a = tpquery_get_validated_clause(a, i);
+			TpQueryClause clause_b = tpquery_get_validated_clause(b, i);
+
+			if (clause_a.field_id != clause_b.field_id ||
+				clause_a.weight != clause_b.weight ||
+				clause_a.text_len != clause_b.text_len ||
+				memcmp(text_a + clause_a.text_offset,
+					   text_b + clause_b.text_offset,
+					   clause_a.text_len) != 0)
+				PG_RETURN_BOOL(false);
+		}
+	}
 
 	PG_RETURN_BOOL(true);
 }
 
 /*
- * Utility function to create a tpquery with resolved index OID and flags.
+ * Create a legacy (V1 or V2) tpquery with resolved index OID and flags.
  */
+static TpQuery *
+create_tpquery_versioned(
+		const char *query_text,
+		Oid			index_oid,
+		bool		explicit_index,
+		uint8		version)
+{
+	TpQuery *result;
+	int32	 query_text_len = strlen(query_text);
+	Size	 total_size;
+
+	total_size = offsetof(TpQuery, data) + sizeof(int32) + query_text_len + 1;
+
+	result = (TpQuery *)palloc0(total_size);
+	SET_VARSIZE(result, total_size);
+	result->version	  = version;
+	result->flags	  = (version >= TPQUERY_VERSION_2 && explicit_index)
+							  ? TPQUERY_FLAG_EXPLICIT_INDEX
+							  : 0;
+	result->index_oid = index_oid;
+	memcpy(result->data, &query_text_len, sizeof(query_text_len));
+
+	/* Copy query text */
+	memcpy(result->data + sizeof(int32), query_text, query_text_len);
+	result->data[sizeof(int32) + query_text_len] = '\0';
+
+	return result;
+}
+
 TpQuery *
 create_tpquery_explicit(
 		const char *query_text, Oid index_oid, bool explicit_index)
 {
-	TpQuery *result;
-	int		 query_text_len = strlen(query_text);
-	int		 total_size;
-
-	/* Calculate total size */
-	total_size = offsetof(TpQuery, data) + query_text_len + 1;
-
-	result = (TpQuery *)palloc0(total_size);
-	SET_VARSIZE(result, total_size);
-	result->version		   = TPQUERY_VERSION;
-	result->flags		   = explicit_index ? TPQUERY_FLAG_EXPLICIT_INDEX : 0;
-	result->index_oid	   = index_oid;
-	result->query_text_len = query_text_len;
-
-	/* Copy query text */
-	memcpy(result->data, query_text, query_text_len);
-	result->data[query_text_len] = '\0';
-
-	return result;
+	return create_tpquery_versioned(
+			query_text, index_oid, explicit_index, TPQUERY_VERSION_2);
 }
 
 /*
@@ -1313,7 +2546,94 @@ get_tpquery_index_oid(TpQuery *tpquery)
 char *
 get_tpquery_text(TpQuery *tpquery)
 {
-	return TPQUERY_TEXT_PTR(tpquery);
+	return tpquery_validated_is_v3(tpquery) ? tpquery_v3_text_ptr(tpquery)
+											: tpquery_legacy_text_ptr(tpquery);
+}
+
+uint16
+tpquery_clause_count(TpQuery *tpquery)
+{
+	return tpquery_validated_is_v3(tpquery)
+				 ? tpquery_v3_clause_count_raw(tpquery)
+				 : 1;
+}
+
+/*
+ * Analyze one typed clause into (term, query frequency) arrays.  Ordered
+ * scans and standalone scoring both use this, so a clause too long for a
+ * single tsvector is chunked and counted identically on every plan.
+ */
+int
+tpquery_analyze_clause(
+		TpQuery		 *tpquery,
+		TpQueryClause clause,
+		Oid			  text_config_oid,
+		char	   ***terms_out,
+		int32		**frequencies_out,
+		int			 *term_count_out)
+{
+	text *clause_text = cstring_to_text_with_len(
+			get_tpquery_text(tpquery) + clause.text_offset, clause.text_len);
+	int length = tp_tokenize_text(
+			clause_text,
+			text_config_oid,
+			terms_out,
+			frequencies_out,
+			term_count_out);
+
+	pfree(clause_text);
+	return length;
+}
+
+TpQueryClause
+tpquery_get_clause(TpQuery *tpquery, uint16 clause_index)
+{
+	/* Validate the whole value once before a caller traverses its clauses. */
+	(void)tpquery_clause_count(tpquery);
+	return tpquery_get_validated_clause(tpquery, clause_index);
+}
+
+TpQueryClause
+tpquery_get_validated_clause(TpQuery *tpquery, uint16 clause_index)
+{
+	TpQueryClause clause;
+
+	/*
+	 * Callers may copy the returned struct verbatim, so its ABI padding
+	 * must be defined even on the synthesised legacy path below.
+	 */
+	memset(&clause, 0, sizeof(clause));
+
+	switch (tpquery->version)
+	{
+	case TPQUERY_VERSION_1:
+	case TPQUERY_VERSION_2:
+		if (clause_index != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25query clause index %u is out of bounds",
+							(unsigned int)clause_index)));
+		clause.field_id	   = 0;
+		clause.weight	   = 1.0;
+		clause.text_offset = 0;
+		clause.text_len	   = (uint32)tpquery_legacy_text_len(tpquery);
+		return clause;
+	case TPQUERY_VERSION_3:
+		if (clause_index >= tpquery_v3_clause_count_raw(tpquery))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25query clause index %u is out of bounds",
+							(unsigned int)clause_index)));
+		memcpy(&clause,
+			   tpquery_v3_clause_ptr(tpquery, clause_index),
+			   sizeof(clause));
+		return clause;
+	default:
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("unsupported bm25query in-memory format version %u",
+						tpquery->version)));
+	}
 }
 
 /*
@@ -1323,6 +2643,18 @@ bool
 tpquery_has_index(TpQuery *tpquery)
 {
 	return OidIsValid(tpquery->index_oid);
+}
+
+bool
+tpquery_is_multifield(TpQuery *tpquery)
+{
+	if (tpquery->version == TPQUERY_VERSION_3)
+	{
+		tpquery_validate_v3(tpquery);
+		return true;
+	}
+
+	return false;
 }
 
 /*
@@ -1349,7 +2681,10 @@ tpquery_is_explicit_index(TpQuery *tpquery)
 TpQuery *
 tpquery_copy_with_seed_hint(TpQuery *tpquery, int64 k, double selectivity)
 {
-	Size			old_size = VARSIZE_ANY(tpquery);
+	Size old_size = VARSIZE_ANY(tpquery) -
+					((tpquery->flags & TPQUERY_FLAG_SEED_HINT)
+							 ? sizeof(TpQuerySeedHint)
+							 : 0);
 	Size			new_size = old_size + sizeof(TpQuerySeedHint);
 	TpQuerySeedHint hint;
 	TpQuery		   *copy = (TpQuery *)palloc(new_size);
@@ -1370,13 +2705,14 @@ tpquery_copy_with_seed_hint(TpQuery *tpquery, int64 k, double selectivity)
 bool
 tpquery_get_seed_hint(TpQuery *tpquery, int64 *k, double *selectivity)
 {
-	Size base = offsetof(TpQuery, data) + tpquery->query_text_len + 1;
+	Size			base;
 	TpQuerySeedHint hint;
 
 	if ((tpquery->flags & TPQUERY_FLAG_SEED_HINT) == 0 ||
-		VARSIZE_ANY(tpquery) < base + sizeof(hint))
+		VARSIZE_ANY(tpquery) < offsetof(TpQuery, data) + sizeof(hint))
 		return false;
 
+	base = VARSIZE_ANY(tpquery) - sizeof(hint);
 	memcpy(&hint, (char *)tpquery + base, sizeof(hint));
 	if (hint.magic != TPQUERY_SEED_HINT_MAGIC || hint.k <= 0 ||
 		hint.k > INT_MAX || !isfinite(hint.selectivity))
@@ -1414,15 +2750,13 @@ bm25_text_text_score(PG_FUNCTION_ARGS)
 Datum
 bm25_textarray_bm25query_score(PG_FUNCTION_ARGS)
 {
-	Datum array_datum = PG_GETARG_DATUM(0);
-	text *flattened	  = tp_flatten_text_array(array_datum);
-
 	/*
-	 * Replace the first argument with the flattened text,
-	 * then delegate to the scalar scoring function.
+	 * Replace the first argument with the flattened text, then delegate to
+	 * the scalar scoring function, which decides what a NULL one means.
 	 */
-	fcinfo->args[0].value  = PointerGetDatum(flattened);
-	fcinfo->args[0].isnull = false;
+	if (!PG_ARGISNULL(0))
+		fcinfo->args[0].value = PointerGetDatum(
+				tp_flatten_text_array(PG_GETARG_DATUM(0)));
 
 	return bm25_text_bm25query_score(fcinfo);
 }

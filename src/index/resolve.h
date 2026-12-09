@@ -8,6 +8,8 @@
 
 #include <postgres.h>
 
+#include <nodes/bitmapset.h>
+#include <nodes/pg_list.h>
 #include <utils/relcache.h>
 
 extern char *tp_get_qualified_index_name(Relation indexRelation);
@@ -15,4 +17,21 @@ extern bool	 tp_is_bm25_index(Oid index_oid);
 extern Oid	 tp_resolve_index_name_shared(const char *index_name);
 extern void
 tp_validate_query_index(Oid query_index_oid, Relation indexRelation);
-extern void tp_check_index_read_privilege(Oid index_oid);
+extern Bitmapset *tp_index_field_attnos(
+		Relation index, const Bitmapset *fields, bool with_predicate);
+extern void tp_check_heap_column_privileges(
+		Oid relid, Oid userid, Oid heap_oid, const Bitmapset *attnos);
+extern void
+tp_check_index_read_privilege(Relation index, const Bitmapset *fields);
+extern bool
+tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid);
+extern AttrNumber tp_index_key_attno(Oid index_oid, int keypos, Oid *relid);
+extern List		 *tp_anchor_field_attnos(Oid relid, AttrNumber attno);
+extern void
+tp_report_first_key_error(Oid index_oid, AttrNumber used_attno, bool typed);
+extern void
+tp_report_not_on_column_error(Oid index_oid, Oid relid, AttrNumber attno);
+extern void tp_report_cannot_bind_error(void);
+extern int	tp_anchor_key_position(Oid index_oid, Oid relid, AttrNumber attno);
+extern void tp_validate_anchor(
+		Oid index_oid, Oid relid, AttrNumber attno, bool typed, bool ordering);

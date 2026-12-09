@@ -275,7 +275,7 @@ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_text_idx on schema_docs
-        Order By: (content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -289,7 +289,7 @@ LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_text_idx on schema_docs
-        Order By: (content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query
@@ -303,7 +303,7 @@ ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_array_idx on schema_docs
-        Order By: (tags OPERATOR(bm25_real.<@>) 'schema_array_idx:target'::bm25_real.bm25query)
+        Order By: (tags OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_array_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -316,7 +316,7 @@ ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_array_idx on schema_docs
-        Order By: (tags OPERATOR(bm25_real.<@>) 'schema_array_idx:target'::bm25_real.bm25query)
+        Order By: (tags OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_array_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query LIMIT 1;
@@ -356,7 +356,7 @@ Limit
   Output: id, (bm25_real.bm25_get_current_score((1)::internal))
   ->  Index Scan using schema_text_idx on bm25_real.schema_docs
         Output: id, bm25_real.bm25_get_current_score((1)::internal)
-        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (5 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -383,7 +383,7 @@ Limit
   Output: id, (bm25_real.bm25_get_current_score((1)::internal))
   ->  Index Scan using schema_text_idx on bm25_real.schema_docs
         Output: id, bm25_real.bm25_get_current_score((1)::internal)
-        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (5 rows)
 SELECT id, round((content OPERATOR(bm25_real.<@>) 'target'::text)::numeric,
                  6) AS score
@@ -429,6 +429,14 @@ id
 SET search_path = public;
 SELECT id FROM bm25_renamed.schema_docs
 ORDER BY tags OPERATOR(bm25_renamed.<@>) 'target'::text LIMIT 1;
+id
+1
+(1 row)
+-- The typed constructor must not name the schema it was installed in.
+SELECT id FROM bm25_renamed.schema_docs
+ORDER BY content OPERATOR(bm25_renamed.<@>) bm25_renamed.bm25_query(
+    'bm25_renamed.schema_text_idx', bm25_renamed.bm25_field(1, 'target', 2))
+LIMIT 1;
 id
 1
 (1 row)

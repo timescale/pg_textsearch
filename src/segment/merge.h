@@ -24,6 +24,17 @@ typedef struct TpMergedSegmentResult
 	uint32		num_docs;
 	uint64		total_tokens;
 	uint64		data_size;
+
+	/*
+	 * Authoritative per-field statistics of the merged output segment,
+	 * exactly as written to it.  field_count is
+	 * the output segment's field count; entries [0, field_count) are
+	 * valid.  Compaction uses these to keep the metapage's per-field
+	 * counters in step with the scalar totals when a merge drops dead
+	 * documents.
+	 */
+	uint16				field_count;
+	TpSegmentFieldStats field_stats[INDEX_MAX_KEYS];
 } TpMergedSegmentResult;
 
 /*
@@ -62,11 +73,21 @@ extern void write_merged_segment_to_sink(
 		uint32				  target_level,
 		uint64				  total_tokens,
 		bool				  disjoint_sources,
-		BlockNumber			  next_segment);
+		BlockNumber			  next_segment,
+		TpSegmentFieldStats	 *field_stats_out);
 
 /*
  * Merge exactly the supplied immutable segments into one unpublished
  * current-format segment.  The caller publishes or discards the result.
+ *
+ * index_field_count is the authoritative field count read from the
+ * index's own metapage (not merely re-derived from the sources
+ * themselves).  Sources that mutually agree on a field_count which
+ * still disagrees with index_field_count are rejected with
+ * ERRCODE_DATA_CORRUPTED before any output page is allocated; a
+ * preflight that only checks sources against each other would let such
+ * a batch through and force downstream statistics to be silently
+ * truncated to the smaller count.
  */
 extern bool tp_merge_segment_batch(
 		Relation			   index,
@@ -74,6 +95,7 @@ extern bool tp_merge_segment_batch(
 		uint32				   num_sources,
 		uint32				   output_level,
 		BlockNumber			   next_segment,
+		uint16				   index_field_count,
 		TpMergedSegmentResult *result);
 
 /*

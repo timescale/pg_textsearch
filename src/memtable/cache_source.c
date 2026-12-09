@@ -55,6 +55,7 @@ typedef struct TpMemtableCacheSource
 								  * NULL again. */
 	dshash_table *string_table;
 	dshash_table *doclength_table;
+	bool		  legacy_dense;
 
 	/*
 	 * If non-NULL, this is the state on which *this* source
@@ -77,7 +78,7 @@ typedef struct TpMemtableCacheSource
 /* ---------- TpDataSourceOps implementations ---------- */
 
 static TpPostingData *
-cache_get_postings(TpDataSource *source, const char *term)
+cache_get_postings(TpDataSource *source, TpFieldId field_id, const char *term)
 {
 	TpMemtableCacheSource *cs = (TpMemtableCacheSource *)source;
 	TpStringHashEntry	  *entry;
@@ -94,7 +95,7 @@ cache_get_postings(TpDataSource *source, const char *term)
 
 	term_len = strlen(term);
 	entry	 = tp_string_table_lookup(
-			   cs->state->dsa, cs->string_table, term, term_len);
+			   cs->state->dsa, cs->string_table, field_id, term, term_len);
 	if (entry == NULL)
 		return NULL;
 	/*
@@ -142,15 +143,17 @@ cache_free_postings(TpDataSource *source, TpPostingData *data)
 }
 
 static int32
-cache_get_doc_length(TpDataSource *source, ItemPointer ctid)
+cache_get_doc_length(
+		TpDataSource *source, TpFieldId field_id, ItemPointer ctid)
 {
 	TpMemtableCacheSource *cs = (TpMemtableCacheSource *)source;
 
-	return tp_get_document_length_attached(cs->doclength_table, ctid);
+	return tp_get_document_length_attached(
+			cs->doclength_table, field_id, ctid);
 }
 
 static uint32
-cache_get_doc_freq(TpDataSource *source, const char *term)
+cache_get_doc_freq(TpDataSource *source, TpFieldId field_id, const char *term)
 {
 	TpMemtableCacheSource *cs = (TpMemtableCacheSource *)source;
 	TpStringHashEntry	  *entry;
@@ -163,7 +166,7 @@ cache_get_doc_freq(TpDataSource *source, const char *term)
 
 	term_len = strlen(term);
 	entry	 = tp_string_table_lookup(
-			   cs->state->dsa, cs->string_table, term, term_len);
+			   cs->state->dsa, cs->string_table, field_id, term, term_len);
 	if (entry == NULL)
 		return 0;
 	if (!DsaPointerIsValid(entry->key.posting_list))
@@ -188,7 +191,10 @@ cache_foreach_document(
 
 	dshash_seq_init(&seq, cs->doclength_table, false);
 	while ((entry = (TpDocLengthEntry *)dshash_seq_next(&seq)) != NULL)
-		callback(&entry->ctid, arg);
+	{
+		if (entry->key.field_id == 0)
+			callback(&entry->key.ctid, arg);
+	}
 	dshash_seq_term(&seq);
 }
 
@@ -207,6 +213,8 @@ cache_close(TpDataSource *source)
 		dshash_detach(cs->doclength_table);
 		cs->doclength_table = NULL;
 	}
+	if (cs->base.field_stats != NULL)
+		pfree(cs->base.field_stats);
 
 	if (cs->holding_cache_lock)
 	{
@@ -259,8 +267,19 @@ compute_corpus_totals(
 	dshash_seq_init(&seq, cs->doclength_table, false);
 	while ((entry = (TpDocLengthEntry *)dshash_seq_next(&seq)) != NULL)
 	{
-		count++;
+		TpFieldId field_id = entry->key.field_id;
+
+		if (field_id >= cs->base.field_count)
+			elog(ERROR,
+				 "invalid field ID %u in pg_textsearch cache doc lengths",
+				 field_id);
+		if (field_id == 0)
+			count++;
 		sum_len += (uint32)entry->doc_length;
+		if (entry->doc_length > 0 || (cs->legacy_dense && field_id == 0))
+			cs->base.field_stats[field_id].populated_docs++;
+		cs->base.field_stats[field_id].total_tokens +=
+				(uint32)entry->doc_length;
 	}
 	dshash_seq_term(&seq);
 
@@ -455,6 +474,8 @@ tp_memtable_cache_source_create_internal(
 
 	cs = (TpMemtableCacheSource *)palloc0(sizeof(TpMemtableCacheSource));
 	cs->base.ops		   = &cache_source_ops;
+	cs->base.field_count   = tp_index_field_count(rel);
+	cs->legacy_dense	   = tp_index_uses_legacy_dense_stats(rel);
 	cs->state			   = state;
 	cs->memtable		   = memtable;
 	cs->lock_state		   = lock_state_to_release;
@@ -462,6 +483,8 @@ tp_memtable_cache_source_create_internal(
 	cs->holding_apply_lock = matched_snapshot;
 	cs->string_table	   = NULL;
 	cs->doclength_table	   = NULL;
+	cs->base.field_stats   = palloc0(
+			  cs->base.field_count * sizeof(TpFieldStats));
 
 	PG_TRY();
 	{
@@ -515,6 +538,7 @@ tp_memtable_cache_source_create_internal(
 			LWLockRelease(&memtable->apply_lock);
 		if (lock_state_to_release != NULL)
 			tp_release_index_lock(lock_state_to_release);
+		pfree(cs->base.field_stats);
 		pfree(cs);
 		PG_RE_THROW();
 	}
@@ -672,6 +696,7 @@ bm25_test_cache_source(PG_FUNCTION_ARGS)
 	Relation		   idx_rel;
 	TpLocalIndexState *state;
 	TpDataSource	  *src;
+	char			  *summary;
 	StringInfoData	   buf;
 
 	idx_oid = tp_resolve_index_name_shared(idx_name);
@@ -695,7 +720,10 @@ bm25_test_cache_source(PG_FUNCTION_ARGS)
 
 	src = tp_memtable_cache_source_create(state, idx_rel, NULL, 0);
 
-	if (strcmp(case_name, "empty") == 0)
+	if (src != NULL &&
+		(summary = tp_source_test_summary(src, case_name)) != NULL)
+		appendStringInfoString(&buf, summary);
+	else if (strcmp(case_name, "empty") == 0)
 	{
 		appendStringInfoString(
 				&buf, src == NULL ? "ok:null" : "fail:non-null");
@@ -719,8 +747,8 @@ bm25_test_cache_source(PG_FUNCTION_ARGS)
 			appendStringInfoString(&buf, "fail:null");
 		else
 		{
-			TpPostingData *data = tp_source_get_postings(src, term);
-			uint32		   df	= tp_source_get_doc_freq(src, term);
+			TpPostingData *data = tp_source_get_postings(src, 0, term);
+			uint32		   df	= tp_source_get_doc_freq(src, 0, term);
 
 			if (data == NULL)
 				appendStringInfo(&buf, "miss:df=%u", df);
@@ -742,7 +770,9 @@ bm25_test_cache_source(PG_FUNCTION_ARGS)
 		{
 			ItemPointerSet(&ctid, (BlockNumber)blk, 1);
 			appendStringInfo(
-					&buf, "ok:len=%d", tp_source_get_doc_length(src, &ctid));
+					&buf,
+					"ok:len=%d",
+					tp_source_get_doc_length(src, 0, &ctid));
 		}
 	}
 	else

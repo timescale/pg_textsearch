@@ -15,6 +15,7 @@
 
 #include "access/build_merge.h"
 #include "constants.h"
+#include "index/fields.h"
 #include "segment/alive_bitset.h"
 #include "segment/io.h"
 #include "segment/segment.h"
@@ -116,29 +117,33 @@ build_merge_flush_block(
 
 void
 tp_write_parallel_build_merge(
-		TpMergeSink	  *sink,
-		TpMergeSource *sources,
-		uint32		   num_sources,
-		uint64		   total_docs,
-		uint64		   total_tokens)
+		TpMergeSink			*sink,
+		TpMergeSource		*sources,
+		uint32				 num_sources,
+		uint64				 total_docs,
+		uint64				 total_tokens,
+		TpSegmentFieldStats *field_stats_out)
 {
-	BufFile			 *string_offsets_file;
-	BufFile			 *strings_file;
-	BufFile			 *refs_file;
-	BufFile			 *skips_file;
-	BufFile			 *dict_entries_file;
-	TpTermSegmentRef *term_refs;
-	uint32			 *source_doc_bases;
-	char			 *copy_buffer;
-	TpSegmentHeader	  header;
-	TpDictionary	  dict;
-	uint64			  source_docs		 = 0;
-	uint64			  source_tokens		 = 0;
-	uint64			  string_pos		 = 0;
-	uint64			  skip_entries		 = 0;
-	uint64			  skip_bytes_written = 0;
-	uint32			  num_terms			 = 0;
-	uint32			  i;
+	BufFile			   *string_offsets_file;
+	BufFile			   *strings_file;
+	BufFile			   *refs_file;
+	BufFile			   *skips_file;
+	BufFile			   *dict_entries_file;
+	TpTermSegmentRef   *term_refs;
+	uint32			   *source_doc_bases;
+	char			   *copy_buffer;
+	TpSegmentHeader		header;
+	TpSegmentFieldStats field_stats[INDEX_MAX_KEYS] = {0};
+	TpDictionary		dict;
+	uint64				source_docs		   = 0;
+	uint64				source_tokens	   = 0;
+	uint64				string_pos		   = 0;
+	uint64				skip_entries	   = 0;
+	uint64				skip_bytes_written = 0;
+	uint32				num_terms		   = 0;
+	uint16				field_count;
+	uint16				field_id;
+	uint32				i;
 
 	if (num_sources > INT_MAX)
 		ereport(ERROR,
@@ -152,17 +157,34 @@ tp_write_parallel_build_merge(
 
 	source_doc_bases =
 			palloc_extended(num_sources * sizeof(uint32), MCXT_ALLOC_HUGE);
+	field_count = num_sources > 0 ? sources[0].reader->header->field_count : 1;
+	if (field_count == 0 || field_count > INDEX_MAX_KEYS)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("parallel build worker has an invalid field count")));
 	for (i = 0; i < num_sources; i++)
 	{
 		TpSegmentHeader *source_header = sources[i].reader->header;
+		uint64			 field_tokens  = 0;
 
 		if (sources[i].reader->buffile == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_INTERNAL_ERROR),
 					 errmsg("parallel build merge received a non-BufFile "
 							"source")));
-		if (source_header->alive_bitset_offset != 0 ||
-			source_header->alive_count != 0)
+		if (source_header->field_count != field_count ||
+			source_header->field_stats_offset == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("parallel build worker has incompatible field "
+							"metadata")));
+		/*
+		 * Worker segments are disjoint and all-live. Accept both the
+		 * upstream bitset-free layout and the field-aware worker bitset.
+		 */
+		if (source_header->alive_bitset_offset == 0
+					? source_header->alive_count != 0
+					: source_header->alive_count != source_header->num_docs)
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("parallel build worker segment has an unexpected "
@@ -183,6 +205,35 @@ tp_write_parallel_build_merge(
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("pg_textsearch: token count overflow")));
+		for (field_id = 0; field_id < field_count; field_id++)
+		{
+			TpSegmentFieldStats stats;
+
+			tp_segment_read_field_stats(sources[i].reader, field_id, &stats);
+			if (stats.populated_docs > source_header->num_docs)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("parallel build worker field document count "
+								"exceeds source document count")));
+			if (pg_add_u64_overflow(
+						field_tokens, stats.total_tokens, &field_tokens) ||
+				pg_add_u64_overflow(
+						field_stats[field_id].total_tokens,
+						stats.total_tokens,
+						&field_stats[field_id].total_tokens) ||
+				pg_add_u64_overflow(
+						field_stats[field_id].populated_docs,
+						stats.populated_docs,
+						&field_stats[field_id].populated_docs))
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pg_textsearch: field statistics overflow")));
+		}
+		if (field_tokens != source_header->total_tokens)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("parallel build worker field token totals do not "
+							"match segment total")));
 	}
 	if (source_docs != total_docs || source_tokens != total_tokens)
 		ereport(ERROR,
@@ -222,6 +273,7 @@ tp_write_parallel_build_merge(
 		uint64		term_blocks;
 		uint32		dict_offset;
 		uint32		string_offset;
+		uint16		padding = 0;
 
 		min_idx = merge_find_min_source(sources, num_sources);
 		if (min_idx < 0)
@@ -235,6 +287,12 @@ tp_write_parallel_build_merge(
 
 		term	 = sources[min_idx].current_term;
 		term_len = strlen(term);
+		field_id = sources[min_idx].field_id;
+		if (field_id >= field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("parallel build worker term has an invalid field "
+							"ID")));
 		if (tp_string_pool_offset_overflows(
 					string_pos, tp_string_pool_entry_size(term_len)))
 			ereport(ERROR,
@@ -246,6 +304,8 @@ tp_write_parallel_build_merge(
 		dict_offset	  = (uint32)((uint64)num_terms * sizeof(TpDictEntry));
 		BufFileWrite(
 				string_offsets_file, &string_offset, sizeof(string_offset));
+		BufFileWrite(strings_file, &field_id, sizeof(field_id));
+		BufFileWrite(strings_file, &padding, sizeof(padding));
 		BufFileWrite(strings_file, &term_len, sizeof(term_len));
 		BufFileWrite(strings_file, term, term_len);
 		BufFileWrite(strings_file, &dict_offset, sizeof(dict_offset));
@@ -253,7 +313,7 @@ tp_write_parallel_build_merge(
 
 		for (i = 0; i < num_sources; i++)
 		{
-			if (sources[i].exhausted ||
+			if (sources[i].exhausted || sources[i].field_id != field_id ||
 				strcmp(sources[i].current_term, term) != 0)
 				continue;
 
@@ -301,6 +361,7 @@ tp_write_parallel_build_merge(
 	header.num_docs		= (uint32)total_docs;
 	header.total_tokens = total_tokens;
 	header.page_index	= InvalidBlockNumber;
+	header.field_count	= field_count;
 
 	merge_sink_write(sink, &header, sizeof(header));
 	header.dictionary_offset = sink->current_offset;
@@ -432,14 +493,25 @@ tp_write_parallel_build_merge(
 	build_merge_copy_file(
 			skips_file, skip_entries * sizeof(TpSkipEntry), sink, copy_buffer);
 
+	header.field_stats_offset = sink->current_offset;
+	merge_sink_write(
+			sink, field_stats, field_count * sizeof(TpSegmentFieldStats));
+
+	/* Preserve the document-base mapping within each field's norm block. */
 	header.fieldnorm_offset = sink->current_offset;
-	for (i = 0; i < num_sources; i++)
-		build_merge_copy_source(
-				sources[i].reader,
-				sources[i].reader->header->fieldnorm_offset,
-				(uint64)sources[i].reader->header->num_docs * sizeof(uint8),
-				sink,
-				copy_buffer);
+	for (field_id = 0; field_id < field_count; field_id++)
+		for (i = 0; i < num_sources; i++)
+			build_merge_copy_source(
+					sources[i].reader,
+					sources[i].reader->header->fieldnorm_offset +
+							tp_field_major_offset(
+									field_id,
+									0,
+									sources[i].reader->header->num_docs),
+					(uint64)sources[i].reader->header->num_docs *
+							sizeof(uint8),
+					sink,
+					copy_buffer);
 
 	header.ctid_pages_offset = sink->current_offset;
 	for (i = 0; i < num_sources; i++)
@@ -498,6 +570,9 @@ tp_write_parallel_build_merge(
 	}
 
 	merge_sink_finish(sink, &header);
+	memcpy(field_stats_out,
+		   field_stats,
+		   field_count * sizeof(TpSegmentFieldStats));
 
 	BufFileClose(string_offsets_file);
 	BufFileClose(strings_file);

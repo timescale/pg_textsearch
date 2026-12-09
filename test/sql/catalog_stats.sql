@@ -225,6 +225,43 @@ FROM pg_class WHERE oid = 'stats_reindex_idx'::regclass;
 DROP TABLE stats_reindex CASCADE;
 
 -- ============================================================
+-- Multicolumn index: reltuples counts documents, not field records
+--
+-- A multi-field build produces one document per heap row but several
+-- per-field records underneath it.  Reporting the record count instead
+-- would multiply the index's reltuples by the number of fields and make
+-- the planner treat every bm25 index scan as proportionally more
+-- expensive.
+-- ============================================================
+
+CREATE TABLE stats_multi (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT,
+    notes TEXT
+);
+
+INSERT INTO stats_multi (title, body, notes)
+SELECT 'title ' || i, 'body ' || i || ' about databases', 'notes ' || i
+FROM generate_series(1, 100) i;
+
+CREATE INDEX stats_multi_idx ON stats_multi
+    USING bm25 (
+        title text_bm25_ops (text_config='english'),
+        body  text_bm25_ops (text_config='english'),
+        notes text_bm25_ops (text_config='english'))
+    WITH (text_config='english');
+
+SELECT reltuples >= 90 AS heap_tuples_ok
+FROM pg_class WHERE oid = 'stats_multi'::regclass;
+
+-- ~100 documents, not ~300 field records
+SELECT reltuples BETWEEN 90 AND 110 AS index_tuples_ok
+FROM pg_class WHERE oid = 'stats_multi_idx'::regclass;
+
+DROP TABLE stats_multi CASCADE;
+
+-- ============================================================
 -- Cleanup
 -- ============================================================
 

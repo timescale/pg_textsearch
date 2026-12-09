@@ -15,6 +15,7 @@
 #include <utils/syscache.h>
 
 #include "access/am.h"
+#include "constants.h"
 #include "planner/cost.h"
 #include "tsearch/ts_utils.h"
 
@@ -63,8 +64,8 @@ tp_handler(PG_FUNCTION_ARGS)
 	amroutine = makeNode(IndexAmRoutine);
 
 	amroutine->amstrategies	  = TSearchStrategyNumber;
-	amroutine->amsupport	  = 8; /* 8 for distance */
-	amroutine->amoptsprocnum  = 0;
+	amroutine->amsupport	  = TP_OPTIONS_PROCNUM;
+	amroutine->amoptsprocnum  = TP_OPTIONS_PROCNUM;
 	amroutine->amcanorder	  = false;
 	amroutine->amcanorderbyop = true; /* Supports ORDER BY operators */
 #if PG_VERSION_NUM >= 180000
@@ -75,7 +76,7 @@ tp_handler(PG_FUNCTION_ARGS)
 #endif
 	amroutine->amcanbackward	  = false; /* Cannot scan backwards */
 	amroutine->amcanunique		  = false; /* Cannot enforce uniqueness */
-	amroutine->amcanmulticol	  = false; /* Single column only */
+	amroutine->amcanmulticol	  = true;  /* Field ordinal identifies keys */
 	amroutine->amoptionalkey	  = true;  /* Can scan without search key */
 	amroutine->amsearcharray	  = false; /* No array search support */
 	amroutine->amsearchnulls	  = false; /* Cannot search for NULLs */

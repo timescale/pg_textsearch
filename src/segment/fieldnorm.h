@@ -18,8 +18,29 @@
  */
 #pragma once
 
+#include <common/int.h>
+
 #include "postgres.h"
+
+static inline bool
+tp_fieldnorm_matrix_bytes(uint16 field_count, uint32 num_docs, uint64 *bytes)
+{
+	return !pg_mul_u64_overflow((uint64)field_count, (uint64)num_docs, bytes);
+}
 
 extern const uint32 FIELDNORM_DECODE_TABLE[256];
 extern uint8		encode_fieldnorm(uint32 length);
 extern uint32		decode_fieldnorm(uint8 norm_id);
+
+/*
+ * Quantize a raw token count through the stored fieldnorm encoding, so
+ * memtable-resident and segment-resident documents of equal length
+ * normalize identically.
+ */
+static inline uint32
+tp_quantize_doc_length(int32 raw_length)
+{
+	if (raw_length <= 0)
+		return 0;
+	return decode_fieldnorm(encode_fieldnorm((uint32)raw_length));
+}

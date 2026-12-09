@@ -16,7 +16,9 @@
 #include <storage/bufpage.h>
 #include <tsearch/ts_type.h>
 
+#include "index/fields.h"
 #include "index/state.h"
+#include "scoring/bmw.h"
 #include "types/vector.h"
 
 /*
@@ -27,21 +29,27 @@ typedef struct TpScanOpaqueData
 	MemoryContext scan_context; /* Memory context for scan */
 
 	/* Query processing state */
-	char		 *query_text;	 /* Search query text */
-	TpVector	 *query_vector;	 /* Original query vector from ORDER BY */
-	TSQuery		  boolean_query; /* Query from an ordinary @@ scan key */
+	char		 *query_text;		/* Search query text */
+	TpVector	 *query_vector;		/* Original query vector from ORDER BY */
+	TpSearchQuery multifield_query; /* Typed v3 ORDER BY query */
+	MemoryContext
+			multifield_context; /* Decoded clauses and tokenizer scratch */
+	bool	is_multifield_query;
+	TSQuery boolean_query; /* Query from an ordinary @@ scan key */
 	MemoryContext boolean_context;
 	bool		  is_boolean_scan;
 	bool		  boolean_recheck;
+	TpFieldId	  boolean_field_id; /* index key ordinal the @@ key binds */
 	BufFile		 *boolean_results;
 	Oid			  index_oid; /* Index OID */
 
 	/* Scan results state */
-	ItemPointer result_ctids;  /* Array of matching CTIDs */
-	float4	   *result_scores; /* Array of BM25 scores */
-	int			result_count;  /* Number of results */
-	int			current_pos;   /* Current position in results */
-	bool		eof_reached;   /* End of scan flag */
+	ItemPointer result_ctids;			  /* Array of matching CTIDs */
+	float4	   *result_scores;			  /* Array of BM25 scores */
+	float8	   *multifield_result_scores; /* Typed v3 BM25 scores */
+	int			result_count;			  /* Number of results */
+	int			current_pos;			  /* Current position in results */
+	bool		eof_reached;			  /* End of scan flag */
 
 	/* LIMIT optimization */
 	int limit;			  /* Query LIMIT value, -1 if none */
@@ -57,7 +65,7 @@ typedef TpScanOpaqueData *TpScanOpaque;
 typedef struct TpOptions
 {
 	int32  vl_len_;			   /* varlena header (do not touch directly!) */
-	int32  text_config_offset; /* offset to text config string */
+	int32  text_config_offset; /* offset to index-default text_config string */
 	double k1;				   /* BM25 k1 parameter */
 	double b;				   /* BM25 b parameter */
 	int32  compaction_schedule_offset;
@@ -80,6 +88,7 @@ struct IndexPath;
 struct IndexVacuumInfo;
 struct IndexBulkDeleteResult;
 struct IndexBuildResult;
+struct TpBuildContext;
 
 /*
  * Shared utility functions
@@ -97,8 +106,11 @@ PGDLLEXPORT Datum tp_handler(PG_FUNCTION_ARGS);
  * Build utilities (am/build.c)
  */
 
-/* Link a segment as the new L0 chain head in the metapage */
-void tp_link_l0_chain_head(Relation index, BlockNumber segment_root);
+/* Link a segment as the new L0 chain head; fold in ctx totals if given */
+void tp_link_l0_chain_head(
+		Relation					 index,
+		BlockNumber					 segment_root,
+		const struct TpBuildContext *ctx);
 
 /* Truncate a contiguous EOF suffix already stamped recyclable */
 void tp_truncate_dead_pages(Relation index);
@@ -149,6 +161,18 @@ int tp_tokenize_text(
 		char ***terms_out,
 		int32 **frequencies_out,
 		int	   *term_count_out);
+
+/*
+ * Analyze each indexed key with its own descriptor's analyzer.  NULL keys
+ * yield an empty field.  Allocates in the current memory context.
+ */
+struct TpAnalyzedField;
+void tp_analyze_fields(
+		const TpFieldDescriptor *descriptors,
+		uint16					 field_count,
+		const Datum				*values,
+		const bool				*isnull,
+		struct TpAnalyzedField	*fields);
 
 /* Build progress tracking for partitioned tables */
 void tp_build_progress_set_owner(const void *owner);

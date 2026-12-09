@@ -88,7 +88,7 @@ LIMIT 1;
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using partition_2024_content_idx on partition_2024 partitioned_docs
-         Order By: (content <@> 'partitioned_bm25_idx:data'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.partitioned_bm25_idx:data'::bm25query)
          Filter: ((created_at >= 'Mon Jan 01 00:00:00 2024'::timestamp without time zone) AND (created_at < 'Wed Jan 01 00:00:00 2025'::timestamp without time zone))
 (4 rows)
 
@@ -388,16 +388,16 @@ SELECT content,
 FROM partitioned_scoring
 ORDER BY content <@> to_bm25query('database', 'scoring_bm25_idx')
 LIMIT 5;
-                                               QUERY PLAN                                                
----------------------------------------------------------------------------------------------------------
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Result
          ->  Merge Append
                Sort Key: (bm25_get_current_score((3)::internal))
                ->  Index Scan using partition_small_content_idx on partition_small partitioned_scoring_1
-                     Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                     Order By: (content <@> 'pg_textsearch.query.v2:public.scoring_bm25_idx:database'::bm25query)
                ->  Index Scan using partition_large_content_idx on partition_large partitioned_scoring_2
-                     Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                     Order By: (content <@> 'pg_textsearch.query.v2:public.scoring_bm25_idx:database'::bm25query)
 (8 rows)
 
 -- Verify scores are non-zero when querying via parent table

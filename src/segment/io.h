@@ -21,7 +21,8 @@
 static inline uint64
 tp_string_pool_entry_size(uint32 term_len)
 {
-	return (uint64)sizeof(uint32) + term_len + sizeof(uint32);
+	return (uint64)sizeof(TpFieldId) + sizeof(uint16) + sizeof(uint32) +
+		   term_len + sizeof(uint32);
 }
 
 #define TP_MAX_STRING_POOL_BYTES ((uint64)PG_UINT32_MAX + 1)
@@ -301,8 +302,14 @@ extern bool tp_segment_posting_iterator_init(
 		TpSegmentPostingIterator *iter,
 		TpSegmentReader			 *reader,
 		const char				 *term);
+extern bool tp_segment_posting_iterator_init_field(
+		TpSegmentPostingIterator *iter,
+		TpSegmentReader			 *reader,
+		TpFieldId				  field_id,
+		const char				 *term);
 extern void tp_segment_prefix_candidates_init(
 		TpSegmentReader			  *reader,
+		TpFieldId				   field_id,
 		const char				  *prefix,
 		int						   prefix_length,
 		uint32					   max_iterators,

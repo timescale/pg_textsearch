@@ -104,6 +104,16 @@ ORDER BY content <@> 'goodbye', id;
 -- Validate BM25 scoring for 'goodbye' (incremental)
 SELECT validate_bm25_scoring('scoring5_incr', 'content', 'scoring5_incr_idx', 'goodbye', 'english', 1.2, 0.75) as goodbye_incr_valid;
 
+-- The exhaustive field-aware scorer is the correctness oracle for BM25
+-- ranking.  On a single-field index it must reproduce the index scan's
+-- ranking exactly; <@> exposes the negation of the oracle's positive
+-- score, so the orders coincide and the values negate.
+SELECT validate_field_oracle_vs_index('scoring5_bulk', 'content',
+    'scoring5_bulk_idx', 'hello', 'english', 10) as hello_bulk_oracle;
+
+SELECT validate_field_oracle_vs_index('scoring5_incr', 'content',
+    'scoring5_incr_idx', 'goodbye', 'english', 10) as goodbye_incr_oracle;
+
 -- Cleanup
 DROP TABLE scoring5_bulk CASCADE;
 DROP TABLE scoring5_incr CASCADE;

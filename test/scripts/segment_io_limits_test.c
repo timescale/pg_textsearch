@@ -2,7 +2,9 @@
 
 #include <assert.h>
 
+#include "index/fields.h"
 #include "segment/alive_bitset.h"
+#include "segment/fieldnorm.h"
 #include "segment/io.h"
 
 typedef void (*SegmentReadFn)(TpSegmentReader *, uint64, void *, uint64);
@@ -14,8 +16,10 @@ _Static_assert(
 int
 main(void)
 {
-	uint64 max = PG_UINT32_MAX;
+	uint64 max			= PG_UINT32_MAX;
+	uint64 matrix_bytes = 0;
 
+	assert(TP_SEGMENT_FORMAT_VERSION == 6);
 	assert(!tp_string_pool_offset_overflows(0, max + 1));
 	assert(tp_string_pool_offset_overflows(0, max + 2));
 	assert(!tp_string_pool_offset_overflows(max, 1));
@@ -33,6 +37,11 @@ main(void)
 	assert(tp_alive_bitset_size(PG_UINT32_MAX) == 536870912);
 	assert(tp_document_count_fits(TP_MAX_GROWABLE_CAPACITY));
 	assert(!tp_document_count_fits((uint64)TP_MAX_GROWABLE_CAPACITY + 1));
+	assert(tp_fieldnorm_matrix_bytes(2, 4, &matrix_bytes));
+	assert(matrix_bytes == 8);
+	assert(tp_fieldnorm_matrix_bytes(
+			INDEX_MAX_KEYS, PG_UINT32_MAX, &matrix_bytes));
+	assert(matrix_bytes == (uint64)INDEX_MAX_KEYS * PG_UINT32_MAX);
 
 	return 0;
 }
