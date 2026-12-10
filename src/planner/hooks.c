@@ -2927,6 +2927,54 @@ index_matches_path_ordering(
 	return true;
 }
 
+/* The expression an index key position indexes, or NULL for a column. */
+static Node *
+index_key_expr(IndexOptInfo *index, int col)
+{
+	ListCell *lc = list_head(index->indexprs);
+
+	if (index->indexkeys[col] != 0)
+		return NULL;
+	for (int i = 0; i < col; i++)
+	{
+		if (index->indexkeys[i] == 0)
+			lc = lnext(index->indexprs, lc);
+	}
+	return lfirst(lc);
+}
+
+/*
+ * The explicit requirement matches a path on its first key only.  Every
+ * later key position the path's clauses or orderings use must index the
+ * same thing in the same way in `candidate`, or swapping the index would
+ * evaluate those clauses against a different key.
+ */
+static bool
+index_matches_path_later_keys(IndexPath *path, IndexOptInfo *candidate)
+{
+	IndexOptInfo *index = path->indexinfo;
+	Bitmapset	 *cols	= NULL;
+	ListCell	 *lc;
+	int			  col = 0;
+
+	foreach (lc, path->indexclauses)
+		cols = bms_add_member(cols, lfirst_node(IndexClause, lc)->indexcol);
+	foreach (lc, path->indexorderbycols)
+		cols = bms_add_member(cols, lfirst_int(lc));
+
+	while ((col = bms_next_member(cols, col)) >= 0)
+	{
+		if (col >= candidate->nkeycolumns ||
+			candidate->indexkeys[col] != index->indexkeys[col] ||
+			candidate->opfamily[col] != index->opfamily[col] ||
+			candidate->opcintype[col] != index->opcintype[col] ||
+			candidate->indexcollations[col] != index->indexcollations[col] ||
+			!equal(index_key_expr(candidate, col), index_key_expr(index, col)))
+			return false;
+	}
+	return true;
+}
+
 /*
  * Constrain paths using their folded ordering query.
  * Reject a mismatched path only if the named index is usable on this relation;
@@ -3327,6 +3375,9 @@ fix_bm25_indexpaths(
 		if (indexpath->indexorderbys != NIL &&
 			!index_matches_path_ordering(
 					indexpath, correct_indexinfo, bm25_am_oid))
+			continue;
+
+		if (!index_matches_path_later_keys(indexpath, correct_indexinfo))
 			continue;
 
 		indexpath->indexinfo = correct_indexinfo;

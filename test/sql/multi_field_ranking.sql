@@ -2761,6 +2761,44 @@ DROP TABLE mfz_docs;
 RESET client_min_messages;
 RESET enable_seqscan;
 RESET pg_textsearch.compress_segments;
+-- A scalar score naming (title, abstract) must not move the Boolean body
+-- qual's path off (title, body): the swapped index's second key indexes
+-- abstract, so the qual would be evaluated against the wrong key.
+CREATE TABLE mfr_docs (id int, title text, body text, abstract text);
+INSERT INTO mfr_docs SELECT g, 'title ' || g,
+    CASE WHEN g % 2 = 0 THEN 'needle body' ELSE 'hay body' END,
+    CASE WHEN g % 3 = 0 THEN 'needle abstract' ELSE 'hay abstract' END
+FROM generate_series(1, 30) g;
+CREATE INDEX mfr_tb_idx ON mfr_docs USING bm25 (title, body)
+    WITH (text_config = 'simple');
+CREATE INDEX mfr_ta_idx ON mfr_docs USING bm25 (title, abstract)
+    WITH (text_config = 'simple');
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+CREATE FUNCTION mfr_plan_index(sql text) RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE
+    r record;
+    idx text := 'none';
+BEGIN
+    FOR r IN EXECUTE 'EXPLAIN (COSTS OFF) ' || sql LOOP
+        idx := coalesce(substring(r."QUERY PLAN" from 'mfr_t[ab]_idx'), idx);
+    END LOOP;
+    RETURN idx;
+END $f$;
+SELECT mfr_plan_index($q$
+    SELECT id, title <@> bm25_query('mfr_ta_idx', bm25_field(1, 'title'))
+    FROM mfr_docs WHERE body @@ to_tsquery('simple', 'needle') ORDER BY id
+$q$) AS boolean_index;
+SELECT string_agg(id::text, ',' ORDER BY id) AS ids,
+       count(DISTINCT score) AS distinct_scores
+FROM (SELECT id, title <@> bm25_query('mfr_ta_idx', bm25_field(1, 'title'))
+             AS score
+      FROM mfr_docs WHERE body @@ to_tsquery('simple', 'needle')
+      ORDER BY id) s;
+DROP FUNCTION mfr_plan_index(text);
+DROP TABLE mfr_docs;
+RESET enable_seqscan;
+RESET default_text_search_config;
 -- Ranking contract matrix.  Every query value source, field, key column
 -- type and plan shape either returns the constant index scan's scores and
 -- order for the requested field's candidates or one consistent error.  Fields: f1
