@@ -6,6 +6,7 @@
  */
 #include <postgres.h>
 
+#include <common/int.h>
 #include <string.h>
 #include <utils/memutils.h>
 
@@ -16,24 +17,14 @@
 int
 tp_term_key_compare(const TpTermKey *left, const TpTermKey *right)
 {
-	int cmp;
+	int cmp = pg_cmp_u16(left->field_id, right->field_id);
 
-	if (left->field_id < right->field_id)
-		return -1;
-	if (left->field_id > right->field_id)
-		return 1;
-
-	cmp =
-			memcmp(left->lexeme,
-				   right->lexeme,
-				   Min(left->lexeme_len, right->lexeme_len));
-	if (cmp != 0)
-		return cmp;
-	if (left->lexeme_len < right->lexeme_len)
-		return -1;
-	if (left->lexeme_len > right->lexeme_len)
-		return 1;
-	return 0;
+	if (cmp == 0)
+		cmp =
+				memcmp(left->lexeme,
+					   right->lexeme,
+					   Min(left->lexeme_len, right->lexeme_len));
+	return cmp != 0 ? cmp : pg_cmp_u32(left->lexeme_len, right->lexeme_len);
 }
 
 static void
