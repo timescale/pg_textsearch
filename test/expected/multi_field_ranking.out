@@ -1859,6 +1859,62 @@ ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 RESET enable_indexscan;
 SET enable_seqscan = off;
+-- A recursive CTE ranks the rows its base term scanned.
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS recursive_cte_bound
+FROM (WITH RECURSIVE c(id, s) AS (
+          SELECT id, :mf_score FROM mf_rank_fallback
+          UNION ALL SELECT id, s FROM c WHERE false)
+      SELECT * FROM c ORDER BY s, id) r;
+ recursive_cte_bound 
+---------------------
+ t
+(1 row)
+
+-- A grouped score must be a grouping key or have its field grouped.
+SELECT title, :mf_score AS s FROM mf_rank_fallback GROUP BY title
+ORDER BY s, title;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT * FROM (SELECT title, :mf_score AS s FROM mf_rank_fallback
+               GROUP BY title) x ORDER BY s, title;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT title, :mf_score AS s FROM mf_rank_fallback GROUP BY ROLLUP (title)
+ORDER BY s, title;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_group(bm25query) AS
+SELECT title, title <@> $1 AS s FROM mf_rank_fallback GROUP BY title
+ORDER BY s, title;
+EXECUTE mf_group(bm25_query('mf_rank_fallback_idx',
+                            bm25_field(2, 'running', 2.0)));
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+DEALLOCATE mf_group;
+RESET plan_cache_mode;
+-- VALUES and RETURNING cannot carry the requested field.
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT t.id, v.s FROM mf_rank_fallback t,
+     LATERAL (VALUES (:mf_score)) v(s) ORDER BY v.s, t.id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+RESET enable_indexscan;
+SET enable_seqscan = off;
+BEGIN;
+WITH u AS (UPDATE mf_rank_fallback SET id = id RETURNING id, :mf_score AS s)
+SELECT * FROM u ORDER BY s, id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+ROLLBACK;
+BEGIN;
+WITH d AS (DELETE FROM mf_rank_fallback t USING (:mf_rows) sub
+           WHERE t.id = sub.id RETURNING sub.id, sub.s)
+SELECT * FROM d ORDER BY s, id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+ROLLBACK;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);

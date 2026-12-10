@@ -337,8 +337,10 @@ The ranking contract:
   receives that field's column from the anchored row, not the first-key
   anchor. A NULL requested field contributes zero. A binary-compatible
   coercion of a key column, such as `varchar` to `text`, still names that
-  column. If a view or subquery hides the indexed row, or the anchor is an
-  expression rather than a column, ranking a non-first field fails with
+  column. If a view, subquery, `VALUES` list or DML `RETURNING` hides the
+  indexed row, the anchor is an expression rather than a column, or a
+  grouped score is not a grouping key and its field is not grouped, ranking
+  a non-first field fails with
   `ranked BM25 fallback cannot bind the requested field` instead of scoring
   the anchor as another field. Orderings of the first field, or of an untyped
   value on an expression, score their supplied scalar;

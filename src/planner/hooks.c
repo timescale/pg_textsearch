@@ -1538,6 +1538,7 @@ typedef struct PartitionScoreContext
 	List *ranked_scores; /* every score a sort clause ranks by */
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
+	List *ctes;			  /* recursive CTEs being followed */
 } PartitionScoreContext;
 
 /*
@@ -1865,6 +1866,14 @@ score_needs_field_input(OpExpr *op, BM25OidCache *oids)
 		   tpquery_get_clause(query, 0).field_id != 0;
 }
 
+/* A sort key that cannot be followed must not hide an unbound field score. */
+static void
+reject_unbound_score(Node *expr, BM25OidCache *oids)
+{
+	if (IsA(expr, OpExpr) && score_needs_field_input((OpExpr *)expr, oids))
+		tp_report_cannot_bind_error();
+}
+
 /*
  * Whether each output row of a query comes from one scanned row, so that a
  * score in its target list still has that row's partition.
@@ -1893,6 +1902,8 @@ collect_ordering_score(
 	List		  *substack = NIL;
 	TargetEntry	  *tle;
 	bool		   preserved = context->rows_preserved;
+	List		  *ctes		 = context->ctes;
+	Node		  *recursive = NULL;
 
 	if (IsA(expr, OpExpr))
 	{
@@ -1979,7 +1990,7 @@ collect_ordering_score(
 		substack = lcons(subquery, list_copy(query_stack));
 	}
 	else if (
-			rte->rtekind == RTE_CTE && !rte->self_reference &&
+			rte->rtekind == RTE_CTE &&
 			rte->ctelevelsup < (Index)list_length(query_stack))
 	{
 		Query	 *owner = list_nth(query_stack, rte->ctelevelsup);
@@ -1991,27 +2002,48 @@ collect_ordering_score(
 
 			if (strcmp(cte->ctename, rte->ctename) != 0)
 				continue;
-			if (!cte->cterecursive)
-			{
-				subquery = castNode(Query, cte->ctequery);
-				substack =
-						lcons(subquery,
-							  list_copy_tail(query_stack, rte->ctelevelsup));
-			}
+			/* A self-reference reads rows its base term already scored. */
+			if (list_member_ptr(ctes, cte))
+				return;
+			subquery = castNode(Query, cte->ctequery);
+			substack =
+					lcons(subquery,
+						  list_copy_tail(query_stack, rte->ctelevelsup));
+			if (cte->cterecursive)
+				recursive = (Node *)cte;
 			break;
 		}
 	}
-	if (subquery == NULL || subquery->commandType != CMD_SELECT)
+	else if (rte->rtekind == RTE_VALUES)
+	{
+		ListCell *lc;
+
+		foreach (lc, rte->values_lists)
+			reject_unbound_score(
+					list_nth(lfirst(lc), var->varattno - 1), context->oids);
+		return;
+	}
+	if (subquery == NULL)
 		return;
 
-	tle = get_tle_by_resno(subquery->targetList, var->varattno);
+	tle = get_tle_by_resno(
+			subquery->commandType == CMD_SELECT ? subquery->targetList
+												: subquery->returningList,
+			var->varattno);
 	if (tle == NULL || tle->resjunk)
 		return;
-	context->rows_preserved = preserved &&
+	/* RETURNING scores the modified row, whose fields are not carried. */
+	if (subquery->commandType != CMD_SELECT)
+		reject_unbound_score((Node *)tle->expr, context->oids);
+	/* A recursive CTE's rows come from its work table, not a scan. */
+	context->rows_preserved = preserved && recursive == NULL &&
 							  (subquery->setOperations != NULL ||
 							   query_preserves_score_rows(subquery));
+	if (recursive != NULL)
+		context->ctes = lcons(recursive, list_copy(ctes));
 	collect_ordering_score((Node *)tle->expr, substack, context);
 	context->rows_preserved = preserved;
+	context->ctes			= ctes;
 }
 
 static bool
@@ -2082,6 +2114,31 @@ carry_ranked_field(
 	}
 }
 
+/*
+ * Whether a grouped query's score reads its field from an arbitrary group
+ * member: neither the score nor the rel's field column is a grouping key.
+ */
+static bool
+score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
+{
+	Query	 *parse = context->root->parse;
+	ListCell *lc;
+
+	if (parse->groupClause == NIL && parse->groupingSets == NIL)
+		return false;
+	foreach (lc, parse->groupClause)
+	{
+		Var *key = (Var *)get_sortgroupclause_expr(
+				lfirst(lc), context->root->processed_tlist);
+
+		if (equal(key, op) ||
+			(IsA(key, Var) && key->varno == context->relid &&
+			 key->varattno == attno && key->varlevelsup == 0))
+			return false;
+	}
+	return true;
+}
+
 static bool
 rel_field_input_walker(Node *node, void *arg)
 {
@@ -2122,8 +2179,9 @@ rel_field_input_walker(Node *node, void *arg)
 			ListCell *lc;
 
 			foreach (lc, fields)
-				carry_ranked_field(
-						context, rte, anchor, lfirst_int(lc), false);
+				if (!score_field_ungrouped(context, node, lfirst_int(lc)))
+					carry_ranked_field(
+							context, rte, anchor, lfirst_int(lc), false);
 			list_free(fields);
 		}
 		return false;
@@ -2139,7 +2197,11 @@ rel_field_input_walker(Node *node, void *arg)
 	field_attno = tp_index_key_attno(
 			query->index_oid, tpquery_get_clause(query, 0).field_id + 1, NULL);
 	if (field_attno > 0)
+	{
+		if (score_field_ungrouped(context, node, field_attno))
+			tp_report_cannot_bind_error();
 		carry_ranked_field(context, rte, anchor, field_attno, true);
+	}
 	return false;
 }
 
