@@ -21,6 +21,7 @@
 #include <catalog/pg_inherits.h>
 #include <catalog/pg_proc.h>
 #include <commands/defrem.h>
+#include <common/int.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <lib/stringinfo.h>
@@ -369,15 +370,8 @@ tpquery_span_compare(const void *left, const void *right)
 	const TpTextSpan *a = left;
 	const TpTextSpan *b = right;
 
-	if (a->begin < b->begin)
-		return -1;
-	if (a->begin > b->begin)
-		return 1;
-	if (a->end < b->end)
-		return -1;
-	if (a->end > b->end)
-		return 1;
-	return 0;
+	return a->begin != b->begin ? pg_cmp_u32(a->begin, b->begin)
+								: pg_cmp_u32(a->end, b->end);
 }
 
 static void
