@@ -255,7 +255,6 @@ tp_build_multifield_scoring_query(
 	ranking->index_oid	  = index_oid;
 	ranking->clauses	  = palloc0_array(TpScoringClause, clause_count);
 	ranking->clause_count = clause_count;
-	tp_bind_multifield_filter(so);
 
 	for (uint16 i = 0; i < clause_count; i++)
 	{
@@ -633,10 +632,6 @@ tp_rescan(
 		tp_boolean_rescan(scan, keys, nkeys, metap);
 	}
 
-	/* A kept typed ordering filters with the replacement Boolean key. */
-	if (keys != NULL && orderbys == NULL && so->is_multifield_query)
-		tp_bind_multifield_filter(so);
-
 	/* Process ORDER BY scan keys for <@> operator */
 	if (norderbys > 0 && orderbys && so)
 	{
@@ -755,6 +750,7 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		so->multifield_result_scores = palloc(max_results * sizeof(float8));
 		MemoryContextSwitchTo(oldcontext);
 
+		tp_bind_multifield_filter(so);
 		so->result_count = tp_score_filtered_bmw(
 				index_state,
 				scan->indexRelation,
