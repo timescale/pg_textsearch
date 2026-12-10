@@ -1872,6 +1872,22 @@ FROM (:mf_left UNION ALL
 -- A flattened UNION ALL ranks every appended leaf the same way.
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS flat_union_all_bound
 FROM (:mf_left UNION ALL :mf_right ORDER BY s, id) r;
+-- A DISTINCT or grouped subquery or leaf still ranks each scanned row.
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS distinct_sub_bound
+FROM (SELECT * FROM (SELECT DISTINCT id, :mf_score AS s
+                     FROM mf_rank_fallback) x ORDER BY s, id) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS group_sub_bound
+FROM (SELECT * FROM (:mf_rows GROUP BY 1, 2) x ORDER BY s, id) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS distinct_leaf_bound
+FROM ((SELECT DISTINCT id, :mf_score AS s FROM mf_rank_fallback
+       WHERE id <= 2) UNION :mf_right ORDER BY s, id) r;
+-- A qual-free UNION ALL is pulled up into the outer query.
+SELECT * FROM (:mf_rows UNION ALL :mf_rows) u ORDER BY s, id;
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT * FROM (:mf_rows UNION ALL :mf_rows) u ORDER BY s, id;
+RESET enable_indexscan;
+SET enable_seqscan = off;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);

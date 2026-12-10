@@ -1820,6 +1820,45 @@ FROM (:mf_left UNION ALL :mf_right ORDER BY s, id) r;
  t
 (1 row)
 
+-- A DISTINCT or grouped subquery or leaf still ranks each scanned row.
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS distinct_sub_bound
+FROM (SELECT * FROM (SELECT DISTINCT id, :mf_score AS s
+                     FROM mf_rank_fallback) x ORDER BY s, id) r;
+ distinct_sub_bound 
+--------------------
+ t
+(1 row)
+
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS group_sub_bound
+FROM (SELECT * FROM (:mf_rows GROUP BY 1, 2) x ORDER BY s, id) r;
+ group_sub_bound 
+-----------------
+ t
+(1 row)
+
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS distinct_leaf_bound
+FROM ((SELECT DISTINCT id, :mf_score AS s FROM mf_rank_fallback
+       WHERE id <= 2) UNION :mf_right ORDER BY s, id) r;
+ distinct_leaf_bound 
+---------------------
+ t
+(1 row)
+
+-- A qual-free UNION ALL is pulled up into the outer query.
+SELECT * FROM (:mf_rows UNION ALL :mf_rows) u ORDER BY s, id;
+ id |         s          
+----+--------------------
+  3 | -2.788147449493408
+  3 | -2.788147449493408
+(2 rows)
+
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT * FROM (:mf_rows UNION ALL :mf_rows) u ORDER BY s, id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+RESET enable_indexscan;
+SET enable_seqscan = off;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);

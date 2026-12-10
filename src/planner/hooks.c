@@ -1892,6 +1892,7 @@ collect_ordering_score(
 	Query		  *subquery = NULL;
 	List		  *substack = NIL;
 	TargetEntry	  *tle;
+	bool		   preserved = context->rows_preserved;
 
 	if (IsA(expr, OpExpr))
 	{
@@ -1945,14 +1946,18 @@ collect_ordering_score(
 					castNode(RangeTblRef, node)->rtindex, query->rtable);
 			subquery = rte->subquery;
 			tle		 = get_tle_by_resno(subquery->targetList, var->varattno);
-			if (tle != NULL && !tle->resjunk &&
-				(subquery->setOperations != NULL ||
-				 query_preserves_score_rows(subquery)))
-				collect_ordering_score(
-						(Node *)tle->expr,
-						lcons(subquery, list_copy(query_stack)),
-						context);
+			if (tle == NULL || tle->resjunk)
+				continue;
+			/* Grouping hides a scanned row's partition, not its fields. */
+			context->rows_preserved = preserved &&
+									  (subquery->setOperations != NULL ||
+									   query_preserves_score_rows(subquery));
+			collect_ordering_score(
+					(Node *)tle->expr,
+					lcons(subquery, list_copy(query_stack)),
+					context);
 		}
+		context->rows_preserved = preserved;
 		return;
 	}
 
@@ -1996,13 +2001,17 @@ collect_ordering_score(
 			break;
 		}
 	}
-	if (subquery == NULL || (subquery->setOperations == NULL &&
-							 !query_preserves_score_rows(subquery)))
+	if (subquery == NULL || subquery->commandType != CMD_SELECT)
 		return;
 
 	tle = get_tle_by_resno(subquery->targetList, var->varattno);
-	if (tle != NULL && !tle->resjunk)
-		collect_ordering_score((Node *)tle->expr, substack, context);
+	if (tle == NULL || tle->resjunk)
+		return;
+	context->rows_preserved = preserved &&
+							  (subquery->setOperations != NULL ||
+							   query_preserves_score_rows(subquery));
+	collect_ordering_score((Node *)tle->expr, substack, context);
+	context->rows_preserved = preserved;
 }
 
 static bool
