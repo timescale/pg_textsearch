@@ -220,6 +220,21 @@ tp_rescan_cleanup_multifield_query(TpScanOpaque so)
 	so->is_multifield_query = false;
 }
 
+/* Point a typed query's filter at the scan's current Boolean key, if any. */
+static void
+tp_bind_multifield_filter(TpScanOpaque so)
+{
+	so->multifield_query.filter_count = 0;
+	if (so->boolean_query == NULL)
+		return;
+	if (so->multifield_query.filters == NULL)
+		so->multifield_query.filters = MemoryContextAlloc(
+				so->multifield_context, sizeof(TpBooleanFieldClause));
+	so->multifield_query.filters[0].field_id = so->boolean_field_id;
+	so->multifield_query.filters[0].query	 = so->boolean_query;
+	so->multifield_query.filter_count		 = 1;
+}
+
 /*
  * Decode a typed query once while its index metapage is available.  Terms and
  * frequencies survive limit-doubling executions, but not a new scan key.
@@ -240,13 +255,7 @@ tp_build_multifield_scoring_query(
 	ranking->index_oid	  = index_oid;
 	ranking->clauses	  = palloc0_array(TpScoringClause, clause_count);
 	ranking->clause_count = clause_count;
-	if (so->boolean_query != NULL)
-	{
-		so->multifield_query.filters = palloc(sizeof(TpBooleanFieldClause));
-		so->multifield_query.filters[0].field_id = so->boolean_field_id;
-		so->multifield_query.filters[0].query	 = so->boolean_query;
-		so->multifield_query.filter_count		 = 1;
-	}
+	tp_bind_multifield_filter(so);
 
 	for (uint16 i = 0; i < clause_count; i++)
 	{
@@ -559,7 +568,12 @@ tp_rescan(
 		so->result_count = 0;
 		so->eof_reached	 = false;
 		so->query_vector = NULL;
-		tp_rescan_cleanup_multifield_query(so);
+		/*
+		 * NULL orderbys restart the scan with its previous ORDER BY keys, so
+		 * keep their decoded typed query; only replacements discard it.
+		 */
+		if (orderbys != NULL)
+			tp_rescan_cleanup_multifield_query(so);
 
 		/*
 		 * NULL keys restart the scan with its previous keys.  Only discard
@@ -585,6 +599,10 @@ tp_rescan(
 
 		tp_boolean_rescan(scan, keys, nkeys, metap);
 	}
+
+	/* A kept typed ordering filters with the replacement Boolean key. */
+	if (keys != NULL && orderbys == NULL && so->is_multifield_query)
+		tp_bind_multifield_filter(so);
 
 	/* Process ORDER BY scan keys for <@> operator */
 	if (norderbys > 0 && orderbys && so)
