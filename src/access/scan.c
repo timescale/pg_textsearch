@@ -12,12 +12,12 @@
 #include <access/sysattr.h>
 #include <access/table.h>
 #include <catalog/namespace.h>
-#include <catalog/pg_inherits.h>
 #include <executor/executor.h>
 #include <fmgr.h>
 #include <miscadmin.h>
 #include <nodes/execnodes.h>
 #include <nodes/nodeFuncs.h>
+#include <nodes/pathnodes.h>
 #include <optimizer/optimizer.h>
 #include <parser/parse_relation.h>
 #include <pgstat.h>
@@ -285,64 +285,97 @@ tp_build_multifield_scoring_query(
 	MemoryContextSwitchTo(oldcontext);
 }
 
+/* The RT index of rti's inheritance or partitioning parent, or 0. */
+static Index
+tp_append_parent(EState *estate, Index rti)
+{
+	ListCell *lc;
+
+	if (estate->es_plannedstmt == NULL)
+		return 0;
+	foreach (lc, estate->es_plannedstmt->appendRelations)
+	{
+		AppendRelInfo *app = lfirst_node(AppendRelInfo, lc);
+
+		if (app->child_relid == rti)
+			return app->parent_relid;
+	}
+	return 0;
+}
+
 /*
  * Index ordering reads every clause's postings without evaluating the
  * indexed expressions, so the scored fields' columns must be readable.  The
  * planner records them for a constant query; this covers values supplied at
  * execution (parameters, lateral references), as the identity core checks
- * the scanned relation with (a view owner's, for instance).
+ * the scanned relation with (a view owner's, for instance).  A scan checks a
+ * field set once per user rather than on every rescan, and frees its scratch.
  */
 static void
 tp_check_ranked_field_privileges(IndexScanDesc scan, TpQuery *query)
 {
-	Relation		  index	   = scan->indexRelation;
-	Oid				  heap_oid = index->rd_index->indrelid;
-	Bitmapset		 *fields   = NULL;
+	TpScanOpaque	  so		= (TpScanOpaque)scan->opaque;
+	Relation		  index		= scan->indexRelation;
+	Oid				  heap_oid	= index->rd_index->indrelid;
+	Oid				  userid	= GetUserId();
+	Oid				  relid		= heap_oid;
+	Oid				  checkuser = userid;
+	Bitmapset		 *fields	= NULL;
 	Bitmapset		 *attnos;
-	TpScoreScanLookup lookup  = {.desc = scan};
-	bool			  checked = false;
+	TpScoreScanLookup lookup = {.desc = scan};
+	MemoryContext	  scratch;
+	MemoryContext	  old;
 
 	for (uint16 i = 0; i < tpquery_clause_count(query); i++)
 		fields = bms_add_member(
 				fields, tpquery_get_validated_clause(query, i).field_id);
-	attnos = tp_index_field_attnos(index, fields, false);
-	if (attnos == NULL)
+	if (so->authorized_user == userid &&
+		bms_is_subset(fields, so->authorized_fields))
+	{
+		bms_free(fields);
 		return;
+	}
 
-	if (tp_find_score_scan(tp_scoring_planstate(), &lookup))
+	scratch = AllocSetContextCreate(
+			CurrentMemoryContext,
+			"BM25 ranked field privileges",
+			ALLOCSET_SMALL_SIZES);
+	old	   = MemoryContextSwitchTo(scratch);
+	attnos = tp_index_field_attnos(index, fields, false);
+	if (attnos != NULL && tp_find_score_scan(tp_scoring_planstate(), &lookup))
 	{
 		EState		  *estate = lookup.scan->ss.ps.state;
-		RangeTblEntry *rte	  = exec_rt_fetch(
-				   ((Scan *)lookup.scan->ss.ps.plan)->scanrelid, estate);
-		ListCell *lc;
+		Index		   rti	  = ((Scan *)lookup.scan->ss.ps.plan)->scanrelid;
+		RangeTblEntry *rte	  = exec_rt_fetch(rti, estate);
 
-		/* An inheritance child is authorized through its parent. */
-		foreach (lc, estate->es_rteperminfos)
+		/* An inheritance child is authorized through its parent's record. */
+		while (rte->perminfoindex == 0 &&
+			   (rti = tp_append_parent(estate, rti)) != 0)
+			rte = exec_rt_fetch(rti, estate);
+		if (rte->perminfoindex != 0)
 		{
-			RTEPermissionInfo *perms = lfirst(lc);
+			RTEPermissionInfo *perms =
+					getRTEPermissionInfo(estate->es_rteperminfos, rte);
 
-			if (rte->perminfoindex != 0
-						? perms != getRTEPermissionInfo(
-										   estate->es_rteperminfos, rte)
-						: perms->relid == heap_oid ||
-								  !list_member_oid(
-										  find_all_inheritors(
-												  perms->relid, NoLock, NULL),
-										  heap_oid))
-				continue;
-			tp_check_heap_column_privileges(
-					perms->relid,
-					OidIsValid(perms->checkAsUser) ? perms->checkAsUser
-												   : GetUserId(),
-					heap_oid,
-					attnos);
-			checked = true;
+			relid = perms->relid;
+			if (OidIsValid(perms->checkAsUser))
+				checkuser = perms->checkAsUser;
 		}
 	}
-	if (!checked)
-		tp_check_heap_column_privileges(
-				heap_oid, GetUserId(), heap_oid, attnos);
-	bms_free(attnos);
+	if (attnos != NULL)
+		tp_check_heap_column_privileges(relid, checkuser, heap_oid, attnos);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+
+	if (so->authorized_user != userid)
+	{
+		bms_free(so->authorized_fields);
+		so->authorized_fields = NULL;
+		so->authorized_user	  = userid;
+	}
+	old					  = MemoryContextSwitchTo(so->scan_context);
+	so->authorized_fields = bms_add_members(so->authorized_fields, fields);
+	MemoryContextSwitchTo(old);
 	bms_free(fields);
 }
 

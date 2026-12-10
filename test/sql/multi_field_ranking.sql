@@ -508,6 +508,57 @@ DROP TABLE mf_rescan_docs;
 DROP FUNCTION pg_temp.mf_rescan_check(int,boolean);
 DROP FUNCTION pg_temp.mf_scan_bytes();
 
+-- A typed ordering checks its fields' privileges once per scan, not on every
+-- rescan, so a LATERAL ranking over partitions must not grow the executor's
+-- own memory with each outer row.
+CREATE TABLE mf_rescan_parts (id int, part int, title text, body text)
+    PARTITION BY LIST (part);
+DO $$
+BEGIN
+    FOR i IN 0..7 LOOP
+        EXECUTE format('CREATE TABLE mf_rescan_parts_%s PARTITION OF '
+                       'mf_rescan_parts FOR VALUES IN (%s)', i, i);
+    END LOOP;
+END $$;
+INSERT INTO mf_rescan_parts
+SELECT g, g % 8, 'alpha beta', 'alpha' FROM generate_series(1, 64) g;
+CREATE INDEX mf_rescan_parts_idx ON mf_rescan_parts USING bm25(title, body)
+WITH(text_config='simple');
+CREATE FUNCTION pg_temp.mf_executor_bytes() RETURNS bigint
+LANGUAGE sql VOLATILE AS $$
+    SELECT sum(total_bytes)::bigint FROM pg_backend_memory_contexts
+    WHERE name = 'ExecutorState';
+$$;
+CREATE FUNCTION pg_temp.mf_rescan_parts_check(n int) RETURNS boolean
+LANGUAGE plpgsql AS $$
+DECLARE
+    rows_seen bigint;
+    growth bigint;
+BEGIN
+    PERFORM bm25_debug_scoring_passes(true);
+    SELECT count(*),
+           max(pg_temp.mf_executor_bytes()) - min(pg_temp.mf_executor_bytes())
+    INTO rows_seen, growth
+    FROM generate_series(1, n) g,
+    LATERAL (
+        SELECT id FROM mf_rescan_parts WHERE id >= 1 + g % 2
+        ORDER BY title <@> bm25_query('mf_rescan_parts_idx',
+            bm25_field(1, 'alpha beta'), bm25_field(2, 'alpha'))
+        LIMIT 1
+    ) r;
+    RETURN rows_seen = n AND growth < 65536
+           AND bm25_debug_scoring_passes(false) >= n;
+END;
+$$;
+SET enable_seqscan = off;
+SET enable_memoize = off;
+SELECT pg_temp.mf_rescan_parts_check(2000) AS rescan_partitions_bounded;
+RESET enable_memoize;
+RESET enable_seqscan;
+DROP TABLE mf_rescan_parts;
+DROP FUNCTION pg_temp.mf_rescan_parts_check(int);
+DROP FUNCTION pg_temp.mf_executor_bytes();
+
 -- Memtable BMW must quantize document length like segments: doc 1's 210
 -- tokens decode to 200, which flips its order against 11-token doc 2 if
 -- the raw length is used.  The index-scan order is what is checked.

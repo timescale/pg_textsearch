@@ -11,6 +11,7 @@
 #include <access/amapi.h>
 #include <access/reloptions.h>
 #include <access/transam.h>
+#include <nodes/bitmapset.h>
 #include <storage/block.h>
 #include <storage/buffile.h>
 #include <storage/bufpage.h>
@@ -57,6 +58,10 @@ typedef struct TpScanOpaqueData
 
 	/* CTIDs already emitted; used across limit-doubling re-execs. */
 	struct HTAB *returned_ctids;
+
+	/* Typed fields this scan has authorized, and for which user. */
+	Bitmapset *authorized_fields;
+	Oid		   authorized_user;
 } TpScanOpaqueData;
 
 typedef TpScanOpaqueData *TpScanOpaque;
