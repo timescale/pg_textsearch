@@ -1754,17 +1754,31 @@ tp_merge_segment_batch(
 		/* Every source must match the index before output pages are allocated.
 		 */
 		if (sources[i].reader->header->field_count != index_field_count)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("pg_textsearch: cannot merge segments "
-							"whose field_count disagrees with the "
-							"index"),
-					 errdetail(
-							 "segment at block %u has field_count %u, "
-							 "index has field_count %u",
-							 source_roots[i],
-							 sources[i].reader->header->field_count,
-							 index_field_count)));
+		{
+			if (i == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_textsearch: cannot merge segments "
+								"whose field_count disagrees with the "
+								"index"),
+						 errdetail(
+								 "segment at block %u has field_count %u, "
+								 "index has field_count %u",
+								 source_roots[i],
+								 sources[i].reader->header->field_count,
+								 index_field_count)));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_textsearch: cannot merge segments "
+								"with mismatched field counts"),
+						 errdetail(
+								 "segment at block %u has field_count %u, "
+								 "expected %u",
+								 source_roots[i],
+								 sources[i].reader->header->field_count,
+								 index_field_count)));
+		}
 
 		source_tokens = sources[i].reader->header->total_tokens;
 		if (pg_add_u64_overflow(total_tokens, source_tokens, &total_tokens))
