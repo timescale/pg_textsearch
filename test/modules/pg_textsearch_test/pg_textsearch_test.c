@@ -8,8 +8,11 @@
 #include <nodes/primnodes.h>
 #include <nodes/readfuncs.h>
 #include <storage/bufmgr.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utils/builtins.h>
 #include <utils/injection_point.h>
+#include <utils/lsyscache.h>
 #include <utils/plancache.h>
 #include <varatt.h>
 
@@ -296,6 +299,59 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 	SPI_freeplan(prepared);
 	SPI_finish();
 	PG_RETURN_BOOL(valid);
+}
+
+PG_FUNCTION_INFO_V1(pg_textsearch_test_query_truncate);
+
+/*
+ * Print a bm25query truncated to `size` bytes.  The copy ends where a
+ * PROT_NONE page begins, so a read past the datum faults instead of
+ * silently seeing neighbouring memory.  Keeping int32 alignment leaves
+ * at most three readable slack bytes.
+ */
+Datum
+pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
+{
+	struct varlena *query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	int32			size  = PG_GETARG_INT32(1);
+	Size			page  = (Size)sysconf(_SC_PAGESIZE);
+	char		   *map;
+	struct varlena *copy;
+	char		   *out = NULL;
+	Oid				output;
+	bool			is_varlena;
+
+	if (size < VARHDRSZ || size >= (int32)VARSIZE(query))
+		elog(ERROR, "invalid test query truncation size");
+	map =
+			mmap(NULL,
+				 2 * page,
+				 PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS,
+				 -1,
+				 0);
+	if (map == MAP_FAILED)
+		elog(ERROR, "could not map test pages: %m");
+	if (mprotect(map + page, page, PROT_NONE) != 0)
+	{
+		munmap(map, 2 * page);
+		elog(ERROR, "could not protect test guard page: %m");
+	}
+	copy = (struct varlena *)(map + page - TYPEALIGN(sizeof(int32), size));
+	memcpy(copy, query, size);
+	SET_VARSIZE(copy, size);
+	getTypeOutputInfo(
+			get_fn_expr_argtype(fcinfo->flinfo, 0), &output, &is_varlena);
+	PG_TRY();
+	{
+		out = OidOutputFunctionCall(output, PointerGetDatum(copy));
+	}
+	PG_FINALLY();
+	{
+		munmap(map, 2 * page);
+	}
+	PG_END_TRY();
+	PG_RETURN_TEXT_P(cstring_to_text(out));
 }
 
 Datum

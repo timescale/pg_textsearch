@@ -392,11 +392,17 @@ tpquery_validate_v3(TpQuery *tpquery)
 	char	   *text_base;
 	TpTextSpan *spans;
 
-	clause_count = tpquery_v3_clause_count_raw(tpquery);
-	memcpy(&reserved, tpquery->data + sizeof(uint16), sizeof(reserved));
-	text_bytes	= tpquery_v3_text_bytes_raw(tpquery);
 	header_size = offsetof(TpQuery, data) + 2 * sizeof(uint16) +
 				  sizeof(uint32);
+	/* Check the size before reading the header, as legacy does. */
+	if (VARSIZE_ANY(tpquery) < header_size)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query structure")));
+
+	clause_count = tpquery_v3_clause_count_raw(tpquery);
+	memcpy(&reserved, tpquery->data + sizeof(uint16), sizeof(reserved));
+	text_bytes = tpquery_v3_text_bytes_raw(tpquery);
 
 	if (clause_count == 0)
 		tpquery_invalid_v3_binary("typed bm25query has no clauses");
@@ -510,6 +516,11 @@ tpquery_validate_weight(float8 *weight)
 static bool
 tpquery_validated_is_v3(TpQuery *tpquery)
 {
+	if (VARSIZE_ANY(tpquery) < offsetof(TpQuery, data))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("invalid bm25query structure")));
+
 	switch (tpquery->version)
 	{
 	case TPQUERY_VERSION_1:
@@ -1009,6 +1020,7 @@ Datum
 tpquery_out(PG_FUNCTION_ARGS)
 {
 	TpQuery	  *tpquery	  = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	bool	   typed	  = tpquery_validated_is_v3(tpquery);
 	StringInfo str		  = makeStringInfo();
 	char	  *index_name = NULL;
 
@@ -1028,7 +1040,7 @@ tpquery_out(PG_FUNCTION_ARGS)
 		}
 	}
 
-	if (!tpquery_validated_is_v3(tpquery))
+	if (!typed)
 	{
 		char *query_text = get_tpquery_text(tpquery);
 
@@ -2650,13 +2662,7 @@ tpquery_has_index(TpQuery *tpquery)
 bool
 tpquery_is_multifield(TpQuery *tpquery)
 {
-	if (tpquery->version == TPQUERY_VERSION_3)
-	{
-		tpquery_validate_v3(tpquery);
-		return true;
-	}
-
-	return false;
+	return tpquery_validated_is_v3(tpquery);
 }
 
 /*
