@@ -88,6 +88,8 @@ typedef struct BM25OidCache
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
+	Oid bm25_query_func_oid;
+	Oid to_bm25query_func_oid;
 	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
 	Oid partition_score_func_oid;
 	Oid partition_array_score_func_oid;
@@ -256,6 +258,40 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTARRAYOID),
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
+
+	{
+		Oid bm25field_oid = GetSysCacheOid2(
+				TYPENAMENSP,
+				Anum_pg_type_oid,
+				CStringGetDatum("bm25field"),
+				ObjectIdGetDatum(schema_oid));
+
+		if (OidIsValid(bm25field_oid))
+		{
+			Oid		   args[]	= {TEXTOID, get_array_type(bm25field_oid)};
+			oidvector *argtypes = buildoidvector(args, lengthof(args));
+
+			cache->bm25_query_func_oid = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum("bm25_query"),
+					PointerGetDatum(argtypes),
+					ObjectIdGetDatum(schema_oid));
+			pfree(argtypes);
+		}
+	}
+	{
+		Oid		   args[]	= {TEXTOID, TEXTOID};
+		oidvector *argtypes = buildoidvector(args, lengthof(args));
+
+		cache->to_bm25query_func_oid = GetSysCacheOid3(
+				PROCNAMEARGSNSP,
+				Anum_pg_proc_oid,
+				CStringGetDatum("to_bm25query"),
+				PointerGetDatum(argtypes),
+				ObjectIdGetDatum(schema_oid));
+		pfree(argtypes);
+	}
 
 	/*
 	 * Resolve the scan-local score stub in the extension namespace by OID.
@@ -1497,10 +1533,11 @@ typedef struct PartitionScoreContext
 	Plan		 *plan;
 	Query		 *query;
 	List		 *query_stack;
-	List		 *ordering_scores;
-	List		 *ranked_scores; /* every score a sort clause ranks by */
-	bool		  row_level;
-	bool		  rows_preserved; /* the sorted query keeps scanned rows */
+	/* (owning query, score) pairs, matched only within their owner */
+	List *ordering_scores;
+	List *ranked_scores; /* every score a sort clause ranks by */
+	bool  row_level;
+	bool  rows_preserved; /* the sorted query keeps scanned rows */
 } PartitionScoreContext;
 
 /*
@@ -1860,13 +1897,14 @@ collect_ordering_score(
 	{
 		Var *tableoid;
 
+		/* The query defining a score owns it, even through a Var. */
 		if (is_bm25_score_opexpr(expr, context->oids))
 			context->ranked_scores =
-					list_append_unique_ptr(context->ranked_scores, expr);
+					lappend(context->ranked_scores, list_make2(query, expr));
 		if (score_needs_field_input((OpExpr *)expr, context->oids))
 		{
 			context->ordering_scores =
-					list_append_unique_ptr(context->ordering_scores, expr);
+					lappend(context->ordering_scores, list_make2(query, expr));
 			return;
 		}
 		if (!context->rows_preserved ||
@@ -1876,7 +1914,7 @@ collect_ordering_score(
 				linitial(((OpExpr *)expr)->args), query_stack);
 		if (tableoid != NULL && tableoid->varlevelsup == 0)
 			context->ordering_scores =
-					list_append_unique_ptr(context->ordering_scores, expr);
+					lappend(context->ordering_scores, list_make2(query, expr));
 		return;
 	}
 	if (!IsA(expr, Var))
@@ -2355,6 +2393,25 @@ bind_ranked_field_input(
 	lsecond(op->args) = right;
 }
 
+/*
+ * Whether node equals a score that query's own sort clauses collected.  An
+ * equal expression in another query level reads other rows.
+ */
+static bool
+score_listed(List *scores, Query *query, Node *node)
+{
+	ListCell *lc;
+
+	foreach (lc, scores)
+	{
+		List *entry = lfirst(lc);
+
+		if (linitial(entry) == query && equal(lsecond(entry), node))
+			return true;
+	}
+	return false;
+}
+
 static Node *
 bind_partition_score_mutator(Node *node, void *arg)
 {
@@ -2393,8 +2450,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	 * carried by tp_carry_partition_tableoid() binds any that a Sort or
 	 * projection ultimately evaluates.
 	 */
-	ordering = list_member(context->ordering_scores, node);
-	ranked	 = list_member(context->ranked_scores, node);
+	ordering = score_listed(context->ordering_scores, context->query, node);
+	ranked	 = score_listed(context->ranked_scores, context->query, node);
 
 	if (context->query != NULL && !context->row_level &&
 		(IsA(node, Aggref) || node == (Node *)context->query->jointree))
@@ -2696,6 +2753,58 @@ extract_tpquery_from_expr(Node *node, BM25OidCache *oids)
 }
 
 /*
+ * Resolve the literal index name of a parameterized text constructor.
+ */
+static Oid
+extract_named_index_oid(Node *node, BM25OidCache *oids)
+{
+	FuncExpr *func;
+	Const	 *name;
+	int		  name_arg;
+	char	 *index_name;
+	Oid		  index_oid;
+
+	node = strip_relabels(node);
+	if (!IsA(node, FuncExpr))
+		return InvalidOid;
+
+	func = (FuncExpr *)node;
+	if (func->funcid == oids->bm25_query_func_oid)
+		name_arg = 0;
+	else if (func->funcid == oids->to_bm25query_func_oid)
+		name_arg = 1;
+	else
+		return InvalidOid;
+
+	if (list_length(func->args) <= name_arg ||
+		!IsA(list_nth(func->args, name_arg), Const))
+		return InvalidOid;
+
+	name = (Const *)list_nth(func->args, name_arg);
+	if (name->constisnull || name->consttype != TEXTOID)
+		return InvalidOid;
+
+	index_name = TextDatumGetCString(name->constvalue);
+	index_oid  = tp_resolve_index_name_shared(index_name);
+	pfree(index_name);
+	return index_oid;
+}
+
+static Oid
+extract_tpquery_index_oid(Node *node, BM25OidCache *oids)
+{
+	TpQuery *query = extract_tpquery_from_expr(node, oids);
+
+	if (query != NULL)
+		return get_tpquery_index_oid(query);
+
+	if (IsA(node, OpExpr) && list_length(((OpExpr *)node)->args) == 2)
+		return extract_named_index_oid(lsecond(((OpExpr *)node)->args), oids);
+
+	return InvalidOid;
+}
+
+/*
  * Find a TpQuery in a list of expressions.
  * Returns NULL if no bm25query constant found.
  */
@@ -2975,7 +3084,6 @@ bool
 tp_indexpath_requires_other_index(IndexPath *path)
 {
 	BM25OidCache  oids;
-	TpQuery		 *query;
 	Oid			  required_index;
 	IndexOptInfo *candidate;
 	ListCell	 *lc;
@@ -2989,11 +3097,13 @@ tp_indexpath_requires_other_index(IndexPath *path)
 	if (!get_bm25_oids(&oids))
 		return false;
 
-	query = find_tpquery_in_list(path->indexorderbys, &oids);
-	if (query == NULL)
-		return false;
-
-	required_index = get_tpquery_index_oid(query);
+	required_index = InvalidOid;
+	foreach (lc, path->indexorderbys)
+	{
+		required_index = extract_tpquery_index_oid(lfirst(lc), &oids);
+		if (OidIsValid(required_index))
+			break;
+	}
 	if (!OidIsValid(required_index) ||
 		required_index == path->indexinfo->indexoid)
 		return false;
@@ -3074,8 +3184,9 @@ collect_explicit_indexes_walker(Node *node, void *context_arg)
 					 context->oid_cache->textarray_tpquery_operator_oid) &&
 			list_length(opexpr->args) == 2)
 		{
-			Node *left	= linitial(opexpr->args);
-			Node *right = lsecond(opexpr->args);
+			Node *left		= linitial(opexpr->args);
+			Node *right		= lsecond(opexpr->args);
+			Oid	  index_oid = InvalidOid;
 
 			/*
 			 * Try to fold FuncExpr (e.g., to_bm25query())
@@ -3100,49 +3211,50 @@ collect_explicit_indexes_walker(Node *node, void *context_arg)
 					 * (from to_bm25query with index name).
 					 */
 					if (tpquery_is_explicit_index(tpquery))
+						index_oid = get_tpquery_index_oid(tpquery);
+				}
+			}
+			else
+				index_oid = extract_named_index_oid(
+						lsecond(opexpr->args), context->oid_cache);
+
+			if (OidIsValid(index_oid))
+			{
+				Oid table_oid = get_index_table_oid(index_oid);
+
+				if (OidIsValid(table_oid))
+				{
+					ExplicitIndexRequirement *req;
+					Bitmapset				 *relids;
+					int						  rti;
+
+					relids = pull_varnos(context->root, left);
+					if (!bms_get_singleton_member(relids, &rti))
 					{
-						Oid index_oid = get_tpquery_index_oid(tpquery);
-
-						if (OidIsValid(index_oid))
-						{
-							Oid table_oid = get_index_table_oid(index_oid);
-
-							if (OidIsValid(table_oid))
-							{
-								ExplicitIndexRequirement *req;
-								Bitmapset				 *relids;
-								int						  rti;
-
-								relids = pull_varnos(context->root, left);
-								if (!bms_get_singleton_member(relids, &rti))
-								{
-									bms_free(relids);
-									return false;
-								}
-								bms_free(relids);
-
-								req = palloc(sizeof(ExplicitIndexRequirement));
-								req->relid				= table_oid;
-								req->rti				= rti;
-								req->required_index_oid = index_oid;
-
-								if (IsA(strip_relabels(left), Var))
-								{
-									Var *var = (Var *)strip_relabels(left);
-
-									req->attnum = var->varattno;
-									req->expr	= NULL;
-								}
-								else
-								{
-									req->attnum = 0;
-									req->expr	= left;
-								}
-								context->requirements =
-										lappend(context->requirements, req);
-							}
-						}
+						bms_free(relids);
+						return false;
 					}
+					bms_free(relids);
+
+					req		   = palloc(sizeof(ExplicitIndexRequirement));
+					req->relid = table_oid;
+					req->rti   = rti;
+					req->required_index_oid = index_oid;
+
+					if (IsA(strip_relabels(left), Var))
+					{
+						Var *var = (Var *)strip_relabels(left);
+
+						req->attnum = var->varattno;
+						req->expr	= NULL;
+					}
+					else
+					{
+						req->attnum = 0;
+						req->expr	= left;
+					}
+					context->requirements =
+							lappend(context->requirements, req);
 				}
 			}
 		}

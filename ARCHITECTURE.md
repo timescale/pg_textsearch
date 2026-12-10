@@ -267,13 +267,20 @@ The ranking contract:
   a column of a table that is neither the index's table nor an inheritance
   relative of it is likewise an error (`index ... is not on column ...`);
 - the ranking does not depend on the plan or on where the query value comes
-  from. For a constant, a custom- or generic-plan parameter, a `LATERAL` value
-  or a table column, every plan shape (ordered index scan, heap scan and sort,
+  from when the plan uses the query's named index. For a constant, a custom-
+  or generic-plan parameter, a `LATERAL` value or a table column, every plan
+  shape (ordered index scan, heap scan and sort,
   a projection or `WHERE` threshold that also evaluates the score, `GROUP BY`,
   aggregates, `DISTINCT`, `FOR UPDATE`, an ordered `UPDATE` or `DELETE`
   subquery, and inheritance children) either raises the same error or returns
   the ordered index scan's scores, in its order apart from ties, for the
-  scan's candidates. Without a Boolean filter in the scan, the candidates are
+  scan's candidates. A generic plan resolves an index name written literally
+  in `bm25_query()` or `to_bm25query()`, but cannot see one inside a prepared
+  `$1::bm25query` value. If a same-first-key sibling index remains, that
+  generic plan may choose it and the scan fails closed with
+  `tpquery index mismatch`; drop the superseded index, force a custom plan, or
+  pass the index name literally. Without a Boolean filter in the scan, the
+  candidates are
   the rows that hit a posting of an analyzed ranked term; hits of a
   zero-weight clause, or of a positive weight that underflows, stay
   candidates at score 0. When a `key @@ tsquery` filter is answered inside

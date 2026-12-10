@@ -175,6 +175,13 @@ EXECUTE article_search(bm25_query(
 ));
 ```
 
+With a generic prepared plan, a `$1::bm25query` value does not expose its
+index name to the planner. If another BM25 index on the same first key is
+available, a generic plan can choose that sibling and fail closed with
+`tpquery index mismatch`. Drop a superseded index after migrating its users,
+set `plan_cache_mode = force_custom_plan`, or pass the index name literally
+to `bm25_query()` or `to_bm25query()`; those forms work with generic plans.
+
 **Candidates and ties:** without a pushed-down Boolean filter, the ranked
 index scan returns the union of documents matching any analyzed clause
 term. A zero-weight clause still admits its matches at score zero; it does

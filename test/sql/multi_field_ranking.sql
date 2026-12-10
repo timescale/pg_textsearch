@@ -1777,6 +1777,72 @@ ORDER BY title <@> bm25_query(
     'mf_rank_fallback_idx', bm25_field(2, 'running'))
 LIMIT 10;
 DROP TABLE mf_rank_wrong_table;
+-- A score is ranked, or bound to a ranking's row, only in the query whose
+-- ORDER BY names it.  An equal expression in another subquery, CTE or
+-- UNION ALL branch of the statement scores like the same projection alone.
+CREATE TEMP TABLE mf_scope_alone AS
+SELECT id, title <@> bm25_query('mf_rank_fallback_idx',
+    bm25_field(2, 'running', 2.0)) AS s
+FROM mf_rank_fallback;
+SELECT (SELECT title <@> bm25_query('mf_rank_fallback_idx',
+            bm25_field(2, 'running', 2.0))
+        FROM mf_rank_fallback WHERE id = 1)
+       = (SELECT s FROM mf_scope_alone WHERE id = 1) AS sublink_alone,
+       (SELECT id FROM mf_rank_fallback
+        ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
+            bm25_field(2, 'running', 2.0))
+        LIMIT 1) AS top_id;
+SELECT u.s = a.s AS union_alone
+FROM (SELECT 1 AS branch, id, title <@> bm25_query('mf_rank_fallback_idx',
+          bm25_field(2, 'running', 2.0)) AS s
+      FROM mf_rank_fallback WHERE id = 1
+      UNION ALL
+      (SELECT 2, id, id::float8 FROM mf_rank_fallback
+       ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
+           bm25_field(2, 'running', 2.0))
+       LIMIT 1)) u
+JOIN mf_scope_alone a USING (id)
+WHERE u.branch = 1;
+WITH r AS (
+    SELECT id, title FROM mf_rank_fallback
+    ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
+        bm25_field(2, 'running', 2.0))
+    LIMIT 10)
+SELECT r.id, title <@> bm25_query('mf_rank_fallback_idx',
+           bm25_field(2, 'running', 2.0)) = a.s AS cte_alone
+FROM r JOIN mf_scope_alone a USING (id) ORDER BY r.id;
+WITH r AS (
+    SELECT title, id FROM mf_rank_fallback
+    ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
+        bm25_field(2, 'running', 2.0))
+    LIMIT 10)
+SELECT r.id, title <@> bm25_query('mf_rank_fallback_idx',
+           bm25_field(2, 'running', 2.0)) = a.s AS cte_alone
+FROM r JOIN mf_scope_alone a USING (id) ORDER BY r.id;
+DROP TABLE mf_scope_alone;
+-- An aggregate scores each partition's rows with that leaf's index even
+-- beside a ranking of the same table.
+SET client_min_messages = warning;
+CREATE TABLE mf_scope_parts (id int, content text) PARTITION BY LIST (id);
+CREATE TABLE mf_scope_parts_a PARTITION OF mf_scope_parts
+    FOR VALUES IN (1, 2);
+CREATE TABLE mf_scope_parts_b PARTITION OF mf_scope_parts
+    FOR VALUES IN (3, 4);
+INSERT INTO mf_scope_parts VALUES
+    (1, 'alpha beta'), (2, 'beta'), (3, 'alpha'), (4, 'gamma');
+CREATE INDEX mf_scope_parts_idx ON mf_scope_parts USING bm25(content)
+    WITH (text_config = 'simple');
+RESET client_min_messages;
+CREATE TEMP TABLE mf_scope_parts_alone AS
+SELECT avg(content <@> to_bm25query('alpha', 'mf_scope_parts_idx')) AS s
+FROM mf_scope_parts;
+SELECT (SELECT avg(content <@> to_bm25query('alpha', 'mf_scope_parts_idx'))
+        FROM mf_scope_parts)
+       = (SELECT s FROM mf_scope_parts_alone) AS aggregate_alone,
+       (SELECT id FROM mf_scope_parts
+        ORDER BY content <@> to_bm25query('alpha', 'mf_scope_parts_idx')
+        LIMIT 1) AS top_id;
+DROP TABLE mf_scope_parts, mf_scope_parts_alone;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);
@@ -2885,6 +2951,52 @@ SELECT id FROM mfp_b1 ORDER BY title <@> bm25_query('mfp_b1_tb',
     bm25_field(1, 'alpha'), bm25_field(2, 'beta')) LIMIT 5;
 \set VERBOSITY default
 RESET ROLE;
+-- A generic plan resolves the constant index name of a bm25_query() or
+-- to_bm25query() call whose text is a parameter, so it ranks with the named
+-- index as a custom plan does.  A wholly parameterized bm25query names its
+-- index only at execution, so the generic plan can scan the smaller sibling
+-- and the scan then rejects the value.
+PREPARE mfp_g_typed(text) AS SELECT id FROM mfp_a2
+ORDER BY title <@> bm25_query('mfp_a2_tb', bm25_field(1, $1),
+    bm25_field(2, 'beta', 2))
+LIMIT 10;
+PREPARE mfp_g_untyped(text) AS SELECT id FROM mfp_a2
+ORDER BY title <@> to_bm25query($1, 'mfp_a2_tb') LIMIT 10;
+PREPARE mfp_g_value(bm25query) AS SELECT id FROM mfp_a2
+ORDER BY title <@> $1 LIMIT 10;
+CREATE FUNCTION mfp_plan_run(stmt text, mode text) RETURNS text
+LANGUAGE plpgsql AS $f$
+DECLARE
+    line text;
+    used text;
+    ids text := '';
+    r record;
+BEGIN
+    PERFORM set_config('plan_cache_mode', mode, true);
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
+        used := coalesce(substring(line from 'Index Scan using (\w+)'), used);
+    END LOOP;
+    FOR r IN EXECUTE stmt LOOP
+        ids := ids || r.id || ' ';
+    END LOOP;
+    RETURN coalesce(used, 'no index scan') || ': ' || rtrim(ids);
+EXCEPTION WHEN OTHERS THEN
+    RETURN 'ERROR: ' || SQLERRM;
+END $f$;
+SELECT label, mfp_plan_run(stmt, 'force_generic_plan') AS generic,
+       mfp_plan_run(stmt, 'force_generic_plan') =
+       mfp_plan_run(stmt, 'force_custom_plan') AS same_as_custom
+FROM (VALUES
+    ('typed text', $s$EXECUTE mfp_g_typed('alpha')$s$),
+    ('untyped text', $s$EXECUTE mfp_g_untyped('alpha')$s$),
+    ('bm25query value', $s$EXECUTE mfp_g_value(bm25_query('mfp_a2_tb',
+        bm25_field(1, 'alpha'), bm25_field(2, 'beta', 2)))$s$)) s(label, stmt);
+SELECT name, generic_plans > 0 AS generic FROM pg_prepared_statements
+WHERE name LIKE 'mfp_g_%' ORDER BY name;
+DEALLOCATE mfp_g_typed;
+DEALLOCATE mfp_g_untyped;
+DEALLOCATE mfp_g_value;
+DROP FUNCTION mfp_plan_run(text, text);
 DROP FUNCTION mfp_run(text, text, text, text, text);
 DROP TABLE mfp_a1, mfp_a2, mfp_b1, mfp_b2;
 DROP ROLE mfp_reader;

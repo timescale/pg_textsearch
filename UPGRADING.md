@@ -181,6 +181,12 @@ Earlier completeness/corruption rebuild requirements above still apply:
 neither header promotion nor `ALTER EXTENSION` repairs missing rows.
 To turn a one-key index into a title/body index, **create a new multi-key
 index**; `REINDEX` rebuilds the existing definition, it does not add keys.
+After migrating queries, drop the superseded one-key index if applications
+pass a prepared `$1::bm25query`: a generic plan cannot see that value's index
+name and may choose the old sibling, which the scan rejects with
+`tpquery index mismatch`. Alternatively, use `plan_cache_mode =
+force_custom_plan` or pass the index name literally to `bm25_query()` or
+`to_bm25query()`.
 
 **Replicas and rollback:** older binaries cannot read the new v10/V6
 formats. Upgrade every server that reads these indexes before allowing
