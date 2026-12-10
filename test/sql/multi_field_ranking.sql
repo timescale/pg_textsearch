@@ -1894,6 +1894,49 @@ FROM (WITH RECURSIVE c(id, s) AS (
           SELECT id, :mf_score FROM mf_rank_fallback
           UNION ALL SELECT id, s FROM c WHERE false)
       SELECT * FROM c ORDER BY s, id) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS recursive_cte_permuted_bound
+FROM (WITH RECURSIVE c(id, s, x, n) AS (
+          SELECT id, 0::float8, :mf_score, 0 FROM mf_rank_fallback
+          UNION ALL SELECT id, x, x, n + 1 FROM c WHERE n < 1)
+      SELECT id, s FROM c WHERE n = 1 ORDER BY s, id) r;
+-- A sort key that is an expression of a score ranks by that score.
+\set mf_neg :mf_rows ' ORDER BY -(' :mf_score ') DESC, id'
+\set mf_coalesce :mf_rows ' ORDER BY coalesce(' :mf_score ', 0), id'
+\set mf_cast :mf_rows ' ORDER BY (' :mf_score ')::float4, id'
+\set mf_outer 'SELECT * FROM (' :mf_rows ') x ORDER BY -s DESC, id'
+\set mf_full 'SELECT id, s FROM (' :mf_rows ') a FULL JOIN (' :mf_rows ') b USING (id, s) ORDER BY s, id'
+\set mf_max 'SELECT id, max(' :mf_score ') AS m FROM mf_rank_fallback GROUP BY id ORDER BY max(' :mf_score '), id'
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS neg_bound FROM (:mf_neg) r;
+SELECT array_agg(id) AS neg_top2 FROM (:mf_neg LIMIT 2) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS coalesce_bound
+FROM (:mf_coalesce) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS cast_bound FROM (:mf_cast) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS outer_neg_bound
+FROM (:mf_outer) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS full_join_bound FROM (:mf_full) r;
+-- An aggregate of a score is operator evaluation.
+:mf_max;
+RESET enable_indexscan;
+SET enable_seqscan = off;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS neg_bound FROM (:mf_neg) r;
+SELECT array_agg(id) AS neg_top2 FROM (:mf_neg LIMIT 2) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS coalesce_bound
+FROM (:mf_coalesce) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS cast_bound FROM (:mf_cast) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS outer_neg_bound
+FROM (:mf_outer) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS full_join_bound FROM (:mf_full) r;
+:mf_max;
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_neg(bm25query) AS
+SELECT id, title <@> $1 AS s FROM mf_rank_fallback
+ORDER BY -(title <@> $1) DESC, id;
+EXECUTE mf_neg(bm25_query('mf_rank_fallback_idx',
+                          bm25_field(2, 'running', 2.0)));
+DEALLOCATE mf_neg;
+RESET plan_cache_mode;
 -- A grouped score must be a grouping key or have its field grouped.
 SELECT title, :mf_score AS s FROM mf_rank_fallback GROUP BY title
 ORDER BY s, title;
@@ -1924,6 +1967,12 @@ BEGIN;
 WITH d AS (DELETE FROM mf_rank_fallback t USING (:mf_rows) sub
            WHERE t.id = sub.id RETURNING sub.id, sub.s)
 SELECT * FROM d ORDER BY s, id;
+ROLLBACK;
+BEGIN;
+WITH d AS (DELETE FROM mf_rank_fallback t
+           USING (SELECT id, body, :mf_score AS s FROM mf_rank_fallback) sub
+           WHERE t.id = sub.id RETURNING sub.id, sub.s, sub.body)
+SELECT id, s FROM d ORDER BY s, id;
 ROLLBACK;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.

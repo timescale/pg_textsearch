@@ -200,7 +200,8 @@ locks (`FOR UPDATE`/`FOR SHARE`) or DML (`UPDATE`/`DELETE`/`MERGE`) is also
 unsupported. Use `EXPLAIN` to inspect the actual plan, including for small
 tables where PostgreSQL may prefer a sequential scan.
 
-A single-clause typed query can be evaluated standalone. In a ranking it
+A single-clause typed query can be evaluated standalone. In a ranking,
+including an `ORDER BY` expression of the score such as `-(score)`, it
 uses the requested column of the anchored row; without the query's own
 `ORDER BY`, it scores the supplied left-hand text with the requested field's
 analyzer/statistics/weight instead. A heap plan can include non-candidate

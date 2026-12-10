@@ -345,10 +345,12 @@ The ranking contract:
   the anchor as another field. Orderings of the first field, or of an untyped
   value on an expression, score their supplied scalar;
 - only the query's own `ORDER BY` (including keys it reaches through
-  `GROUP BY` or `DISTINCT`) is a ranking. Any other use of a score, such as a
-  window `ORDER BY`, a `WHERE` filter in a query without that ordering, or a
-  plain projection, is operator evaluation: it scores the left operand's text
-  with the requested field's analyzer, statistics and weight. For a typed
+  `GROUP BY` or `DISTINCT`) is a ranking, as is an expression of a score in
+  that ordering, such as a negation, cast, `COALESCE` or merged join column.
+  Any other use of a score, such as an aggregate, a window `ORDER BY`, a
+  `WHERE` filter in a query without that ordering, or a plain projection,
+  is operator evaluation: it scores the left operand's text with the
+  requested field's analyzer, statistics and weight. For a typed
   later field anchored on the first key, that is the first key's text, not
   the requested field's column, so the result can differ from the same
   expression used as the query's `ORDER BY`;

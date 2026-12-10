@@ -1538,7 +1538,7 @@ typedef struct PartitionScoreContext
 	List *ranked_scores; /* every score a sort clause ranks by */
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
-	List *ctes;			  /* recursive CTEs being followed */
+	List *ctes;			  /* recursive CTE columns being followed */
 } PartitionScoreContext;
 
 /*
@@ -1887,6 +1887,19 @@ query_preserves_score_rows(Query *query)
 		   query->setOperations == NULL;
 }
 
+static void collect_ordering_score(
+		Node *expr, List *query_stack, PartitionScoreContext *context);
+
+static bool
+collect_nested_score(Node *node, void *arg)
+{
+	PartitionScoreContext *context = arg;
+
+	if (node != NULL)
+		collect_ordering_score(node, context->query_stack, context);
+	return false;
+}
+
 /*
  * Follow a sort key through subquery and CTE columns to the score defining
  * it, which a pulled-up subquery or inlined CTE can expose to index paths.
@@ -1903,16 +1916,15 @@ collect_ordering_score(
 	TargetEntry	  *tle;
 	bool		   preserved = context->rows_preserved;
 	List		  *ctes		 = context->ctes;
-	Node		  *recursive = NULL;
+	bool		   recursive = false;
 
-	if (IsA(expr, OpExpr))
+	if (is_bm25_score_opexpr(expr, context->oids))
 	{
 		Var *tableoid;
 
 		/* The query defining a score owns it, even through a Var. */
-		if (is_bm25_score_opexpr(expr, context->oids))
-			context->ranked_scores =
-					lappend(context->ranked_scores, list_make2(query, expr));
+		context->ranked_scores =
+				lappend(context->ranked_scores, list_make2(query, expr));
 		if (score_needs_field_input((OpExpr *)expr, context->oids))
 		{
 			context->ordering_scores =
@@ -1930,7 +1942,19 @@ collect_ordering_score(
 		return;
 	}
 	if (!IsA(expr, Var))
+	{
+		List *saved = context->query_stack;
+
+		/* An expression of a score ranks by it; these score other rows. */
+		if (IsA(expr, Aggref) || IsA(expr, WindowFunc) || IsA(expr, SubLink))
+			return;
+		context->query_stack	= query_stack;
+		context->rows_preserved = false;
+		expression_tree_walker(expr, collect_nested_score, context);
+		context->query_stack	= saved;
+		context->rows_preserved = preserved;
 		return;
+	}
 	var = (Var *)expr;
 	if (var->varlevelsup != 0 || var->varattno <= 0 || var->varno <= 0 ||
 		var->varno > list_length(query->rtable))
@@ -2002,17 +2026,22 @@ collect_ordering_score(
 
 			if (strcmp(cte->ctename, rte->ctename) != 0)
 				continue;
-			/* A self-reference reads rows its base term already scored. */
-			if (list_member_ptr(ctes, cte))
-				return;
 			subquery = castNode(Query, cte->ctequery);
 			substack =
 					lcons(subquery,
 						  list_copy_tail(query_stack, rte->ctelevelsup));
-			if (cte->cterecursive)
-				recursive = (Node *)cte;
+			recursive = cte->cterecursive;
 			break;
 		}
+	}
+	else if (rte->rtekind == RTE_JOIN)
+	{
+		/* A merged join column names its inputs' columns. */
+		Node *alias = list_nth(rte->joinaliasvars, var->varattno - 1);
+
+		if (alias != NULL)
+			collect_ordering_score(alias, query_stack, context);
+		return;
 	}
 	else if (rte->rtekind == RTE_VALUES)
 	{
@@ -2030,17 +2059,18 @@ collect_ordering_score(
 			subquery->commandType == CMD_SELECT ? subquery->targetList
 												: subquery->returningList,
 			var->varattno);
-	if (tle == NULL || tle->resjunk)
+	/* A self-reference reads rows its base term already scored. */
+	if (tle == NULL || tle->resjunk || list_member_ptr(ctes, tle))
 		return;
 	/* RETURNING scores the modified row, whose fields are not carried. */
 	if (subquery->commandType != CMD_SELECT)
 		reject_unbound_score((Node *)tle->expr, context->oids);
 	/* A recursive CTE's rows come from its work table, not a scan. */
-	context->rows_preserved = preserved && recursive == NULL &&
+	context->rows_preserved = preserved && !recursive &&
 							  (subquery->setOperations != NULL ||
 							   query_preserves_score_rows(subquery));
-	if (recursive != NULL)
-		context->ctes = lcons(recursive, list_copy(ctes));
+	if (recursive)
+		context->ctes = lcons(tle, list_copy(ctes));
 	collect_ordering_score((Node *)tle->expr, substack, context);
 	context->rows_preserved = preserved;
 	context->ctes			= ctes;
@@ -2762,6 +2792,23 @@ bind_partition_score_mutator(Node *node, void *arg)
 			COERCE_EXPLICIT_CALL);
 }
 
+/* The executor projects returningLists, not the bound EXPLAIN copy. */
+static bool
+reject_returning_field_walker(Node *node, void *arg)
+{
+	TpQuery *query;
+
+	if (node == NULL)
+		return false;
+	query = IsA(node, OpExpr) ? extract_tpquery_from_expr(node, arg) : NULL;
+	if (query != NULL &&
+		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
+		 (((OpExpr *)node)->location == TP_RANKED_SCORE_LOCATION &&
+		  score_needs_field_input((OpExpr *)node, arg))))
+		tp_report_cannot_bind_error();
+	return expression_tree_walker(node, reject_returning_field_walker, arg);
+}
+
 static void
 bind_partition_scores_in_plan(Plan *plan, List *rtable, BM25OidCache *oids)
 {
@@ -2773,6 +2820,9 @@ bind_partition_scores_in_plan(Plan *plan, List *rtable, BM25OidCache *oids)
 	if (plan == NULL)
 		return;
 
+	if (IsA(plan, ModifyTable))
+		reject_returning_field_walker(
+				(Node *)((ModifyTable *)plan)->returningLists, oids);
 	plan->targetlist = (List *)
 			bind_partition_score_mutator((Node *)plan->targetlist, &context);
 	plan->qual = (List *)
