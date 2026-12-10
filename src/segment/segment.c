@@ -2339,10 +2339,16 @@ tp_write_segment(
 	uint32		 skip_entries_count;
 	uint32		 skip_entries_capacity;
 
+	/* Test injection: a V4 segment's strings carry no field ID prefix. */
+	uint64 legacy_total_tokens = 0;
+	bool   write_legacy = tp_injected_legacy_segment(&legacy_total_tokens);
+
 	/* Initialize the writer to avoid garbage values */
 	memset(&writer, 0, sizeof(TpSegmentWriter));
 
 	validate_terms(terms, num_terms);
+	if (write_legacy && docmap->field_count != 1)
+		elog(ERROR, "a legacy test segment must have exactly one field");
 
 	/* Initialize writer with incremental page allocation */
 	tp_segment_writer_init(&writer, index);
@@ -2400,6 +2406,8 @@ tp_write_segment(
 	{
 		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 
+		if (write_legacy)
+			entry_size -= sizeof(TpStringEntryV6) - sizeof(TpStringEntry);
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -2425,8 +2433,11 @@ tp_write_segment(
 		uint32	  length	  = terms[i].key.lexeme_len;
 		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
-		tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
-		tp_segment_writer_write(&writer, &padding, sizeof(padding));
+		if (!write_legacy)
+		{
+			tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
+			tp_segment_writer_write(&writer, &padding, sizeof(padding));
+		}
 		tp_segment_writer_write(&writer, &length, sizeof(uint32));
 		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
 		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
@@ -2836,7 +2847,6 @@ tp_write_segment(
 	 */
 	{
 		GenericXLogState *xlog_state;
-		uint64			  legacy_total_tokens;
 
 		header_buf = ReadBuffer(index, header_block);
 		LockBuffer(header_buf, BUFFER_LOCK_EXCLUSIVE);
@@ -2845,7 +2855,7 @@ tp_write_segment(
 		header_page = GenericXLogRegisterBuffer(xlog_state, header_buf, 0);
 
 		existing_header = (TpSegmentHeader *)PageGetContents(header_page);
-		if (tp_injected_legacy_segment(&legacy_total_tokens))
+		if (write_legacy)
 		{
 			TpSegmentHeaderV4 legacy = {
 					.magic				 = header.magic,
