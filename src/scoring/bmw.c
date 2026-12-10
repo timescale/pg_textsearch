@@ -2429,6 +2429,7 @@ score_filtered_bmw(
 	int						   scoring_count   = 0;
 	int						   candidate_count = 0;
 	int						   filter_operands = 0;
+	int						   result_count;
 	uint32					   root;
 	int						   i;
 	uint16					   field_count;
@@ -2634,9 +2635,6 @@ score_filtered_bmw(
 		pfree(doc_freqs);
 	}
 
-	if (term_count == 0 && filter_set.count == 0)
-		return 0;
-
 	tp_topk_init(&heap, max_results, CurrentMemoryContext);
 
 	/* Memtable postings: no skip index, so every posting is visited. */
@@ -2758,9 +2756,16 @@ score_filtered_bmw(
 	/*
 	 * No deferred CTIDs to resolve: every entry was inserted with its
 	 * heap-tuple CTID already known, which is what makes the
-	 * (score DESC, CTID ASC) ordering exact across sources.
+	 * (score DESC, CTID ASC) ordering exact across sources.  The caller's
+	 * context can outlive many rescans, so release this pass's scratch.
 	 */
-	return tp_topk_extract(&heap, result_ctids, result_scores);
+	result_count = tp_topk_extract(&heap, result_ctids, result_scores);
+	tp_topk_free(&heap);
+	pfree(states);
+	pfree(all_terms);
+	pfree(scoring_terms);
+	pfree(candidate_terms);
+	return result_count;
 }
 
 int
