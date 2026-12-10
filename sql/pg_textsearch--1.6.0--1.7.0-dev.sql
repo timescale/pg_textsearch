@@ -26,13 +26,6 @@ CREATE FUNCTION @extschema@.bm25_get_current_score(internal) RETURNS float8
 -- ALTER EXTENSION ... UPDATE could not create a multi-field bm25
 -- index at all.  The install script registers the same support
 -- function inside CREATE OPERATOR CLASS.
---
--- The internal bm25_test_* scaffolds that the install script also
--- declares are deliberately left out: they are REVOKEd from PUBLIC,
--- documented as unsupported, and only ever called by tests, which
--- always run against a freshly created extension at
--- default_version.  Adding them here would place an explicitly
--- unstable surface under the upgrade contract.
 CREATE FUNCTION @extschema@.tp_opclass_options(internal)
 RETURNS void
 AS 'MODULE_PATHNAME', 'tp_opclass_options'
@@ -95,3 +88,59 @@ CREATE FUNCTION @extschema@.bm25_textarray_bm25query_score(
 RETURNS float8
 AS 'MODULE_PATHNAME', 'bm25_textarray_bm25query_score'
 LANGUAGE C STABLE PARALLEL UNSAFE COST 1000;
+
+-- INTERNAL-ONLY test scaffolds, declared and revoked exactly as in the
+-- install script so an upgraded catalog matches a fresh one, as
+-- test/scripts/upgrade_verify.sh checks.  Not a supported API.
+CREATE FUNCTION @extschema@.bm25_test_force_legacy_dense_v9(
+    index_name text)
+    RETURNS integer
+    AS 'MODULE_PATHNAME', 'tp_test_force_legacy_dense_v9'
+    LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION @extschema@.bm25_test_metapage_fields(
+    index_name text,
+    OUT version integer,
+    OUT field_count integer,
+    OUT legacy_dense boolean,
+    OUT field_id integer,
+    OUT input_type text,
+    OUT text_config text,
+    OUT populated_docs bigint,
+    OUT total_tokens bigint)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_metapage_fields'
+    LANGUAGE C STRICT STABLE;
+
+CREATE FUNCTION @extschema@.bm25_test_score_fields(
+    index_name text,
+    clauses text,
+    max_results integer DEFAULT 100,
+    OUT rank integer,
+    OUT doc_ctid tid,
+    OUT score double precision)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_score_fields'
+    LANGUAGE C STRICT VOLATILE;
+
+CREATE FUNCTION @extschema@.bm25_test_score_fields_bmw(
+    index_name text,
+    clauses text,
+    max_results integer DEFAULT 100,
+    filters text DEFAULT '',
+    OUT rank integer,
+    OUT doc_ctid tid,
+    OUT score double precision)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_score_fields_bmw'
+    LANGUAGE C STRICT VOLATILE;
+
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_force_legacy_dense_v9(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_metapage_fields(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_score_fields(text, text, integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_score_fields_bmw(text, text, integer, text)
+    FROM PUBLIC;

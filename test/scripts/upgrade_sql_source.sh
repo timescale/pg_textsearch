@@ -25,16 +25,14 @@
 # removed, so a commented-out registration cannot satisfy any check.
 # canon_self_check proves that on a sample before anything uses it.
 #
-# Internal test scaffolds (`bm25_test_*`) are deliberately NOT required
-# in the upgrade script. They are REVOKEd from PUBLIC, documented as
-# unsupported, and only ever called by tests, which always run against
-# a freshly created extension at default_version. Most of the
-# repository's test-only C functions go further and are declared ad hoc
-# inside the test SQL file itself (see `bm25_test_segment_format`,
+# Internal test scaffolds (`bm25_test_*`) are not checked here. The
+# upgrade script declares the install script's ones only so an upgraded
+# catalog matches a fresh one, which test/scripts/upgrade_verify.sh
+# diffs; they remain REVOKEd from PUBLIC and unsupported. Most of the
+# repository's test-only C functions are instead declared ad hoc inside
+# the test SQL file itself (see `bm25_test_segment_format`,
 # `bm25_test_compaction` and `bm25_test_metapage_corruption` in
-# test/sql/segment_integrity.sql), then dropped again. Adding them to
-# an upgrade script would put an unsupported surface under the upgrade
-# contract for no user benefit.
+# test/sql/segment_integrity.sql), then dropped again.
 
 set -euo pipefail
 
