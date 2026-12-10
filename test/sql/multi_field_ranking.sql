@@ -1373,90 +1373,22 @@ SELECT bm25_query(
     bm25_field(3, 'running', 1.0)
 );
 
-SELECT 'public-weight-0 ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 0.0), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 0.0), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:0:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:0:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
-SELECT 'public-weight-half ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 0.5), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 0.5), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:0.5:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:0.5:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
-SELECT 'public-weight-one ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 1.0), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 1.0), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:1:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:1:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
-SELECT 'public-weight-three ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
+\set label public-weight-0
+\set weight 0.0
+\set oracle '0:0:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
+\set label public-weight-half
+\set weight 0.5
+\set oracle '0:0.5:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
+\set label public-weight-one
+\set weight 1.0
+\set oracle '0:1:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
+\set label public-weight-three
+\set weight 3.0
+\set oracle '0:3:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
 
 -- Typed (v3) queries bind to the named index's field ordering, so an
 -- ordered scan must be anchored by the ORDER BY left operand to that index's
@@ -1589,27 +1521,10 @@ WHERE id IN (5, 6);
 
 SELECT 'public-spilled ' ||
        (bm25_spill_index('multi_field_rank_idx') > 0)::text;
-SELECT 'public-spilled-weight-three ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
+\set label public-spilled-weight-three
+\set weight 3.0
+\set oracle '0:3:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
 
 -- Planner subplan traversal: an index-backed multi-clause v3 ranking
 -- nested in a MATERIALIZED CTE lives in the plan's subplan list, not the main
@@ -1651,27 +1566,10 @@ SELECT 'public-merge-forced ' ||
        (bm25_force_merge('multi_field_rank_idx')::text = '')::text;
 SELECT 'public-merge-levels-after ' ||
        bm25_level_counts('multi_field_rank_idx'::regclass)::text;
-SELECT 'public-merged-weight-three ' || (
-    WITH public_rank AS (
-        SELECT id, ROUND(score::numeric, 12) AS score,
-               row_number() OVER (ORDER BY score, ctid) AS rank
-        FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0)) AS score
-            FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', 3.0), bm25_field(2, 'ERR-1042', 1.0))
-            LIMIT 20
-        ) ranked
-    )
-    SELECT (SELECT count(*) FROM public_rank) > 0 AND NOT EXISTS (
-        (SELECT * FROM public_rank
-         EXCEPT ALL SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042'))
-        UNION ALL
-        (SELECT * FROM oracle_field_rank('0:3:run;1:1:err -1042')
-         EXCEPT ALL SELECT * FROM public_rank)
-    )
-)::text;
+\set label public-merged-weight-three
+\set weight 3.0
+\set oracle '0:3:run;1:1:err -1042'
+\i test/sql/multi_field_rank_check.sql
 
 RESET enable_seqscan;
 DROP FUNCTION oracle_field_rank(text);
