@@ -2,6 +2,7 @@
 
 #include <access/genam.h>
 #include <access/generic_xlog.h>
+#include <catalog/namespace.h>
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <miscadmin.h>
@@ -304,24 +305,30 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 PG_FUNCTION_INFO_V1(pg_textsearch_test_query_truncate);
 
 /*
- * Print a bm25query truncated to `size` bytes.  The copy ends where a
- * PROT_NONE page begins, so a read past the datum faults instead of
- * silently seeing neighbouring memory.  Keeping int32 alignment leaves
- * at most three readable slack bytes.
+ * Give a bm25query truncated to `size` bytes to its output function or,
+ * with a third argument, to that function together with the intact value.
+ * The copy ends where a PROT_NONE page begins, so a read past the datum
+ * faults instead of silently seeing neighbouring memory.  Keeping int32
+ * alignment leaves at most three readable slack bytes.
  */
 Datum
 pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
 {
-	struct varlena *query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
-	int32			size  = PG_GETARG_INT32(1);
-	Size			page  = (Size)sysconf(_SC_PAGESIZE);
+	Oid				type = get_fn_expr_argtype(fcinfo->flinfo, 0);
+	int32			size = PG_GETARG_INT32(1);
+	Size			page = (Size)sysconf(_SC_PAGESIZE);
+	struct varlena *query;
 	char		   *map;
 	struct varlena *copy;
-	char		   *out = NULL;
+	const char	   *out = NULL;
 	Oid				output;
 	bool			is_varlena;
 
-	if (size < VARHDRSZ || size >= (int32)VARSIZE(query))
+	if (type != TypenameGetTypid("bm25query"))
+		elog(ERROR, "expected a bm25query argument");
+	query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	if (size < VARHDRSZ || size >= (int32)VARSIZE(query) ||
+		TYPEALIGN(sizeof(int32), size) > page)
 		elog(ERROR, "invalid test query truncation size");
 	map =
 			mmap(NULL,
@@ -340,11 +347,20 @@ pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
 	copy = (struct varlena *)(map + page - TYPEALIGN(sizeof(int32), size));
 	memcpy(copy, query, size);
 	SET_VARSIZE(copy, size);
-	getTypeOutputInfo(
-			get_fn_expr_argtype(fcinfo->flinfo, 0), &output, &is_varlena);
 	PG_TRY();
 	{
-		out = OidOutputFunctionCall(output, PointerGetDatum(copy));
+		if (PG_NARGS() > 2)
+			out = DatumGetBool(OidFunctionCall2(
+						  PG_GETARG_OID(2),
+						  PointerGetDatum(copy),
+						  PointerGetDatum(query)))
+						? "true"
+						: "false";
+		else
+		{
+			getTypeOutputInfo(type, &output, &is_varlena);
+			out = OidOutputFunctionCall(output, PointerGetDatum(copy));
+		}
 	}
 	PG_FINALLY();
 	{

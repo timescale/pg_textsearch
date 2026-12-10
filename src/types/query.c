@@ -2421,17 +2421,15 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 Datum
 tpquery_eq(PG_FUNCTION_ARGS)
 {
-	TpQuery *a = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
-	TpQuery *b = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
+	TpQuery *a	   = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	TpQuery *b	   = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
+	bool	 typed = tpquery_validated_is_v3(a);
 
-	/* Compare index OIDs */
-	if (a->index_oid != b->index_oid)
+	/* Validate both values before reading either header's fields. */
+	if (tpquery_validated_is_v3(b) != typed || a->index_oid != b->index_oid)
 		PG_RETURN_BOOL(false);
 
-	if (tpquery_is_multifield(a) != tpquery_is_multifield(b))
-		PG_RETURN_BOOL(false);
-
-	if (!tpquery_is_multifield(a))
+	if (!typed)
 	{
 		char *query_text_a = get_tpquery_text(a);
 		char *query_text_b = get_tpquery_text(b);

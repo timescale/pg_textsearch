@@ -43,6 +43,12 @@ RETURNS text
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_query_truncate'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_query_truncate(
+    query anyelement, size integer, fn regprocedure)
+RETURNS text
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_query_truncate'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_attach_legacy_segment(total_tokens bigint)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_legacy_segment'
