@@ -1756,6 +1756,70 @@ SELECT (SELECT avg(content <@> to_bm25query('alpha', 'mf_scope_parts_idx'))
 (1 row)
 
 DROP TABLE mf_scope_parts, mf_scope_parts_alone;
+-- ORDER BY an output score ranks that column in every contributing leaf.
+\set mf_score 'title <@> bm25_query(''mf_rank_fallback_idx'', bm25_field(2, ''running'', 2.0))'
+\set mf_rows 'SELECT id, ' :mf_score ' AS s FROM mf_rank_fallback'
+\set mf_left :mf_rows ' WHERE id <= 2'
+\set mf_right :mf_rows ' WHERE id > 2'
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT jsonb_agg(r) AS mf_bound FROM (:mf_rows ORDER BY s, id) r \gset
+RESET enable_indexscan;
+SET enable_seqscan = off;
+SELECT :'mf_bound'::jsonb @> '[{"id":4,"s":0}]' AS null_body_zero;
+ null_body_zero 
+----------------
+ t
+(1 row)
+
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS union_bound
+FROM (:mf_left UNION :mf_right ORDER BY s, id) r;
+ union_bound 
+-------------
+ t
+(1 row)
+
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS intersect_bound
+FROM (:mf_rows INTERSECT :mf_rows ORDER BY s, id) r;
+ intersect_bound 
+-----------------
+ t
+(1 row)
+
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS nested_from_bound
+FROM (SELECT * FROM ((:mf_left UNION :mf_right) INTERSECT :mf_rows) u
+      ORDER BY s, id) r;
+ nested_from_bound 
+-------------------
+ t
+(1 row)
+
+WITH u AS MATERIALIZED (:mf_left UNION :mf_right)
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS cte_bound
+FROM (SELECT * FROM u ORDER BY s, id) r;
+ cte_bound 
+-----------
+ t
+(1 row)
+
+-- The bigint leaf prevents UNION ALL flattening.
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS union_all_bound
+FROM (:mf_left UNION ALL
+      SELECT id::bigint, :mf_score FROM mf_rank_fallback WHERE id > 2
+      ORDER BY s, id) r;
+ union_all_bound 
+-----------------
+ t
+(1 row)
+
+-- A flattened UNION ALL ranks every appended leaf the same way.
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS flat_union_all_bound
+FROM (:mf_left UNION ALL :mf_right ORDER BY s, id) r;
+ flat_union_all_bound 
+----------------------
+ t
+(1 row)
+
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);

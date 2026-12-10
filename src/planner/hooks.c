@@ -1924,6 +1924,38 @@ collect_ordering_score(
 		var->varno > list_length(query->rtable))
 		return;
 
+	if (query->setOperations != NULL)
+	{
+		/* The column's Var names the leftmost leaf; every leaf defines it. */
+		List *pending = list_make1(query->setOperations);
+
+		while (pending != NIL)
+		{
+			Node *node = linitial(pending);
+
+			pending = list_delete_first(pending);
+			if (IsA(node, SetOperationStmt))
+			{
+				SetOperationStmt *setop = (SetOperationStmt *)node;
+
+				pending = lappend(lappend(pending, setop->larg), setop->rarg);
+				continue;
+			}
+			rte = rt_fetch(
+					castNode(RangeTblRef, node)->rtindex, query->rtable);
+			subquery = rte->subquery;
+			tle		 = get_tle_by_resno(subquery->targetList, var->varattno);
+			if (tle != NULL && !tle->resjunk &&
+				(subquery->setOperations != NULL ||
+				 query_preserves_score_rows(subquery)))
+				collect_ordering_score(
+						(Node *)tle->expr,
+						lcons(subquery, list_copy(query_stack)),
+						context);
+		}
+		return;
+	}
+
 	rte = rt_fetch(var->varno, query->rtable);
 #if PG_VERSION_NUM >= 180000
 	/* A grouped target names its expression through the query's group RTE. */
@@ -1964,7 +1996,8 @@ collect_ordering_score(
 			break;
 		}
 	}
-	if (subquery == NULL || !query_preserves_score_rows(subquery))
+	if (subquery == NULL || (subquery->setOperations == NULL &&
+							 !query_preserves_score_rows(subquery)))
 		return;
 
 	tle = get_tle_by_resno(subquery->targetList, var->varattno);
