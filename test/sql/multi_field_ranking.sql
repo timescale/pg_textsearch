@@ -2718,10 +2718,48 @@ SET enable_seqscan=off;
 SET client_min_messages=warning;
 SELECT length(pad) AS pad, mfw_check(pad)
 FROM (SELECT repeat('p', n) AS pad FROM generate_series(0,7) n) s;
-RESET client_min_messages;
-RESET enable_seqscan;
 DROP FUNCTION mfw_check(text);
 DROP TABLE IF EXISTS mfw_docs;
+-- A zero-weight clause walks its own postings for score-zero candidates
+-- and resolves their CTIDs mid-walk, so that walk must not keep its
+-- block's buffer lock either (PG19 asserts against relocking).  'rare'
+-- hits rank first, CTID breaks their ties, and zero-score 'needle'
+-- candidates fill the remaining slots in CTID order.
+CREATE FUNCTION mfz_check(pad text) RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE
+    r record;
+    used bool := false;
+    ids text := '';
+BEGIN
+    DROP TABLE IF EXISTS mfz_docs;
+    CREATE TABLE mfz_docs(id int, body text);
+    CREATE INDEX mfz_idx ON mfz_docs USING bm25(body)
+    WITH(text_config='simple');
+    INSERT INTO mfz_docs SELECT g,
+        CASE WHEN g % 3 = 0 THEN 'needle ' ELSE '' END || pad || 'hay' ||
+        CASE WHEN g % 50 = 0 THEN ' rare' ELSE '' END
+    FROM generate_series(1,300) g;
+    PERFORM bm25_spill_index('mfz_idx');
+    FOR r IN EXPLAIN (COSTS OFF) SELECT id FROM mfz_docs
+        ORDER BY body <@> bm25_query('mfz_idx', bm25_field(1,'rare'),
+            bm25_field(1,'needle',0)) LIMIT 10
+    LOOP
+        used := used OR r."QUERY PLAN" LIKE '%Index Scan using mfz_idx%';
+    END LOOP;
+    FOR r IN SELECT id FROM mfz_docs
+        ORDER BY body <@> bm25_query('mfz_idx', bm25_field(1,'rare'),
+            bm25_field(1,'needle',0)) LIMIT 10
+    LOOP
+        ids := ids || r.id || ' ';
+    END LOOP;
+    RETURN format('index=%s ids=%s', used, rtrim(ids));
+END $f$;
+SELECT length(pad) AS pad, mfz_check(pad)
+FROM (SELECT repeat('p', n) AS pad FROM generate_series(0,7) n) s;
+DROP FUNCTION mfz_check(text);
+DROP TABLE mfz_docs;
+RESET client_min_messages;
+RESET enable_seqscan;
 RESET pg_textsearch.compress_segments;
 -- Ranking contract matrix.  Every query value source, field, key column
 -- type and plan shape either returns the constant index scan's scores and

@@ -2206,6 +2206,8 @@ fill_segment_zero_candidates(
 		if (!tp_segment_posting_iterator_init_field(
 					&iter, reader, ts->field_id, ts->term))
 			continue;
+		/* The lookups below read pages; hold no block lock. */
+		iter.force_copy = true;
 
 		while (tp_segment_posting_iterator_next(&iter, &posting))
 		{
