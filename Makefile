@@ -95,6 +95,11 @@ PG_CPPFLAGS = -I$(srcdir)/src -g -O2 -Wall -Wextra -Wunused-function -Wunused-va
 #  -Wpacked-not-aligned: intentionally packed on-disk structs
 PG_CPPFLAGS += -Wno-unknown-warning-option -Wno-clobbered -Wno-packed-not-aligned
 
+# Index scans and heap plans must score a document identically, so the
+# compiler may not fuse multiply-adds (x86-64-v3 and arm64 targets would)
+# differently in each path.
+PG_CPPFLAGS += -ffp-contract=off
+
 # Uncomment the following line to enable debug index dumps
 # PG_CPPFLAGS += -DDEBUG_DUMP_INDEX
 
