@@ -88,8 +88,6 @@ typedef struct TpPreparedSpill
 	uint64			 len_delta;
 	BlockNumber		 root;
 	bool			 published;
-	uint16			 field_count;
-	TpFieldStats	 field_stats[INDEX_MAX_KEYS];
 } TpPreparedSpill;
 
 void
@@ -261,15 +259,6 @@ tp_prepare_spill(
 			&spill->terms,
 			&spill->num_terms,
 			&spill->docmap);
-	spill->field_count = spill->source->field_count;
-	for (TpFieldId field_id = 0; field_id < spill->field_count; field_id++)
-	{
-		const TpFieldStats *stats =
-				tp_source_get_field_stats(spill->source, field_id);
-
-		Assert(stats != NULL);
-		spill->field_stats[field_id] = *stats;
-	}
 
 	return true;
 }
@@ -320,8 +309,8 @@ tp_publish_prepared_spill(
 				spill->root,
 				spill->docs_delta,
 				spill->len_delta,
-				spill->field_count,
-				spill->field_stats,
+				spill->source->field_count,
+				spill->source->field_stats,
 				segment_capacity,
 				&spill->published);
 
