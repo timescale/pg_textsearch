@@ -764,6 +764,8 @@ tp_score_documents_exhaustive(
 				if (!tp_segment_posting_iterator_init_field(
 							&iter, reader, qterm->field_id, qterm->term))
 					continue;
+				/* The lookups below read pages; hold no block lock. */
+				iter.force_copy = true;
 
 				while (tp_segment_posting_iterator_next(&iter, &posting))
 				{
