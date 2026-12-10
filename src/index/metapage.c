@@ -24,7 +24,11 @@
  * Initialize Tapir index metapage
  */
 void
-tp_init_metapage(Page page, Oid text_config_oid)
+tp_init_metapage(
+		Page			page,
+		Oid				text_config_oid,
+		const NameData *text_config_schema,
+		const NameData *text_config_name)
 {
 	TpIndexMetaPage metap;
 	PageHeader		phdr;
@@ -39,6 +43,8 @@ tp_init_metapage(Page page, Oid text_config_oid)
 	metap->magic			   = TP_METAPAGE_MAGIC;
 	metap->version			   = TP_METAPAGE_VERSION;
 	metap->text_config_oid	   = text_config_oid;
+	metap->text_config_schema  = *text_config_schema;
+	metap->text_config_name	   = *text_config_name;
 	metap->total_docs		   = 0;
 	metap->_unused_total_terms = 0;
 	metap->total_len		   = 0;

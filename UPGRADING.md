@@ -72,13 +72,13 @@ update the index’s header without rebuilding its contents.
 versions each listed reader accepts. A Yes does not establish complete
 query results; the version notes explain the rebuild cases.
 
-| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.0 |
-|----------|---------------------|--------|-----------------|-----------------|
-| <=5 | v0.5.0 or earlier | No | No | No |
-| 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes |
-| 7 | v1.3.0 | Yes | Yes | Yes |
-| 8 | v1.3.1–v1.4.0 | No | Yes | Yes |
-| 9 | v1.5.0–v1.6.0 | No | No | Yes |
+| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.0 | v1.7.x |
+|----------|---------------------|--------|-----------------|-----------------|--------|
+| <=5 | v0.5.0 or earlier | No | No | No | No |
+| 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes | Yes |
+| 7 | v1.3.0 | Yes | Yes | Yes | Yes |
+| 8 | v1.3.1–v1.4.0 | No | Yes | Yes | Yes |
+| 9 | v1.5.0–v1.6.0 | No | No | Yes | Yes |
 
 The build column refers to the binary used for the last full build or
 rebuild. The header may have advanced since then. Extend this table as
@@ -157,3 +157,45 @@ and updating the extension SQL does not repair their contents.
 After restarting with the new library, run
 `ALTER EXTENSION pg_textsearch UPDATE TO '1.6.0';` in each database to install
 the partition-aware scoring functions for `text` and `text[]`.
+
+### v1.7.0: text search configuration OIDs after `pg_upgrade`
+
+Indexes built with v1.7.0 or later retain the schema-qualified name of their
+text search configuration. After `pg_upgrade`, they resolve that name instead
+of trusting a built-in configuration OID that PostgreSQL may have reassigned.
+These indexes do not need REINDEX solely because PostgreSQL was upgraded.
+
+Indexes built before v1.7.0 must be REINDEXed after `pg_upgrade` and before
+allowing writes, except indexes using the built-in `simple` configuration.
+Until rebuilt, queries and inserts fail with a REINDEX hint rather than
+silently using a different configuration. VACUUM also fails if it needs to
+rebuild a pre-V5 segment in an affected index.
+
+Find older indexes with:
+
+```sql
+SELECT bm25_summarize_index('public.docs_bm25');
+```
+
+The output includes `text_config: legacy (oid N)` for an index built before
+v1.7.0. Rebuilding every BM25 index that existed before the extension upgrade
+is also safe.
+
+For custom configurations, use a schema-qualified `text_config`. During
+`pg_upgrade`, PostgreSQL restores `CREATE INDEX` with an empty `search_path`,
+so an unqualified custom configuration name cannot be resolved. If a custom
+configuration or its schema was renamed, update the reloption and REINDEX
+before `pg_upgrade`. After the database upgrade, indexes with a saved
+configuration name resolve by that name until they are next rebuilt.
+
+The metapage version does not change. Primary and standby binaries can be
+upgraded in either order, and rolling back to v1.6.x or older on the same
+cluster is safe. Rolling back after `pg_upgrade` is not supported.
+
+REINDEX to avoid the remaining identity edge cases: recreating a configuration
+under the same name rebinds a named index; changing or resetting
+`text_config` does not update an existing index; an older index whose
+reloption was changed without REINDEX may still match the remapped OID;
+PostgreSQL major versions may change stemming behavior; and OID wraparound
+could make a stale custom OID appear valid again. A legacy built-in index
+whose `text_config` was changed or reset now fails until it is rebuilt.

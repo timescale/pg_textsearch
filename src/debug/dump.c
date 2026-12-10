@@ -213,6 +213,18 @@ tp_summarize_index_to_output(const char *index_name, DumpOutput *out)
 	}
 	snapshot = tp_segment_graph_snapshot_create(index_rel);
 	metap	 = &snapshot->metapage;
+	if (metap->text_config_name.data[0] != '\0')
+		dump_printf(
+				out,
+				"text_config: %.*s.%.*s (oid %u)\n",
+				NAMEDATALEN,
+				NameStr(metap->text_config_schema),
+				NAMEDATALEN,
+				NameStr(metap->text_config_name),
+				metap->text_config_oid);
+	else
+		dump_printf(
+				out, "text_config: legacy (oid %u)\n", metap->text_config_oid);
 	/*
 	 * Corpus statistics.
 	 *

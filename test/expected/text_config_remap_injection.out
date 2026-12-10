@@ -1,0 +1,266 @@
+\pset format unaligned
+\set VERBOSITY terse
+SET client_min_messages = warning;
+CREATE EXTENSION pg_textsearch;
+CREATE EXTENSION injection_points;
+CREATE EXTENSION pg_textsearch_test;
+SET enable_seqscan = off;
+SET default_text_search_config = 'pg_catalog.english';
+CREATE FUNCTION pg_temp.plan_uses_index(query text, index_name text)
+RETURNS boolean
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    plan jsonb;
+BEGIN
+    EXECUTE 'EXPLAIN (FORMAT JSON, COSTS OFF) ' || query INTO plan;
+    RETURN jsonb_path_exists(
+        plan, '$.** ? (@."Index Name" == $idx)',
+        jsonb_build_object('idx', index_name));
+END
+$$;
+-- A named index rebinds by name when its built-in OID changes.
+CREATE TEMP TABLE remap_named (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_named_idx ON remap_named USING bm25(content)
+    WITH (text_config = 'english', compaction = 'off');
+INSERT INTO remap_named (content) VALUES ('running fox'), ('walking dog');
+SELECT id FROM remap_named
+ORDER BY content <@> to_bm25query('run', 'remap_named_idx') LIMIT 1;
+id
+1
+(1 row)
+SELECT pg_textsearch_test_set_text_config(
+    'remap_named_idx', 'basque', false);
+pg_textsearch_test_set_text_config
+
+(1 row)
+SELECT id FROM remap_named
+ORDER BY content <@> to_bm25query('run', 'remap_named_idx') LIMIT 1;
+id
+1
+(1 row)
+INSERT INTO remap_named (content) VALUES ('running bird');
+SELECT id FROM (
+    SELECT id FROM remap_named
+    ORDER BY content <@> to_bm25query('run', 'remap_named_idx') LIMIT 10
+) s ORDER BY id;
+id
+1
+3
+(2 rows)
+SELECT bm25_force_merge('remap_named_idx');
+bm25_force_merge
+
+(1 row)
+SELECT id FROM (
+    SELECT id FROM remap_named
+    ORDER BY content <@> to_bm25query('run', 'remap_named_idx') LIMIT 10
+) s ORDER BY id;
+id
+1
+3
+(2 rows)
+DROP TABLE remap_named;
+-- A legacy built-in OID is accepted only when its reloption still matches.
+CREATE TEMP TABLE remap_legacy_match (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_legacy_match_idx ON remap_legacy_match USING bm25(content)
+    WITH (text_config = 'English');
+INSERT INTO remap_legacy_match (content) VALUES ('running fox');
+SELECT pg_textsearch_test_set_text_config(
+    'remap_legacy_match_idx', 'English', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+SELECT id FROM remap_legacy_match
+ORDER BY content <@> to_bm25query('run', 'remap_legacy_match_idx') LIMIT 1;
+id
+1
+(1 row)
+DROP TABLE remap_legacy_match;
+-- A mismatched legacy built-in OID fails for ranked scans and writes.
+CREATE TEMP TABLE remap_legacy_mismatch (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_legacy_mismatch_idx
+    ON remap_legacy_mismatch USING bm25(content)
+    WITH (text_config = 'english');
+INSERT INTO remap_legacy_mismatch (content) VALUES ('running fox');
+SELECT pg_temp.plan_uses_index(
+    $$SELECT id FROM remap_legacy_mismatch
+      WHERE content @@ to_tsquery('english', 'run')$$,
+    'remap_legacy_mismatch_idx') AS uses_index_before_remap;
+uses_index_before_remap
+t
+(1 row)
+SELECT pg_textsearch_test_set_text_config(
+    'remap_legacy_mismatch_idx', 'basque', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+\set VERBOSITY default
+SELECT id FROM remap_legacy_mismatch
+ORDER BY content <@> to_bm25query('run', 'remap_legacy_mismatch_idx')
+LIMIT 1;
+ERROR:  index "remap_legacy_mismatch_idx" was built with a text search configuration that no longer matches its text_config setting
+DETAIL:  Indexes built before pg_textsearch 1.7.0 must be rebuilt after pg_upgrade.
+HINT:  REINDEX INDEX remap_legacy_mismatch_idx
+INSERT INTO remap_legacy_mismatch (content) VALUES ('running bird');
+ERROR:  index "remap_legacy_mismatch_idx" was built with a text search configuration that no longer matches its text_config setting
+DETAIL:  Indexes built before pg_textsearch 1.7.0 must be rebuilt after pg_upgrade.
+HINT:  REINDEX INDEX remap_legacy_mismatch_idx
+\set VERBOSITY terse
+SELECT pg_temp.plan_uses_index(
+    $$SELECT id FROM remap_legacy_mismatch
+      WHERE content @@ to_tsquery('english', 'run')$$,
+    'remap_legacy_mismatch_idx') AS uses_index_after_remap;
+uses_index_after_remap
+f
+(1 row)
+SELECT count(*) FROM remap_legacy_mismatch
+WHERE content @@ to_tsquery('english', 'run');
+count
+1
+(1 row)
+DROP TABLE remap_legacy_mismatch;
+-- RESET removes the reloption needed to validate a legacy built-in OID.
+CREATE TEMP TABLE remap_legacy_reset (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_legacy_reset_idx ON remap_legacy_reset USING bm25(content)
+    WITH (text_config = 'english');
+INSERT INTO remap_legacy_reset (content) VALUES ('running fox');
+SELECT pg_textsearch_test_set_text_config(
+    'remap_legacy_reset_idx', 'english', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+ALTER INDEX remap_legacy_reset_idx RESET (text_config);
+\set VERBOSITY default
+SELECT id FROM remap_legacy_reset
+ORDER BY content <@> to_bm25query('run', 'remap_legacy_reset_idx')
+LIMIT 1;
+ERROR:  index "remap_legacy_reset_idx" was built with a text search configuration that no longer matches its text_config setting
+DETAIL:  Indexes built before pg_textsearch 1.7.0 must be rebuilt after pg_upgrade.
+HINT:  REINDEX INDEX remap_legacy_reset_idx
+\set VERBOSITY terse
+ALTER INDEX remap_legacy_reset_idx SET (text_config = 'english');
+REINDEX INDEX remap_legacy_reset_idx;
+SELECT id FROM remap_legacy_reset
+ORDER BY content <@> to_bm25query('run', 'remap_legacy_reset_idx')
+LIMIT 1;
+id
+1
+(1 row)
+DROP TABLE remap_legacy_reset;
+-- Named indexes also resolve their config during a pre-V5 VACUUM rebuild.
+CREATE TEMP TABLE remap_vacuum_named (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_vacuum_named_idx ON remap_vacuum_named USING bm25(content)
+    WITH (text_config = 'english', compaction = 'off');
+INSERT INTO remap_vacuum_named (content)
+VALUES ('running fox'), ('walking dog');
+SELECT pg_textsearch_test_attach_legacy_segment(1);
+pg_textsearch_test_attach_legacy_segment
+
+(1 row)
+SELECT bm25_spill_index('remap_vacuum_named_idx') > 0;
+?column?
+t
+(1 row)
+SELECT injection_points_detach('pg-textsearch-legacy-segment');
+injection_points_detach
+
+(1 row)
+SELECT pg_textsearch_test_set_text_config(
+    'remap_vacuum_named_idx', 'basque', false);
+pg_textsearch_test_set_text_config
+
+(1 row)
+DELETE FROM remap_vacuum_named WHERE id = 1;
+VACUUM remap_vacuum_named;
+SELECT id FROM remap_vacuum_named
+ORDER BY content <@> to_bm25query('walk', 'remap_vacuum_named_idx')
+LIMIT 1;
+id
+2
+(1 row)
+DROP TABLE remap_vacuum_named;
+-- A mismatched legacy OID makes VACUUM's pre-V5 rebuild fail closed.
+CREATE TEMP TABLE remap_vacuum (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_vacuum_idx ON remap_vacuum USING bm25(content)
+    WITH (text_config = 'english', compaction = 'off');
+INSERT INTO remap_vacuum (content) VALUES ('running fox'), ('walking dog');
+SELECT pg_textsearch_test_attach_legacy_segment(1);
+pg_textsearch_test_attach_legacy_segment
+
+(1 row)
+SELECT bm25_spill_index('remap_vacuum_idx') > 0;
+?column?
+t
+(1 row)
+SELECT injection_points_detach('pg-textsearch-legacy-segment');
+injection_points_detach
+
+(1 row)
+SELECT pg_textsearch_test_set_text_config('remap_vacuum_idx', 'basque', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+DELETE FROM remap_vacuum WHERE id = 1;
+\set VERBOSITY default
+\set SHOW_CONTEXT never
+VACUUM remap_vacuum;
+ERROR:  index "remap_vacuum_idx" was built with a text search configuration that no longer matches its text_config setting
+DETAIL:  Indexes built before pg_textsearch 1.7.0 must be rebuilt after pg_upgrade.
+HINT:  REINDEX INDEX remap_vacuum_idx
+\set SHOW_CONTEXT errors
+\set VERBOSITY terse
+DROP TABLE remap_vacuum;
+-- Legacy custom OIDs survive reloption changes while the config exists.
+CREATE SCHEMA remap_config;
+CREATE TEXT SEARCH CONFIGURATION remap_config.english_cfg
+    (COPY = pg_catalog.english);
+CREATE TEMP TABLE remap_custom (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_custom_idx ON remap_custom USING bm25(content)
+    WITH (text_config = 'remap_config.english_cfg');
+INSERT INTO remap_custom (content) VALUES ('running fox');
+SELECT pg_textsearch_test_set_text_config(
+    'remap_custom_idx', 'remap_config.english_cfg', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+ALTER INDEX remap_custom_idx SET (text_config = 'simple');
+SELECT id FROM remap_custom
+ORDER BY content <@> to_bm25query('running', 'remap_custom_idx') LIMIT 1;
+id
+1
+(1 row)
+DROP TABLE remap_custom;
+-- A dropped custom config on a legacy index cannot be resolved.
+CREATE TEMP TABLE remap_custom_dropped (id serial PRIMARY KEY, content text);
+CREATE INDEX remap_custom_dropped_idx
+    ON remap_custom_dropped USING bm25(content)
+    WITH (text_config = 'remap_config.english_cfg');
+INSERT INTO remap_custom_dropped (content) VALUES ('running fox');
+SELECT pg_textsearch_test_set_text_config(
+    'remap_custom_dropped_idx', 'remap_config.english_cfg', true);
+pg_textsearch_test_set_text_config
+
+(1 row)
+DROP TEXT SEARCH CONFIGURATION remap_config.english_cfg;
+\set VERBOSITY default
+SELECT id FROM remap_custom_dropped
+ORDER BY content <@> to_bm25query('run', 'remap_custom_dropped_idx')
+LIMIT 1;
+ERROR:  index "remap_custom_dropped_idx" was built with a text search configuration that no longer matches its text_config setting
+DETAIL:  Indexes built before pg_textsearch 1.7.0 must be rebuilt after pg_upgrade.
+HINT:  REINDEX INDEX remap_custom_dropped_idx
+\set VERBOSITY terse
+ALTER INDEX remap_custom_dropped_idx SET (text_config = 'english');
+REINDEX INDEX remap_custom_dropped_idx;
+SELECT id FROM remap_custom_dropped
+ORDER BY content <@> to_bm25query('run', 'remap_custom_dropped_idx')
+LIMIT 1;
+id
+1
+(1 row)
+DROP TABLE remap_custom_dropped;
+DROP SCHEMA remap_config;
+DROP EXTENSION pg_textsearch_test;
+DROP EXTENSION injection_points;
+DROP EXTENSION pg_textsearch CASCADE;
