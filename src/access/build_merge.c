@@ -217,14 +217,10 @@ tp_write_parallel_build_merge(
 								"exceeds source document count")));
 			if (pg_add_u64_overflow(
 						field_tokens, stats.total_tokens, &field_tokens) ||
-				pg_add_u64_overflow(
-						field_stats[field_id].total_tokens,
-						stats.total_tokens,
-						&field_stats[field_id].total_tokens) ||
-				pg_add_u64_overflow(
-						field_stats[field_id].populated_docs,
+				!tp_field_stats_add(
+						&field_stats[field_id],
 						stats.populated_docs,
-						&field_stats[field_id].populated_docs))
+						stats.total_tokens))
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("pg_textsearch: field statistics overflow")));

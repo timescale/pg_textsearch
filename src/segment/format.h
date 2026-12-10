@@ -143,11 +143,8 @@ typedef struct TpSegmentHeaderV5
 	BlockNumber page_index; /* First page of the page index */
 } TpSegmentHeaderV5;
 
-typedef struct TpSegmentFieldStats
-{
-	uint64 populated_docs;
-	uint64 total_tokens;
-} TpSegmentFieldStats;
+/* On disk exactly as in the metapage; layout_check.c pins the layout. */
+typedef TpFieldStats TpSegmentFieldStats;
 
 /*
  * Segment header - stored on the first page (V6: field-aware segments)

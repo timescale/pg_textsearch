@@ -846,13 +846,9 @@ tp_build_parallel(
 				metap->level_counts[0] = 1;
 				metap->total_docs	   = total_docs;
 				metap->total_len	   = total_len;
-				for (TpFieldId f = 0; f < shared->field_count; f++)
-				{
-					metap->field_stats[f].populated_docs =
-							merged_field_stats[f].populated_docs;
-					metap->field_stats[f].total_tokens =
-							merged_field_stats[f].total_tokens;
-				}
+				memcpy(metap->field_stats,
+					   merged_field_stats,
+					   shared->field_count * sizeof(TpFieldStats));
 
 				GenericXLogFinish(state);
 				UnlockReleaseBuffer(metabuf);
