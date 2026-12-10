@@ -42,11 +42,11 @@ typedef struct TpOpclassOptions
 	int32 text_config_offset;
 } TpOpclassOptions;
 
-extern Datum  tp_opclass_options(PG_FUNCTION_ARGS);
-extern uint16 tp_index_field_count(Relation index);
-extern bool	  tp_index_uses_legacy_dense_stats(Relation index);
-extern void	  tp_index_load_fields(
-		  Relation index, TpFieldDescriptor descriptors[INDEX_MAX_KEYS]);
+extern PGDLLEXPORT Datum tp_opclass_options(PG_FUNCTION_ARGS);
+extern uint16			 tp_index_field_count(Relation index);
+extern bool				 tp_index_uses_legacy_dense_stats(Relation index);
+extern void				 tp_index_load_fields(
+					 Relation index, TpFieldDescriptor descriptors[INDEX_MAX_KEYS]);
 extern Oid tp_index_field_text_config(Relation index, AttrNumber index_attno);
 extern Size
 tp_field_major_offset(TpFieldId field_id, uint32 doc_id, uint32 num_docs);

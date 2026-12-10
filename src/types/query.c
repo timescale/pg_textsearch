@@ -525,6 +525,7 @@ tpquery_validated_is_v3(TpQuery *tpquery)
 				 errmsg("unsupported bm25query in-memory format version %u",
 						tpquery->version)));
 	}
+	pg_unreachable();
 }
 
 /* The index's key count, or 0 when it cannot be opened (checks skip it). */
@@ -2634,6 +2635,7 @@ tpquery_get_validated_clause(TpQuery *tpquery, uint16 clause_index)
 				 errmsg("unsupported bm25query in-memory format version %u",
 						tpquery->version)));
 	}
+	pg_unreachable();
 }
 
 /*

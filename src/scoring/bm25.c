@@ -15,6 +15,7 @@
 #include <utils/fmgrprotos.h>
 #include <utils/hsearch.h>
 #include <utils/memutils.h>
+#include <utils/tuplestore.h>
 
 #include "constants.h"
 #include "debug/injection.h"

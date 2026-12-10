@@ -16,6 +16,7 @@
 #include <utils/builtins.h>
 #include <utils/lsyscache.h>
 #include <utils/regproc.h>
+#include <utils/tuplestore.h>
 
 #include "access/am.h"
 #include "constants.h"
@@ -162,6 +163,7 @@ tp_index_field_text_config(Relation index, AttrNumber index_attno)
 			 errhint("Specify text_config when creating the index: "
 					 "CREATE INDEX ... USING "
 					 "bm25(column) WITH (text_config='english')")));
+	pg_unreachable();
 }
 
 void

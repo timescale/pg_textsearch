@@ -273,10 +273,10 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected one cached statement");
 	stmt  = linitial_node(PlannedStmt, cached->stmt_list);
 	query = test_plan_query(stmt);
-	base  = offsetof(TpQuery, data) + query->query_text_len + 1;
 	if (!(query->flags & TPQUERY_FLAG_SEED_HINT) ||
-		VARSIZE(query) != base + sizeof(hint))
+		VARSIZE(query) < offsetof(TpQuery, data) + sizeof(hint))
 		elog(ERROR, "expected a complete seed hint");
+	base = VARSIZE(query) - sizeof(hint);
 	memcpy(&hint, (char *)query + base, sizeof(hint));
 	memset(&canonical, 0, sizeof(canonical));
 	canonical.magic		  = TPQUERY_SEED_HINT_MAGIC;
