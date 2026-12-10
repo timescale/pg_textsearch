@@ -133,4 +133,73 @@ END $$;
 ROLLBACK;
 SQL
 
-echo "Upgrade versions, catalog parity, and partition scoring verified."
+# Multi-key indexes need the surface 1.7.0 added: per-key analyzers
+# (opclass support function 10), bm25field, bm25_field(), bm25_query()
+# and the heap scoring overloads.  Rank with all of them here.
+psql -X -v ON_ERROR_STOP=1 -v extension_schema="$extension_schema" <<'SQL'
+BEGIN;
+SET LOCAL search_path TO :"extension_schema", pg_catalog;
+SET LOCAL enable_seqscan = off;
+CREATE TEMP TABLE upgrade_verify_fields (id int, title text, body text);
+INSERT INTO upgrade_verify_fields VALUES
+    (1, 'running shoes', 'walking guide'),
+    (2, 'walking boots', 'running club news'),
+    (3, 'kitchen knives', 'cooking basics');
+CREATE INDEX upgrade_verify_fields_idx ON upgrade_verify_fields USING bm25 (
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english');
+
+DO $$
+DECLARE
+    ranked text;
+    index_score float8;
+    heap_score float8;
+BEGIN
+    -- 'english' stems the title key; 'simple' keeps the body's surface form.
+    SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
+        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field(1, 'run'), bm25_field(2, 'run')) AS score
+        FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
+    IF ranked IS DISTINCT FROM '1' THEN
+        RAISE EXCEPTION 'Per-key analyzers failed after upgrade: %', ranked;
+    END IF;
+
+    -- Clause weights decide which key's match ranks first.
+    SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
+        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field(1, 'running'),
+                   bm25_field(2, 'running', 2.0)) AS score
+        FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
+    IF ranked IS DISTINCT FROM '2,1' THEN
+        RAISE EXCEPTION 'Weighted ranking failed after upgrade: %', ranked;
+    END IF;
+    SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
+        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field(1, 'running'),
+                   bm25_field(2, 'running', 0.5)) AS score
+        FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
+    IF ranked IS DISTINCT FROM '1,2' THEN
+        RAISE EXCEPTION 'Weighted ranking failed after upgrade: %', ranked;
+    END IF;
+
+    -- A heap plan scores a typed clause like the index scan.
+    SELECT title <@> bm25_query('upgrade_verify_fields_idx',
+               bm25_field(2, 'running', 2.0)) AS score
+    INTO index_score FROM upgrade_verify_fields ORDER BY score LIMIT 1;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    SELECT title <@> bm25_query('upgrade_verify_fields_idx',
+               bm25_field(2, 'running', 2.0)) AS score
+    INTO heap_score FROM upgrade_verify_fields ORDER BY score LIMIT 1;
+    IF index_score IS NULL OR index_score >= 0 OR
+       heap_score IS DISTINCT FROM index_score THEN
+        RAISE EXCEPTION 'Typed heap scoring failed after upgrade: % vs %',
+            heap_score, index_score;
+    END IF;
+END $$;
+ROLLBACK;
+SQL
+
+echo "Upgrade versions, catalog parity, partition and multi-key scoring verified."
