@@ -1713,12 +1713,11 @@ tp_merge_segment_batch(
 		TpMergedSegmentResult *result)
 {
 	TpMergeSource *sources;
-	TpMergedTerm  *merged_terms		 = NULL;
-	uint32		   num_merged_terms	 = 0;
-	uint32		   merged_capacity	 = 0;
-	uint64		   total_tokens		 = 0;
-	bool		   has_live_docs	 = false;
-	uint16		   batch_field_count = 0;
+	TpMergedTerm  *merged_terms		= NULL;
+	uint32		   num_merged_terms = 0;
+	uint32		   merged_capacity	= 0;
+	uint64		   total_tokens		= 0;
+	bool		   has_live_docs	= false;
 	MemoryContext  merge_ctx;
 	MemoryContext  old_ctx;
 	uint32		   i;
@@ -1752,48 +1751,20 @@ tp_merge_segment_batch(
 					 errmsg("could not open segment at block %u for merge",
 							source_roots[i])));
 
-		/*
-		 * Multi-field segments merge through the same field-aware path
-		 * as single-field segments, but every source must agree on
-		 * field_count.  Reject a mismatch here, while only source
-		 * segments are open and before merge_sink_init_pages() has
-		 * allocated a single output page.
-		 *
-		 * Sources that agree with each other are not automatically
-		 * trustworthy: they must also agree with index_field_count, the
-		 * authoritative count from the index's own metapage.  Checking
-		 * only mutual agreement would accept a batch of sources that are
-		 * all internally consistent but collectively wrong for this
-		 * index, forcing the caller to silently truncate per-field
-		 * statistics to the smaller of the two counts.
+		/* Every source must match the index before output pages are allocated.
 		 */
-		if (i == 0)
-		{
-			batch_field_count = sources[i].reader->header->field_count;
-			if (batch_field_count != index_field_count)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("pg_textsearch: cannot merge segments "
-								"whose field_count disagrees with the "
-								"index"),
-						 errdetail(
-								 "segment at block %u has field_count %u, "
-								 "index has field_count %u",
-								 source_roots[i],
-								 batch_field_count,
-								 index_field_count)));
-		}
-		else if (sources[i].reader->header->field_count != batch_field_count)
+		if (sources[i].reader->header->field_count != index_field_count)
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("pg_textsearch: cannot merge segments with "
-							"mismatched field counts"),
+					 errmsg("pg_textsearch: cannot merge segments "
+							"whose field_count disagrees with the "
+							"index"),
 					 errdetail(
 							 "segment at block %u has field_count %u, "
-							 "expected %u",
+							 "index has field_count %u",
 							 source_roots[i],
 							 sources[i].reader->header->field_count,
-							 batch_field_count)));
+							 index_field_count)));
 
 		source_tokens = sources[i].reader->header->total_tokens;
 		if (pg_add_u64_overflow(total_tokens, source_tokens, &total_tokens))

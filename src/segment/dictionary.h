@@ -60,18 +60,15 @@ typedef struct TermInfo
 extern void tp_free_dictionary(TermInfo *terms, uint32 num_terms);
 extern int	tp_term_key_compare(const TpTermKey *left, const TpTermKey *right);
 
-/* Shared term-reading helper */
-extern char *tp_segment_read_term_at_index(
-		struct TpSegmentReader *reader,
-		struct TpSegmentHeader *header,
-		uint32				   *string_offsets,
-		uint32					index);
+/* Shared term-reading helpers */
 extern char *tp_segment_read_term_key_at_index(
 		struct TpSegmentReader *reader,
 		struct TpSegmentHeader *header,
 		uint32				   *string_offsets,
 		uint32					index,
 		TpTermKey			   *key_out);
+extern void
+tp_segment_check_field_id(struct TpSegmentHeader *header, TpFieldId field_id);
 extern bool tp_segment_lookup_term(
 		struct TpSegmentReader *reader,
 		struct TpSegmentHeader *header,

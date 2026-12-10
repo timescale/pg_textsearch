@@ -2901,39 +2901,30 @@ EXCEPTION WHEN OTHERS THEN
     RETURN 'ERROR: ' || SQLERRM;
 END $f$;
 SELECT t.tbl, c.label, mfp_run(t.tbl, c.anchor, c.val, c.idx, c.spec)
-FROM (VALUES ('mfp_a1'), ('mfp_a2')) t(tbl),
+FROM (VALUES ('mfp_a1', 'a'), ('mfp_a2', 'a'),
+             ('mfp_b1', 'b'), ('mfp_b2', 'b')) t(tbl, pair),
      (VALUES
         (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field(1, 'alpha'),
-            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta'),
+            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta', ''),
         (2, 'tb field 1', 'title', $v$bm25_query('@_tb',
-            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha'),
+            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha', ''),
         (3, 'tb untyped', 'title', $v$to_bm25query('alpha', '@_tb')$v$,
-            '@_tb', '0:1:alpha'),
+            '@_tb', '0:1:alpha', ''),
         (4, 't field 1', 'title', $v$bm25_query('@_t',
-            bm25_field(1, 'alpha'))$v$, '@_t', '0:1:alpha'),
+            bm25_field(1, 'alpha'))$v$, '@_t', '0:1:alpha', 'a'),
         (5, 't untyped', 'title', $v$to_bm25query('alpha', '@_t')$v$,
-            '@_t', '0:1:alpha'),
-        (6, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha'))
-     c(n, label, anchor, val, idx, spec)
-ORDER BY 1, c.n;
-SELECT t.tbl, c.label, mfp_run(t.tbl, c.anchor, c.val, c.idx, c.spec)
-FROM (VALUES ('mfp_b1'), ('mfp_b2')) t(tbl),
-     (VALUES
-        (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field(1, 'alpha'),
-            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta'),
-        (2, 'tb field 1', 'title', $v$bm25_query('@_tb',
-            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha'),
-        (3, 'tb untyped', 'title', $v$to_bm25query('alpha', '@_tb')$v$,
-            '@_tb', '0:1:alpha'),
+            '@_t', '0:1:alpha', 'a'),
+        (6, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha', 'a'),
         (4, 'bt typed', 'body', $v$bm25_query('@_bt', bm25_field(1, 'beta'),
-            bm25_field(2, 'alpha', 2))$v$, '@_bt', '0:1:beta;1:2:alpha'),
+            bm25_field(2, 'alpha', 2))$v$, '@_bt', '0:1:beta;1:2:alpha', 'b'),
         (5, 'bt field 1', 'body', $v$bm25_query('@_bt',
-            bm25_field(1, 'beta'))$v$, '@_bt', '0:1:beta'),
+            bm25_field(1, 'beta'))$v$, '@_bt', '0:1:beta', 'b'),
         (6, 'bt untyped', 'body', $v$to_bm25query('beta', '@_bt')$v$,
-            '@_bt', '0:1:beta'),
-        (7, 'implicit body', 'body', $v$'beta'$v$, NULL, '0:1:beta'),
-        (8, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha'))
-     c(n, label, anchor, val, idx, spec)
+            '@_bt', '0:1:beta', 'b'),
+        (7, 'implicit body', 'body', $v$'beta'$v$, NULL, '0:1:beta', 'b'),
+        (8, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha', 'b'))
+     c(n, label, anchor, val, idx, spec, pair)
+WHERE c.pair IN ('', t.pair)
 ORDER BY 1, c.n;
 -- A title-only reader ranks the named (title, body) index's title field;
 -- the (body, title) index's paths read body and must not be required.

@@ -205,10 +205,8 @@ tp_boolean_ranked_path_is_complete(
 				   !tp_boolean_query_requires_full_scan(query);
 		for (int i = 0; i < query->size && complete; i++)
 		{
-			if ((items[i].type == QI_VAL &&
-				 (items[i].qoperand.prefix || items[i].qoperand.weight)) ||
-				(items[i].type == QI_OPR &&
-				 items[i].qoperator.oper == OP_PHRASE))
+			if (items[i].type == QI_OPR &&
+				items[i].qoperator.oper == OP_PHRASE)
 				complete = false;
 		}
 		if ((Pointer)ranking_query != DatumGetPointer(query_const->constvalue))

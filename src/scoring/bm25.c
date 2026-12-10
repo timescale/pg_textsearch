@@ -616,14 +616,13 @@ tp_score_documents_exhaustive(
 	 * The oracle reads every field of every document, so it opens the
 	 * memtable source without a term filter.
 	 */
-	if (memtable_src == NULL)
-		memtable_src = tp_memtable_source_create_for_snapshot(
-				local_state,
-				index_relation,
-				&snapshot->memtable,
-				scoring->recovery,
-				NULL,
-				0);
+	memtable_src = tp_memtable_source_create_for_snapshot(
+			local_state,
+			index_relation,
+			&snapshot->memtable,
+			scoring->recovery,
+			NULL,
+			0);
 	if (memtable_src != NULL)
 		total_docs64 += memtable_src->total_docs;
 

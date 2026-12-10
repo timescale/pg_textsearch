@@ -472,8 +472,7 @@ tpquery_validate_v3(TpQuery *tpquery)
 }
 
 static void
-validate_bm25_field_input(
-		int32 position, const char *query_text, float8 *weight)
+validate_bm25_field_input(int32 position, float8 *weight)
 {
 	if (position < 1)
 		ereport(ERROR,
@@ -484,11 +483,6 @@ validate_bm25_field_input(
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("bm25 field position must be at most %u",
 						TP_FIELD_ID_INVALID)));
-
-	if (query_text == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("bm25 field query text must not be null")));
 
 	tpquery_validate_weight(weight);
 }
@@ -872,7 +866,7 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 		weight = DatumGetFloat8(
 				DirectFunctionCall1(float8in, CStringGetDatum(weight_text)));
 		tpquery_unescape_clause_text(query_text);
-		validate_bm25_field_input((int32)position, query_text, &weight);
+		validate_bm25_field_input((int32)position, &weight);
 
 		if (count == UINT16_MAX)
 			ereport(ERROR,
@@ -1034,19 +1028,21 @@ tpquery_out(PG_FUNCTION_ARGS)
 		}
 	}
 
+	appendStringInfoString(
+			str, typed ? TPQUERY_TEXT_TYPED : TPQUERY_TEXT_LEGACY);
+	if (OidIsValid(tpquery->index_oid))
+	{
+		if (index_name)
+			appendStringInfoString(str, index_name);
+		else
+			appendStringInfo(str, "[oid=%u]", tpquery->index_oid);
+	}
+	appendStringInfoChar(str, ':');
+
 	if (!typed)
 	{
 		char *query_text = get_tpquery_text(tpquery);
 
-		appendStringInfoString(str, TPQUERY_TEXT_LEGACY);
-		if (OidIsValid(tpquery->index_oid))
-		{
-			if (index_name)
-				appendStringInfoString(str, index_name);
-			else
-				appendStringInfo(str, "[oid=%u]", tpquery->index_oid);
-		}
-		appendStringInfoChar(str, ':');
 		appendStringInfoString(str, query_text);
 	}
 	else
@@ -1057,17 +1053,7 @@ tpquery_out(PG_FUNCTION_ARGS)
 		tpquery_maybe_validate_resolved_fields(tpquery);
 		text_base	 = get_tpquery_text(tpquery);
 		clause_count = tpquery_clause_count(tpquery);
-		appendStringInfoString(str, TPQUERY_TEXT_TYPED);
-
-		if (OidIsValid(tpquery->index_oid))
-		{
-			if (index_name)
-				appendStringInfo(str, "%s:{", index_name);
-			else
-				appendStringInfo(str, "[oid=%u]:{", tpquery->index_oid);
-		}
-		else
-			appendStringInfoString(str, ":{");
+		appendStringInfoChar(str, '{');
 
 		for (uint16 i = 0; i < clause_count; i++)
 		{
@@ -1364,7 +1350,6 @@ bm25_field(PG_FUNCTION_ARGS)
 	HeapTuple tuple;
 	Datum	  values[3];
 	bool	  nulls[3] = {false};
-	char	 *query_text;
 
 	/* The cast precedes the argument checks, as it would in SQL. */
 	has_weight = bm25_field_weight(fcinfo, &weight);
@@ -1383,8 +1368,7 @@ bm25_field(PG_FUNCTION_ARGS)
 
 	position	   = PG_GETARG_INT32(0);
 	query_text_arg = PG_GETARG_TEXT_PP(1);
-	query_text	   = text_to_cstring(query_text_arg);
-	validate_bm25_field_input(position, query_text, &weight);
+	validate_bm25_field_input(position, &weight);
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR,
@@ -1498,10 +1482,7 @@ bm25_query(PG_FUNCTION_ARGS)
 					 errmsg("bm25 clause weight must not be null")));
 		clauses[i].weight = DatumGetFloat8(value);
 
-		validate_bm25_field_input(
-				clauses[i].position,
-				clauses[i].query_text,
-				&clauses[i].weight);
+		validate_bm25_field_input(clauses[i].position, &clauses[i].weight);
 	}
 
 	tpquery_validate_constructor_bounds(index_oid, clauses, nelems);

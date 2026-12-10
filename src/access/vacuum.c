@@ -327,10 +327,11 @@ tp_vacuum_measure_current_segment_tokens(
 	{
 		TpSegmentPostingIterator iterator;
 		TpSegmentPosting		*posting;
+		TpTermKey				 key;
 		char					*term;
 
-		term = tp_segment_read_term_at_index(
-				reader, reader->header, string_offsets, i);
+		term = tp_segment_read_term_key_at_index(
+				reader, reader->header, string_offsets, i, &key);
 		if (!tp_segment_posting_iterator_init(&iterator, reader, term))
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),

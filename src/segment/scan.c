@@ -96,9 +96,6 @@ tp_segment_posting_iterator_init_field(
 	iter->term	   = term;
 	iter->finished = true;
 
-	if (header->num_terms == 0 || header->dictionary_offset == 0)
-		return false;
-
 	if (field_id >= header->field_count)
 		return false;
 
@@ -169,13 +166,7 @@ tp_segment_prefix_candidates_init(
 						dict_header.num_terms,
 						header->num_terms)));
 
-	if (field_id >= header->field_count)
-		ereport(ERROR,
-				(errcode(ERRCODE_INDEX_CORRUPTED),
-				 errmsg("corrupt segment: requested field ID %u exceeds "
-						"field count %u",
-						field_id,
-						header->field_count)));
+	tp_segment_check_field_id(header, field_id);
 
 	prefix_string = pnstrdup(prefix, prefix_length);
 
@@ -740,12 +731,6 @@ tp_segment_roots_get_doc_freq(
 							roots[root_idx])));
 
 		header = reader->header;
-		if (header->num_terms == 0 || header->dictionary_offset == 0)
-		{
-			tp_segment_close(reader);
-			continue;
-		}
-
 		if (tp_segment_lookup_term(
 					reader, header, field_id, term, NULL, &dict_entry))
 			doc_freq += dict_entry.doc_freq;

@@ -677,13 +677,7 @@ tp_segment_get_fieldnorm(
 
 	if (doc_id >= reader->header->num_docs)
 		return 0;
-	if (field_id >= reader->header->field_count)
-		ereport(ERROR,
-				(errcode(ERRCODE_INDEX_CORRUPTED),
-				 errmsg("corrupt segment: requested field ID %u exceeds "
-						"field count %u",
-						field_id,
-						reader->header->field_count)));
+	tp_segment_check_field_id(reader->header, field_id);
 
 	tp_segment_read(
 			reader,
@@ -704,13 +698,7 @@ tp_segment_read_field_stats(
 	Assert(reader != NULL);
 	Assert(stats != NULL);
 
-	if (field_id >= reader->header->field_count)
-		ereport(ERROR,
-				(errcode(ERRCODE_INDEX_CORRUPTED),
-				 errmsg("corrupt segment: requested field ID %u exceeds "
-						"field count %u",
-						field_id,
-						reader->header->field_count)));
+	tp_segment_check_field_id(reader->header, field_id);
 
 	if (reader->segment_version <= TP_SEGMENT_FORMAT_VERSION_5)
 	{

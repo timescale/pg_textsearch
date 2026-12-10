@@ -32,6 +32,7 @@
 #include <utils/relcache.h>
 
 #include "constants.h"
+#include "index/fields.h"
 #include "index/metapage.h"
 #include "index/resolve.h"
 #include "index/source.h"
@@ -487,16 +488,11 @@ walk_chain(
 	TpChainWalkerRecord rec;
 	MemoryContext		decode_cxt;
 
-	{
-		TpIndexMetaPage metap = tp_get_metapage(rel);
-		src->legacy_dense	  = (metap->capabilities &
-							 TP_METAPAGE_LEGACY_DENSE_STATS) != 0;
-		pfree(metap);
-	}
-	decode_cxt = AllocSetContextCreate(
-			src->mcxt,
-			"pg_textsearch chain source decode",
-			ALLOCSET_SMALL_SIZES);
+	src->legacy_dense = tp_index_uses_legacy_dense_stats(rel);
+	decode_cxt		  = AllocSetContextCreate(
+			   src->mcxt,
+			   "pg_textsearch chain source decode",
+			   ALLOCSET_SMALL_SIZES);
 
 	if (snapshot != NULL)
 		walker = tp_chain_walker_open_bounded(rel, snapshot, src->mcxt, false);

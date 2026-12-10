@@ -1422,19 +1422,14 @@ restore_ordering(TpTermState **terms, int term_count, int ord)
  * participating (terms[0..pivot_len-1]) and *pivot_doc_id_out to
  * the pivot document.
  *
- * `exact_ties` admits a document whose accumulated upper bound merely
- * equals the threshold.  Scorers that break score ties by CTID need it:
- * a document that exactly ties the current k-th score still wins the
- * top-K slot when its CTID is lower, so skipping it would return the
- * wrong set.  Scorers that compare ties by an unresolved doc-ID proxy
- * keep the classic strict comparison and their previous pruning.
+ * The typed scorer includes equal bounds so CTID ties remain exact; the
+ * legacy scorer keeps strict comparisons.
  */
 static bool
 find_wand_pivot(
 		TpTermState **terms,
 		int			  term_count,
 		float8		  threshold,
-		bool		  exact_ties,
 		bool		  legacy_float4,
 		int			 *pivot_len_out,
 		uint32		 *pivot_doc_id_out)
@@ -1450,7 +1445,7 @@ find_wand_pivot(
 
 		accumulated =
 				score_sum(accumulated, terms[i]->max_score, legacy_float4);
-		if (exact_ties
+		if (!legacy_float4
 					? (score_bound(accumulated, term_count, legacy_float4) >=
 					   threshold)
 					: (score_bound(accumulated, term_count, legacy_float4) >
@@ -1788,10 +1783,8 @@ topk_add_segment_doc(
  * at the pivot still beat the threshold, and uses Tantivy-style
  * skip advancement when they don't.
  *
- * `exact_ties` makes both bound comparisons tie-inclusive and resolves
- * CTIDs before insertion, so the result is exact on (score DESC, CTID
- * ASC) even across sources.  See find_wand_pivot() and
- * topk_add_segment_doc().
+ * The typed path uses inclusive bounds and resolves CTIDs before insertion,
+ * so its order is exact on (score DESC, CTID ASC) across sources.
  *
  * When `scored_docs` is non-NULL, every live pivot document this pass
  * scores is recorded there (keyed by segment-local doc ID), so a
@@ -1812,7 +1805,6 @@ score_segment_multi_term_bmw(
 		int				   term_count,
 		float4			   k1,
 		float4			   b,
-		bool			   exact_ties,
 		bool			   legacy_float4,
 		HTAB			  *scored_docs,
 		const TpFilterSet *filters,
@@ -1896,7 +1888,6 @@ score_segment_multi_term_bmw(
 					terms,
 					term_count,
 					threshold,
-					exact_ties,
 					legacy_float4,
 					&pivot_len,
 					&pivot_doc_id))
@@ -1959,8 +1950,8 @@ score_segment_multi_term_bmw(
 					score_sum(block_upper, non_pivot_max, legacy_float4),
 					term_count,
 					legacy_float4);
-			can_skip = exact_ties ? (block_upper < threshold)
-								  : (block_upper <= threshold);
+			can_skip = !legacy_float4 ? (block_upper < threshold)
+									  : (block_upper <= threshold);
 
 			if (can_skip)
 			{
@@ -2000,7 +1991,7 @@ score_segment_multi_term_bmw(
 				(filter == NULL ||
 				 filter->segment_matches(filter->state, reader, pivot_doc_id)))
 				topk_add_segment_doc(
-						heap, reader, pivot_doc_id, doc_score, exact_ties);
+						heap, reader, pivot_doc_id, doc_score, !legacy_float4);
 
 			/*
 			 * Record the document even when it lost the threshold
@@ -2123,7 +2114,6 @@ tp_score_multi_term_bmw(
 					term_count,
 					k1,
 					b,
-					false,
 					true,
 					NULL,
 					NULL,
@@ -2699,7 +2689,6 @@ score_filtered_bmw(
 					scoring_count,
 					k1,
 					b,
-					true, /* exact CTID tie-breaking */
 					false,
 					scored_docs,
 					&filter_set,

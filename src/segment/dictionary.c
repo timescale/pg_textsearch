@@ -87,6 +87,18 @@ tp_free_dictionary(TermInfo *terms, uint32 num_terms)
 	pfree(terms);
 }
 
+void
+tp_segment_check_field_id(TpSegmentHeader *header, TpFieldId field_id)
+{
+	if (field_id >= header->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("corrupt segment: requested field ID %u exceeds "
+						"field count %u",
+						field_id,
+						header->field_count)));
+}
+
 /*
  * Read a term key from a segment's string pool at a given dictionary index.
  * Returns a palloc'd string that must be freed by the caller.
@@ -167,23 +179,6 @@ tp_segment_read_term_key_at_index(
 	return term;
 }
 
-/*
- * Read a term string from a segment's string pool at a given dictionary
- * index. Returns a palloc'd string that must be freed by the caller.
- */
-char *
-tp_segment_read_term_at_index(
-		TpSegmentReader *reader,
-		TpSegmentHeader *header,
-		uint32			*string_offsets,
-		uint32			 index)
-{
-	TpTermKey key;
-
-	return tp_segment_read_term_key_at_index(
-			reader, header, string_offsets, index, &key);
-}
-
 bool
 tp_segment_lookup_term(
 		TpSegmentReader *reader,
@@ -215,13 +210,7 @@ tp_segment_lookup_term(
 						dict_header.num_terms,
 						header->num_terms)));
 
-	if (field_id >= header->field_count)
-		ereport(ERROR,
-				(errcode(ERRCODE_INDEX_CORRUPTED),
-				 errmsg("corrupt segment: requested field ID %u exceeds "
-						"field count %u",
-						field_id,
-						header->field_count)));
+	tp_segment_check_field_id(header, field_id);
 
 	probe = tp_term_key_make(field_id, term, (uint32)strlen(term));
 	left  = 0;
