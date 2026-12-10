@@ -2902,22 +2902,6 @@ find_required_index_opt_info(RelOptInfo *rel, Oid required_index)
 	return indexinfo;
 }
 
-/* The expression an index key position indexes, or NULL for a column. */
-static Node *
-index_key_expr(IndexOptInfo *index, int col)
-{
-	ListCell *lc = list_head(index->indexprs);
-
-	if (index->indexkeys[col] != 0)
-		return NULL;
-	for (int i = 0; i < col; i++)
-	{
-		if (index->indexkeys[i] == 0)
-			lc = lnext(index->indexprs, lc);
-	}
-	return lfirst(lc);
-}
-
 /*
  * Whether candidate can serve the path's ordering.  A BM25 scan orders only
  * by its first key, so that key, its sort family and its collation must
@@ -2930,9 +2914,8 @@ index_matches_path_ordering(
 	OpExpr *orderby;
 
 	if (candidate->relam != bm25_am_oid || !candidate->amcanorderbyop ||
-		candidate->indexkeys[0] != path->indexinfo->indexkeys[0] ||
-		!equal(index_key_expr(candidate, 0),
-			   index_key_expr(path->indexinfo, 0)))
+		!equal(linitial_node(TargetEntry, candidate->indextlist)->expr,
+			   linitial_node(TargetEntry, path->indexinfo->indextlist)->expr))
 		return false;
 
 	orderby = linitial_node(OpExpr, path->indexorderbys);
@@ -2970,11 +2953,12 @@ index_matches_path_later_keys(IndexPath *path, IndexOptInfo *candidate)
 	while ((col = bms_next_member(cols, col)) >= 0)
 	{
 		if (col >= candidate->nkeycolumns ||
-			candidate->indexkeys[col] != index->indexkeys[col] ||
+			!equal(list_nth_node(TargetEntry, candidate->indextlist, col)
+						   ->expr,
+				   list_nth_node(TargetEntry, index->indextlist, col)->expr) ||
 			candidate->opfamily[col] != index->opfamily[col] ||
 			candidate->opcintype[col] != index->opcintype[col] ||
-			candidate->indexcollations[col] != index->indexcollations[col] ||
-			!equal(index_key_expr(candidate, col), index_key_expr(index, col)))
+			candidate->indexcollations[col] != index->indexcollations[col])
 			return false;
 	}
 	return true;
