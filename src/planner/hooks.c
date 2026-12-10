@@ -2870,8 +2870,8 @@ find_required_index_opt_info(RelOptInfo *rel, Oid required_index)
 	}
 
 	indexinfo = find_index_opt_info(rel, required_index);
-	if (indexinfo == NULL &&
-		get_rel_relkind(required_index) == RELKIND_PARTITIONED_INDEX)
+	/* A partition's or an inheritance child's index stands in for it. */
+	if (indexinfo == NULL)
 	{
 		foreach (lc, rel->indexlist)
 		{
@@ -2902,31 +2902,6 @@ find_required_index_opt_info(RelOptInfo *rel, Oid required_index)
 	return indexinfo;
 }
 
-static bool
-index_matches_path_ordering(
-		IndexPath *path, IndexOptInfo *candidate, Oid bm25_am_oid)
-{
-	OpExpr *orderby;
-
-	if (candidate->relam != bm25_am_oid || !candidate->amcanorderbyop ||
-		candidate->nkeycolumns != path->indexinfo->nkeycolumns ||
-		candidate->indexkeys[0] != path->indexinfo->indexkeys[0] ||
-		!equal(candidate->indexprs, path->indexinfo->indexprs))
-		return false;
-
-	orderby = linitial_node(OpExpr, path->indexorderbys);
-	if (OidIsValid(candidate->indexcollations[0]) &&
-		candidate->indexcollations[0] != orderby->inputcollid)
-		return false;
-
-	if (candidate->opfamily[0] != path->indexinfo->opfamily[0] &&
-		get_op_opfamily_sortfamily(orderby->opno, candidate->opfamily[0]) !=
-				linitial_node(PathKey, path->path.pathkeys)->pk_opfamily)
-		return false;
-
-	return true;
-}
-
 /* The expression an index key position indexes, or NULL for a column. */
 static Node *
 index_key_expr(IndexOptInfo *index, int col)
@@ -2941,6 +2916,36 @@ index_key_expr(IndexOptInfo *index, int col)
 			lc = lnext(index->indexprs, lc);
 	}
 	return lfirst(lc);
+}
+
+/*
+ * Whether candidate can serve the path's ordering.  A BM25 scan orders only
+ * by its first key, so that key, its sort family and its collation must
+ * match; the key count and later keys do not matter.
+ */
+static bool
+index_matches_path_ordering(
+		IndexPath *path, IndexOptInfo *candidate, Oid bm25_am_oid)
+{
+	OpExpr *orderby;
+
+	if (candidate->relam != bm25_am_oid || !candidate->amcanorderbyop ||
+		candidate->indexkeys[0] != path->indexinfo->indexkeys[0] ||
+		!equal(index_key_expr(candidate, 0),
+			   index_key_expr(path->indexinfo, 0)))
+		return false;
+
+	orderby = linitial_node(OpExpr, path->indexorderbys);
+	if (OidIsValid(candidate->indexcollations[0]) &&
+		candidate->indexcollations[0] != orderby->inputcollid)
+		return false;
+
+	if (candidate->opfamily[0] != path->indexinfo->opfamily[0] &&
+		get_op_opfamily_sortfamily(orderby->opno, candidate->opfamily[0]) !=
+				linitial_node(PathKey, path->path.pathkeys)->pk_opfamily)
+		return false;
+
+	return true;
 }
 
 /*
@@ -2976,9 +2981,11 @@ index_matches_path_later_keys(IndexPath *path, IndexOptInfo *candidate)
 }
 
 /*
- * Constrain paths using their folded ordering query.
- * Reject a mismatched path only if the named index is usable on this relation;
- * otherwise leave the path for the existing explicit-index validation.
+ * Constrain paths using their folded ordering query.  A BM25 scan cannot
+ * order by a later key.  Reject a path on another index only if the index
+ * the query names, or implicitly resolved to, can serve the ordering on this
+ * relation; otherwise leave the path for the existing explicit-index
+ * validation.
  */
 bool
 tp_indexpath_requires_other_index(IndexPath *path)
@@ -2987,12 +2994,19 @@ tp_indexpath_requires_other_index(IndexPath *path)
 	TpQuery		 *query;
 	Oid			  required_index;
 	IndexOptInfo *candidate;
+	ListCell	 *lc;
+
+	foreach (lc, path->indexorderbycols)
+	{
+		if (lfirst_int(lc) != 0)
+			return true;
+	}
 
 	if (!get_bm25_oids(&oids))
 		return false;
 
 	query = find_tpquery_in_list(path->indexorderbys, &oids);
-	if (query == NULL || !tpquery_is_explicit_index(query))
+	if (query == NULL)
 		return false;
 
 	required_index = get_tpquery_index_oid(query);
@@ -3388,7 +3402,10 @@ fix_bm25_indexpaths(
  * Index ordering reads postings without evaluating the indexed expressions.
  * Register their column dependencies on core's permission record, retaining
  * its checkAsUser (in particular, a view owner's identity). A query value
- * unknown at plan time is checked when the scan receives it.
+ * unknown at plan time is checked when the scan receives it.  Only the named
+ * index, or its partition or inheritance stand-in, runs a typed query: costing
+ * disables or validation rejects a path on another index, so such a path
+ * neither raises an error nor requires its columns.
  */
 static void
 authorize_bm25_ranked_fields(
@@ -3414,7 +3431,10 @@ authorize_bm25_ranked_fields(
 			exprType(lsecond(op->args)) != oids->tpquery_type_oid)
 			continue;
 		query = extract_tpquery_from_expr((Node *)op, oids);
-		if (query != NULL && tpquery_is_multifield(query))
+		if (query != NULL && tpquery_is_multifield(query) &&
+			(get_tpquery_index_oid(query) == index->indexoid ||
+			 is_child_partition_index(
+					 get_tpquery_index_oid(query), index->indexoid)))
 		{
 			uint16 count = tpquery_clause_count(query);
 

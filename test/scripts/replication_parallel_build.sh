@@ -202,12 +202,6 @@ ${primary_count}/150000 — test setup is broken"
 test_parallel_multi_field_with_standby() {
     log "=== parallel multi-field CREATE INDEX with standby ==="
 
-    # Two bm25 indexes whose first key is the same column make the
-    # planner's choice ambiguous, and to_bm25query()'s explicit index
-    # binding then rejects the scan. The single-field test above has
-    # already asserted on pbuild_idx, so retire it here.
-    primary_sql "DROP INDEX pbuild_idx;" >/dev/null
-
     local log_offset
     log_offset=$(primary_log_lines)
     primary_sql "

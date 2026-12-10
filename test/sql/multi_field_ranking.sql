@@ -2233,12 +2233,26 @@ SELECT 'legacy-first-key ' || string_agg(id::text, ',') FROM (
     ORDER BY title <@> to_bm25query('apple','mfl_idx') LIMIT 3) s;
 SELECT 'legacy-first-key-implicit ' || string_agg(id::text, ',') FROM (
     SELECT id FROM mfl_docs ORDER BY title <@> 'apple' LIMIT 3) s;
--- A generic plan keeps the ordered index scan for a run-time query value;
--- the ranking matrix below checks every anchor and source at execution.
+-- A BM25 scan orders only by its first key, so even a generic plan sorts a
+-- run-time value anchored on a later key; the scorer checks its anchor at
+-- execution, as the ranking matrix below does for every source.
 SET plan_cache_mode=force_generic_plan;
 PREPARE mfl_body(bm25query) AS
 SELECT id FROM mfl_docs ORDER BY body <@> $1 LIMIT 3;
-EXPLAIN(COSTS off) EXECUTE mfl_body(to_bm25query('banana','mfl_idx'));
+DO $$
+DECLARE
+    line text;
+    indexed bool := false;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) EXECUTE mfl_body('
+        'to_bm25query(''banana'', ''mfl_idx''))' LOOP
+        indexed := indexed OR line LIKE '%Index Scan%';
+    END LOOP;
+    RAISE NOTICE 'later-key generic plan uses an index scan: %', indexed;
+END $$;
+\set VERBOSITY terse
+EXECUTE mfl_body(to_bm25query('banana','mfl_idx'));
+\set VERBOSITY default
 DEALLOCATE mfl_body;
 RESET plan_cache_mode;
 RESET enable_seqscan;
@@ -2697,6 +2711,128 @@ DROP FUNCTION mfr_plan_index(text);
 DROP TABLE mfr_docs;
 RESET enable_seqscan;
 RESET default_text_search_config;
+-- Beside other BM25 indexes, an ordering runs on the index its query names
+-- or resolves to whenever that index can serve it, whatever the key counts,
+-- and never on a later key, which a BM25 scan cannot order by.  Each pair is
+-- created in both orders: on a cost tie the newest index's path is kept.
+-- Results must equal the field oracle over the expected index.
+CREATE TABLE mfp_a1(id int, title text, body text);
+INSERT INTO mfp_a1 SELECT g, repeat('alpha ', 1 + g % 3) || 't' || (g % 7),
+    'beta ' || repeat('w' || (g % 17) || ' ', 1 + g % 5) ||
+    CASE WHEN g % 4 = 0 THEN 'beta' ELSE '' END
+FROM generate_series(1, 3000) g;
+CREATE TABLE mfp_a2 AS SELECT * FROM mfp_a1;
+CREATE TABLE mfp_b1 AS SELECT * FROM mfp_a1;
+CREATE TABLE mfp_b2 AS SELECT * FROM mfp_a1;
+SET client_min_messages = error;
+CREATE INDEX mfp_a1_t ON mfp_a1 USING bm25(title) WITH (text_config='simple');
+CREATE INDEX mfp_a1_tb ON mfp_a1 USING bm25(title, body)
+    WITH (text_config='simple');
+CREATE INDEX mfp_a2_tb ON mfp_a2 USING bm25(title, body)
+    WITH (text_config='simple');
+CREATE INDEX mfp_a2_t ON mfp_a2 USING bm25(title) WITH (text_config='simple');
+CREATE INDEX mfp_b1_tb ON mfp_b1 USING bm25(title, body)
+    WITH (text_config='simple');
+CREATE INDEX mfp_b1_bt ON mfp_b1 USING bm25(body, title)
+    WITH (text_config='simple');
+CREATE INDEX mfp_b2_bt ON mfp_b2 USING bm25(body, title)
+    WITH (text_config='simple');
+CREATE INDEX mfp_b2_tb ON mfp_b2 USING bm25(title, body)
+    WITH (text_config='simple');
+ANALYZE mfp_a1, mfp_a2, mfp_b1, mfp_b2;
+SET enable_seqscan = off;
+-- '@' in val and idx stands for the table.  A NULL idx expects the index
+-- implicit resolution picks: the first BM25 index led by the anchor.
+CREATE FUNCTION mfp_run(tbl text, anchor text, val text, idx text, spec text)
+RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE
+    q text;
+    line text;
+    used text;
+    ok bool;
+BEGIN
+    val := replace(val, '@', tbl);
+    idx := coalesce(replace(idx, '@', tbl), (
+        SELECT i.indexrelid::regclass::text FROM pg_index i
+        JOIN pg_attribute a ON a.attrelid = i.indrelid
+         AND a.attnum = i.indkey[0]
+        WHERE i.indrelid = tbl::regclass AND a.attname = anchor
+        ORDER BY i.ctid LIMIT 1));
+    q := format('SELECT id, ctid, %1$s <@> %2$s AS s FROM %3$s '
+                'ORDER BY %1$s <@> %2$s LIMIT 10', anchor, val, tbl);
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        used := coalesce(substring(line from 'Index Scan using (\w+)'), used);
+    END LOOP;
+    EXECUTE format($q$
+        WITH a AS (SELECT id, round(s::numeric, 4) AS score,
+                          row_number() OVER (ORDER BY s, ctid) AS rank
+                   FROM (%s) p),
+             b AS (SELECT d.id, round((-o.score)::numeric, 4), o.rank::bigint
+                   FROM bm25_test_score_fields_bmw(%L, %L, 10) o
+                   JOIN %s d ON d.ctid = o.doc_ctid)
+        SELECT NOT EXISTS ((TABLE a EXCEPT ALL TABLE b)
+                           UNION ALL (TABLE b EXCEPT ALL TABLE a))$q$,
+        q, idx, spec, tbl) INTO ok;
+    RETURN format('index=%s oracle=%s', used = idx, ok);
+EXCEPTION WHEN OTHERS THEN
+    RETURN 'ERROR: ' || SQLERRM;
+END $f$;
+SELECT t.tbl, c.label, mfp_run(t.tbl, c.anchor, c.val, c.idx, c.spec)
+FROM (VALUES ('mfp_a1'), ('mfp_a2')) t(tbl),
+     (VALUES
+        (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field(1, 'alpha'),
+            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta'),
+        (2, 'tb field 1', 'title', $v$bm25_query('@_tb',
+            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha'),
+        (3, 'tb untyped', 'title', $v$to_bm25query('alpha', '@_tb')$v$,
+            '@_tb', '0:1:alpha'),
+        (4, 't field 1', 'title', $v$bm25_query('@_t',
+            bm25_field(1, 'alpha'))$v$, '@_t', '0:1:alpha'),
+        (5, 't untyped', 'title', $v$to_bm25query('alpha', '@_t')$v$,
+            '@_t', '0:1:alpha'),
+        (6, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha'))
+     c(n, label, anchor, val, idx, spec)
+ORDER BY 1, c.n;
+SELECT t.tbl, c.label, mfp_run(t.tbl, c.anchor, c.val, c.idx, c.spec)
+FROM (VALUES ('mfp_b1'), ('mfp_b2')) t(tbl),
+     (VALUES
+        (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field(1, 'alpha'),
+            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta'),
+        (2, 'tb field 1', 'title', $v$bm25_query('@_tb',
+            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha'),
+        (3, 'tb untyped', 'title', $v$to_bm25query('alpha', '@_tb')$v$,
+            '@_tb', '0:1:alpha'),
+        (4, 'bt typed', 'body', $v$bm25_query('@_bt', bm25_field(1, 'beta'),
+            bm25_field(2, 'alpha', 2))$v$, '@_bt', '0:1:beta;1:2:alpha'),
+        (5, 'bt field 1', 'body', $v$bm25_query('@_bt',
+            bm25_field(1, 'beta'))$v$, '@_bt', '0:1:beta'),
+        (6, 'bt untyped', 'body', $v$to_bm25query('beta', '@_bt')$v$,
+            '@_bt', '0:1:beta'),
+        (7, 'implicit body', 'body', $v$'beta'$v$, NULL, '0:1:beta'),
+        (8, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha'))
+     c(n, label, anchor, val, idx, spec)
+ORDER BY 1, c.n;
+-- A title-only reader ranks the named (title, body) index's title field;
+-- the (body, title) index's paths read body and must not be required.
+CREATE ROLE mfp_reader;
+GRANT SELECT(id, title) ON mfp_b1, mfp_b2 TO mfp_reader;
+SET ROLE mfp_reader;
+SELECT 'b1 title reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b1 ORDER BY title <@> bm25_query('mfp_b1_tb',
+        bm25_field(1, 'alpha')) LIMIT 5) s;
+SELECT 'b2 title reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b2 ORDER BY title <@> bm25_query('mfp_b2_tb',
+        bm25_field(1, 'alpha')) LIMIT 5) s;
+\set VERBOSITY terse
+SELECT id FROM mfp_b1 ORDER BY title <@> bm25_query('mfp_b1_tb',
+    bm25_field(1, 'alpha'), bm25_field(2, 'beta')) LIMIT 5;
+\set VERBOSITY default
+RESET ROLE;
+DROP FUNCTION mfp_run(text, text, text, text, text);
+DROP TABLE mfp_a1, mfp_a2, mfp_b1, mfp_b2;
+DROP ROLE mfp_reader;
+RESET enable_seqscan;
+RESET client_min_messages;
 -- Ranking contract matrix.  Every query value source, field, key column
 -- type and plan shape either returns the constant index scan's scores and
 -- order for the requested field's candidates or one consistent error.  Fields: f1
