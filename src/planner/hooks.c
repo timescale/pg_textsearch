@@ -3401,7 +3401,6 @@ authorize_bm25_ranked_fields(
 	Index		   rti	  = index->rel->relid;
 	RangeTblEntry *rte;
 	ListCell	  *lc;
-	int			   exprno = 0;
 	int			   att;
 
 	if (index->relam != oids->bm25_am_oid || path->indexorderbys == NIL)
@@ -3436,21 +3435,13 @@ authorize_bm25_ranked_fields(
 			}
 		}
 	}
-	for (int i = 0; i < index->nkeycolumns; i++)
-	{
-		Node *expr = NULL;
-
-		if (index->indexkeys[i] == 0)
-			expr = list_nth(index->indexprs, exprno++);
-		if (!bms_is_member(i, fields))
-			continue;
-		if (expr != NULL)
-			pull_varattnos(expr, rti, &attrs);
-		else
-			attrs = bms_add_member(
-					attrs,
-					index->indexkeys[i] - FirstLowInvalidHeapAttributeNumber);
-	}
+	att = -1;
+	while ((att = bms_next_member(fields, att)) >= 0)
+		pull_varattnos(
+				(Node *)list_nth_node(TargetEntry, index->indextlist, att)
+						->expr,
+				rti,
+				&attrs);
 	bms_free(fields);
 	rte = planner_rt_fetch(rti, root);
 	while (attrs != NULL && rte->perminfoindex == 0)

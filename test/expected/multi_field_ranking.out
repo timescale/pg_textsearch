@@ -2210,6 +2210,13 @@ BEGIN
         END;
     END LOOP;
 END $$;
+-- The planner requires an expression key's columns as it does a plain
+-- key's, so the executor's permission check rejects the scan up front.
+\set VERBOSITY terse
+SELECT id FROM mf_acl_expr ORDER BY title <@> bm25_query('mf_acl_expr_idx',
+    bm25_field(2,'hidden',0)) LIMIT 2;
+ERROR:  permission denied for table mf_acl_expr
+\set VERBOSITY default
 SET plan_cache_mode=force_generic_plan;
 PREPARE mf_acl_param(bm25query) AS SELECT id FROM mf_acl_docs
 ORDER BY title <@> $1 LIMIT 2;
