@@ -1572,6 +1572,8 @@ find_partition_index(Oid parent_index_oid, Oid table_oid)
 
 	if (!found_parent || !OidIsValid(index_oid) ||
 		get_rel_relkind(index_oid) != RELKIND_INDEX)
+	{
+		tp_report_incomplete_index_error(parent_index_oid, table_oid);
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("table is not a leaf partition of the BM25 index"),
@@ -1579,6 +1581,7 @@ find_partition_index(Oid parent_index_oid, Oid table_oid)
 						 "Index \"%s\" cannot score rows from table \"%s\".",
 						 get_rel_name(parent_index_oid),
 						 get_rel_name(table_oid))));
+	}
 
 	return index_oid;
 }

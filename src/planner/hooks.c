@@ -4023,6 +4023,9 @@ validate_indexscan_explicit_index(IndexScan *indexscan, BM25OidCache *oids)
 			char *specified_name = get_rel_name(specified_index_oid);
 			char *scan_name		 = get_rel_name(indexscan->indexid);
 
+			tp_report_incomplete_index_error(
+					specified_index_oid,
+					get_index_table_oid(indexscan->indexid));
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 					 errmsg("query specifies index \"%s\" but planner chose "

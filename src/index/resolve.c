@@ -11,6 +11,7 @@
 #include <access/htup_details.h>
 #include <access/sysattr.h>
 #include <access/table.h>
+#include <catalog/index.h>
 #include <catalog/namespace.h>
 #include <catalog/objectaddress.h>
 #include <catalog/pg_am.h>
@@ -641,6 +642,33 @@ tp_report_not_on_column_error(Oid index_oid, Oid relid, AttrNumber attno)
 					 table_name ? table_name : "(unknown)")));
 }
 
+/*
+ * If index_oid is a partitioned index left invalid by CREATE INDEX ON ONLY
+ * and relid descends from its table, report the missing attachment rather
+ * than the caller's less specific error.
+ */
+void
+tp_report_incomplete_index_error(Oid index_oid, Oid relid)
+{
+	Oid table_oid;
+
+	if (get_rel_relkind(index_oid) != RELKIND_PARTITIONED_INDEX ||
+		get_index_isvalid(index_oid))
+		return;
+	table_oid = IndexGetRelation(index_oid, false);
+	if (!oid_inherits_from(relid, table_oid))
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("BM25 index \"%s\" is not valid", get_rel_name(index_oid)),
+			 errdetail(
+					 "Not every partition of table \"%s\" has an index "
+					 "attached to it.",
+					 get_rel_name(table_oid)),
+			 errhint("Attach an index of each remaining partition with "
+					 "ALTER INDEX ... ATTACH PARTITION.")));
+}
+
 void
 tp_report_cannot_bind_error(void)
 {
@@ -748,6 +776,8 @@ tp_validate_query_index(Oid query_index_oid, Relation indexRelation)
 	if (tp_indexes_match_by_attribute(scan_index_oid, query_index_oid))
 		return;
 
+	tp_report_incomplete_index_error(
+			query_index_oid, indexRelation->rd_index->indrelid);
 	ereport(ERROR,
 			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 			 errmsg("tpquery index mismatch"),

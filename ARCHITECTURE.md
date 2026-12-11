@@ -291,8 +291,12 @@ The ranking contract:
   `ALTER TABLE ... ATTACH PARTITION` and `ALTER INDEX ... ATTACH PARTITION`.
   An adopted leaf index with different options is not detected; create
   matching leaf indexes, or drop a differing one before creating or
-  attaching. Without a Boolean filter in the scan, the candidates are
-  the rows that hit a posting of an analyzed ranked term; hits of a
+  attaching. A parent created with `CREATE INDEX ... ON ONLY` stays invalid
+  until every partition's index is attached; a query naming it fails with
+  `BM25 index ... is not valid` wherever it reaches a partition without
+  one, and still scores an attached partition queried directly. Without a
+  Boolean filter in the scan, the candidates are the rows that hit a
+  posting of an analyzed ranked term; hits of a
   zero-weight clause, or of a positive weight that underflows, stay
   candidates at score 0. When a `key @@ tsquery` filter is answered inside
   the ordered scan, the candidates are the ranked hits the filter accepts plus
