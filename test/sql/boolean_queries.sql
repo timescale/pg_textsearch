@@ -789,4 +789,34 @@ RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE u;
 
+-- An explicit-index swap keeps the original index when the named one
+-- cannot evaluate the Boolean clause's key.
+-- Before the fix, this scanned u_b_req and failed.
+CREATE TABLE u_b(id int, a text, b text);
+INSERT INTO u_b VALUES
+    (1, 'quick fox', 'running shoes'), (2, 'quick dog', 'run fast'),
+    (3, 'slow fox', 'runs daily'), (4, 'quick cat', 'walking only');
+CREATE INDEX u_b_req ON u_b
+    USING bm25 (a, b text_bm25_ops(text_config = 'english'))
+    WITH (text_config = 'english');
+CREATE INDEX u_b_other ON u_b
+    USING bm25 (a, b text_bm25_ops(text_config = 'simple'))
+    WITH (text_config = 'english');
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE u_b;
+
 DROP EXTENSION pg_textsearch;

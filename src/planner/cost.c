@@ -74,13 +74,31 @@ tp_boolean_get_constant_query(IndexPath *path, TSQuery *query)
 static bool
 tp_boolean_field_config_matches(IndexPath *path, TpIndexMetaPage metap)
 {
-	IndexClause *index_clause = linitial_node(IndexClause, path->indexclauses);
-	int			 indexcol	  = index_clause->indexcol;
+	ListCell *lc;
 
-	if (indexcol < 0 || indexcol >= (int)metap->field_count)
-		return false;
+	foreach (lc, path->indexclauses)
+	{
+		int indexcol = lfirst_node(IndexClause, lc)->indexcol;
 
-	return metap->fields[indexcol].text_config_oid == getTSCurrentConfig(true);
+		if (indexcol < 0 || indexcol >= (int)metap->field_count ||
+			metap->fields[indexcol].text_config_oid !=
+					getTSCurrentConfig(true))
+			return false;
+	}
+
+	return true;
+}
+
+bool
+tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
+{
+	Relation		index_rel = index_open(indexoid, AccessShareLock);
+	TpIndexMetaPage metap	  = tp_get_metapage(index_rel);
+	bool			matches	  = tp_boolean_field_config_matches(path, metap);
+
+	pfree(metap);
+	index_close(index_rel, AccessShareLock);
+	return matches;
 }
 
 static bool

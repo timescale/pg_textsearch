@@ -63,6 +63,7 @@
 #include "compat.h"
 #include "index/limit.h"
 #include "index/resolve.h"
+#include "planner/cost.h"
 #include "planner/hooks.h"
 #include "scoring/bm25.h"
 #include "types/query.h"
@@ -3737,6 +3738,11 @@ fix_bm25_indexpaths(
 			continue;
 
 		if (!index_matches_path_later_keys(indexpath, correct_indexinfo))
+			continue;
+
+		if (indexpath->indexclauses != NIL &&
+			!tp_boolean_index_config_matches(
+					indexpath, correct_indexinfo->indexoid))
 			continue;
 
 		indexpath->indexinfo = correct_indexinfo;
