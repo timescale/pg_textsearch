@@ -41,11 +41,22 @@ for tool in pg_ctl psql pg_basebackup createdb; do
 done
 printf '#!/bin/bash\necho "initdb stub: forced failure" >&2\nexit 1\n' \
     > "${WORK}/bin/initdb"
-# The signal cases need the script to still be running when the
-# signal arrives, so this stub blocks briefly first. bash defers a
-# trap until the foreground child returns, so the sleep also bounds
-# how long the handler takes to run.
-printf '#!/bin/bash\nsleep 1\nexit 1\n' > "${WORK}/slowbin/initdb"
+# The signal cases need the script blocked in initdb, past its trap
+# setup, when the signal arrives. This stub reports that it started,
+# then waits (bounded) for run_signalled to release it. bash defers a
+# trap until the foreground child returns, so the release also gates
+# when the handler runs.
+READY="${WORK}/initdb.ready"
+RELEASE="${WORK}/initdb.release"
+cat > "${WORK}/slowbin/initdb" <<EOF
+#!/bin/bash
+: > "${READY}"
+for _ in {1..200}; do
+    [ -e "${RELEASE}" ] && break
+    sleep 0.05
+done
+exit 1
+EOF
 chmod +x "${WORK}"/bin/* "${WORK}"/slowbin/*
 
 cp "${SCRIPT_DIR}/recovery.sh" \
@@ -80,13 +91,24 @@ run_signalled() {
     local script=$1
     local signal=$2
     local out="${WORK}/${script}.${signal}.out"
+    rm -f "${READY}" "${RELEASE}"
     set +e
     set -m
+    # exec makes $! the script itself; bash 5.1 forks rather than
+    # execs the last command of a subshell's && list, so the signal
+    # would otherwise reach only the wrapper subshell.
     ( cd "${WORK}/scripts" && PATH="${WORK}/slowbin:${PATH}" \
-        "./${script}" ) > "${out}" 2>&1 &
+        exec "./${script}" ) > "${out}" 2>&1 &
     local pid=$!
-    sleep 0.3
+    for _ in {1..200}; do
+        [ -e "${READY}" ] && break
+        sleep 0.05
+    done
+    if [ ! -e "${READY}" ]; then
+        fail "${script} never reached initdb, so ${signal} was not tested"
+    fi
     kill -"${signal}" "${pid}" 2>/dev/null
+    : > "${RELEASE}"
     wait "${pid}"
     RC=$?
     set +m
