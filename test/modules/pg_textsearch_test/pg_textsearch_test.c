@@ -29,6 +29,7 @@ PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_legacy_segment);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_v5_segment_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_vacuum_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_set_tombstone_link);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_set_text_config);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_move_level);
 
 Datum
@@ -91,6 +92,47 @@ pg_textsearch_test_move_level(PG_FUNCTION_ARGS)
 	GenericXLogFinish(state);
 	for (uint32 i = 0; i <= count; i++)
 		UnlockReleaseBuffer(buffers[i]);
+	index_close(index, AccessExclusiveLock);
+	PG_RETURN_VOID();
+}
+
+Datum
+pg_textsearch_test_set_text_config(PG_FUNCTION_ARGS)
+{
+	Oid				  index_oid	 = PG_GETARG_OID(0);
+	Oid				  config_oid = PG_GETARG_OID(1);
+	bool			  legacy	 = PG_GETARG_BOOL(2);
+	Relation		  index;
+	Buffer			  buffer;
+	GenericXLogState *state;
+	Page			  page;
+	TpIndexMetaPage	  metap;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to set test text configuration")));
+
+	index  = index_open(index_oid, AccessExclusiveLock);
+	buffer = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	metap = (TpIndexMetaPage)PageGetContents(BufferGetPage(buffer));
+	if (metap->magic != TP_METAPAGE_MAGIC ||
+		metap->version != TP_METAPAGE_VERSION)
+		elog(ERROR, "expected a current BM25 metapage");
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
+	metap = (TpIndexMetaPage)PageGetContents(page);
+	metap->text_config_oid = config_oid;
+	if (legacy)
+	{
+		memset(&metap->text_config_schema, 0, sizeof(NameData));
+		memset(&metap->text_config_name, 0, sizeof(NameData));
+	}
+	GenericXLogFinish(state);
+
+	UnlockReleaseBuffer(buffer);
 	index_close(index, AccessExclusiveLock);
 	PG_RETURN_VOID();
 }

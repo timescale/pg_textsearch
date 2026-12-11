@@ -114,6 +114,14 @@ typedef struct TpIndexMetaPageData
 	 * not retain documents whose configured tsvector was empty.
 	 */
 	uint32 capabilities;
+
+	/*
+	 * Text-search configuration identity captured when the index is built.
+	 * These fields are appended without changing the metapage version;
+	 * empty text_config_name marks an index built by an older release.
+	 */
+	NameData text_config_schema;
+	NameData text_config_name;
 } TpIndexMetaPageData;
 
 typedef TpIndexMetaPageData *TpIndexMetaPage;
@@ -164,10 +172,18 @@ StaticAssertDecl(
 		"v8 metapage prefix layout changed - "
 		"backward-compat is broken");
 
+StaticAssertDecl(
+		offsetof(TpIndexMetaPageData, text_config_name) >= 128,
+		"text_config_name must lie above the v1.6.x metapage");
+
 /*
  * Metapage operations
  */
-extern void tp_init_metapage(Page page, Oid text_config_oid);
+extern void tp_init_metapage(
+		Page			page,
+		Oid				text_config_oid,
+		const NameData *text_config_schema,
+		const NameData *text_config_name);
 /* Caller must hold at least BUFFER_LOCK_SHARE on the metapage buffer. */
 extern TpIndexMetaPage tp_metapage_copy_from_page(Relation index, Page page);
 extern TpIndexMetaPage tp_get_metapage(Relation index);
