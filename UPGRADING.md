@@ -188,6 +188,11 @@ configuration or its schema was renamed, update the reloption and REINDEX
 before `pg_upgrade`. After the database upgrade, indexes with a saved
 configuration name resolve by that name until they are next rebuilt.
 
+Renaming a built-in configuration can make an index fail even on the same
+cluster: built-in configurations are resolved by their saved name, not their
+OID. Update the index's `text_config` reloption to the new qualified name and
+REINDEX it after the rename.
+
 The metapage version does not change. Primary and standby binaries can be
 upgraded in either order, and rolling back to v1.6.x or older on the same
 cluster is safe. Rolling back after `pg_upgrade` is not supported.
