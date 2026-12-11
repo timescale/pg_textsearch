@@ -1695,8 +1695,8 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 						get_rel_name(IndexGetRelation(incompatible, false)),
 						get_rel_name(parent_index_oid)),
 				 errhint("Create or REINDEX the child index with the same key "
-						 "columns, text search configurations, k1 and b as "
-						 "the parent index.")));
+						 "columns, WHERE predicate, text search "
+						 "configurations, k1 and b as the parent index.")));
 
 	return result;
 }
