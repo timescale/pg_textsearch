@@ -2032,8 +2032,48 @@ SELECT t.id, v.s FROM mf_rank_fallback t,
      LATERAL (VALUES (:mf_score)) v(s) ORDER BY v.s, t.id;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT t.id, v.s FROM mf_rank_fallback t,
+     LATERAL (VALUES (-(:mf_score))) v(s) ORDER BY v.s, t.id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- Nor can a function in FROM; another of its columns is not a ranking.
+SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
+ORDER BY u.s, t.id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT t.id, u.s FROM mf_rank_fallback t,
+     JSON_TABLE(jsonb_build_object('s', :mf_score), '$'
+                COLUMNS (s float8 PATH '$.s')) AS u
+ORDER BY u.s, t.id;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT t.id, u.g FROM mf_rank_fallback t,
+     ROWS FROM (abs(:mf_score), generate_series(1, 1)) AS u(s, g)
+ORDER BY u.g, t.id;
+ id | g 
+----+---
+  1 | 1
+  2 | 1
+  3 | 1
+  4 | 1
+(4 rows)
+
+-- A whole-row sort key ranks by each of its columns.
+\set mf_whole 'SELECT (x).id, (x).s FROM (SELECT ' :mf_score ' AS s, id FROM mf_rank_fallback) x ORDER BY x'
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
+ whole_row_bound 
+-----------------
+ t
+(1 row)
+
 RESET enable_indexscan;
 SET enable_seqscan = off;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
+ whole_row_bound 
+-----------------
+ t
+(1 row)
+
 BEGIN;
 WITH u AS (UPDATE mf_rank_fallback SET id = id RETURNING id, :mf_score AS s)
 SELECT * FROM u ORDER BY s, id;

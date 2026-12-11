@@ -1867,11 +1867,15 @@ score_needs_field_input(OpExpr *op, BM25OidCache *oids)
 }
 
 /* A sort key that cannot be followed must not hide an unbound field score. */
-static void
-reject_unbound_score(Node *expr, BM25OidCache *oids)
+static bool
+reject_unbound_score(Node *expr, void *oids)
 {
+	if (expr == NULL || IsA(expr, Aggref) || IsA(expr, WindowFunc) ||
+		IsA(expr, SubLink))
+		return false;
 	if (IsA(expr, OpExpr) && score_needs_field_input((OpExpr *)expr, oids))
 		tp_report_cannot_bind_error();
+	return expression_tree_walker(expr, reject_unbound_score, oids);
 }
 
 /*
@@ -1956,9 +1960,20 @@ collect_ordering_score(
 		return;
 	}
 	var = (Var *)expr;
-	if (var->varlevelsup != 0 || var->varattno <= 0 || var->varno <= 0 ||
+	if (var->varlevelsup != 0 || var->varattno < 0 || var->varno <= 0 ||
 		var->varno > list_length(query->rtable))
 		return;
+	if (var->varattno == 0)
+	{
+		/* A whole-row key compares each column of its row. */
+		Var *column	  = copyObject(var);
+		int	 ncolumns = list_length(
+				 rt_fetch(var->varno, query->rtable)->eref->colnames);
+
+		while (column->varattno++ < ncolumns)
+			collect_ordering_score((Node *)column, query_stack, context);
+		return;
+	}
 
 	if (query->setOperations != NULL)
 	{
@@ -2050,6 +2065,30 @@ collect_ordering_score(
 		foreach (lc, rte->values_lists)
 			reject_unbound_score(
 					list_nth(lfirst(lc), var->varattno - 1), context->oids);
+		return;
+	}
+	else if (rte->rtekind == RTE_FUNCTION)
+	{
+		AttrNumber attno = var->varattno;
+		ListCell  *lc;
+
+		/* A function argument is not a scan column, so it cannot bind. */
+		foreach (lc, rte->functions)
+		{
+			RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
+
+			if (attno <= rtfunc->funccolcount)
+			{
+				reject_unbound_score(rtfunc->funcexpr, context->oids);
+				break;
+			}
+			attno -= rtfunc->funccolcount;
+		}
+		return;
+	}
+	else if (rte->rtekind == RTE_TABLEFUNC)
+	{
+		reject_unbound_score((Node *)rte->tablefunc, context->oids);
 		return;
 	}
 	if (subquery == NULL)

@@ -1957,8 +1957,24 @@ SET enable_seqscan = on;
 SET enable_indexscan = off;
 SELECT t.id, v.s FROM mf_rank_fallback t,
      LATERAL (VALUES (:mf_score)) v(s) ORDER BY v.s, t.id;
+SELECT t.id, v.s FROM mf_rank_fallback t,
+     LATERAL (VALUES (-(:mf_score))) v(s) ORDER BY v.s, t.id;
+-- Nor can a function in FROM; another of its columns is not a ranking.
+SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
+ORDER BY u.s, t.id;
+SELECT t.id, u.s FROM mf_rank_fallback t,
+     JSON_TABLE(jsonb_build_object('s', :mf_score), '$'
+                COLUMNS (s float8 PATH '$.s')) AS u
+ORDER BY u.s, t.id;
+SELECT t.id, u.g FROM mf_rank_fallback t,
+     ROWS FROM (abs(:mf_score), generate_series(1, 1)) AS u(s, g)
+ORDER BY u.g, t.id;
+-- A whole-row sort key ranks by each of its columns.
+\set mf_whole 'SELECT (x).id, (x).s FROM (SELECT ' :mf_score ' AS s, id FROM mf_rank_fallback) x ORDER BY x'
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
 RESET enable_indexscan;
 SET enable_seqscan = off;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
 BEGIN;
 WITH u AS (UPDATE mf_rank_fallback SET id = id RETURNING id, :mf_score AS s)
 SELECT * FROM u ORDER BY s, id;
