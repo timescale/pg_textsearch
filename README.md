@@ -708,6 +708,16 @@ Parent index names use the scored row's leaf partition, including for
 standalone scoring. Score rows where the partitioned table is scanned, before
 grouping or set operations; otherwise, name a leaf index explicitly.
 
+PostgreSQL adopts a partition's existing BM25 index by keys alone, without
+comparing analyzers or BM25 parameters, on `CREATE INDEX` on the parent,
+`ALTER TABLE ... ATTACH PARTITION` and `ALTER INDEX ... ATTACH PARTITION`.
+pg_textsearch does not detect an adopted partition index with different
+options, so create matching partition indexes; see
+[ARCHITECTURE.md](ARCHITECTURE.md#query-surface-today). A parent index
+created with `CREATE INDEX ... ON ONLY` stays invalid until every
+partition's index is attached, and a query that names it fails with
+`BM25 index ... is not valid` when it reaches a partition without one.
+
 ### Token and Document Limits
 
 PostgreSQL ignores lexemes longer than 2047 bytes. This mainly affects base64
