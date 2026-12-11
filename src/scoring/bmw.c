@@ -558,7 +558,7 @@ score_segment_single_term_bmw(
 	/* Initialize iterator for this term */
 	if (!tp_segment_posting_iterator_init(&iter, reader, term))
 		return; /* Term not found in segment */
-	iter.force_copy = filter != NULL;
+	iter.force_copy = true;
 
 	if (drive_candidates)
 	{
@@ -1231,9 +1231,9 @@ seek_term_to_doc(TpTermState *ts, uint32 target_doc_id)
 /*
  * Initialize term states for a segment.
  * Returns count of active iterators (terms found in segment).
- * Terms array is sorted by doc ID after initialization.  force_copy keeps
- * iterators from each retaining a buffer lock, bounding the locks held by
- * queries whose clause count is not limited by distinct lexemes.
+ * Terms array is sorted by doc ID after initialization.  Iterators copy
+ * their blocks rather than each retaining a buffer lock, bounding the locks
+ * held by queries whose clause count is not limited by distinct lexemes.
  */
 static int
 init_segment_term_states(
@@ -1241,8 +1241,7 @@ init_segment_term_states(
 		int				 term_count,
 		TpSegmentReader *reader,
 		float4			 k1,
-		float4			 b,
-		bool			 force_copy)
+		float4			 b)
 {
 	int active_count = 0;
 	int term_idx;
@@ -1262,7 +1261,7 @@ init_segment_term_states(
 			continue;
 
 		ts->found			= true;
-		ts->iter.force_copy = force_copy;
+		ts->iter.force_copy = true;
 
 		/* Pre-load skip entries for BMW threshold checks and fast seeking */
 		if (ts->iter.dict_entry.block_count > 0)
@@ -1824,8 +1823,7 @@ score_segment_multi_term_bmw(
 			return;
 	}
 
-	active_count = init_segment_term_states(
-			terms, term_count, reader, k1, b, !legacy_float4);
+	active_count = init_segment_term_states(terms, term_count, reader, k1, b);
 
 	if (active_count == 0)
 	{

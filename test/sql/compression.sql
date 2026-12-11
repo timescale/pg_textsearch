@@ -259,4 +259,30 @@ DROP FUNCTION bm25_test_segment_format(text, text);
 -- Clean up
 DROP TABLE mixed_docs2;
 
+-- BMW scoring copies uncompressed posting blocks rather than holding their
+-- buffer locks while reading other pages of the segment.
+SET pg_textsearch.compress_segments = off;
+CREATE TABLE zc(id int, content text);
+INSERT INTO zc SELECT i, 'apple ' ||
+    (ARRAY['banana', 'cherry', 'date', 'elder'])[1 + i % 4] ||
+    CASE WHEN i % 3 = 0 THEN ' fig' ELSE '' END
+FROM generate_series(1, 12) i;
+CREATE INDEX zc_idx ON zc USING bm25 (content)
+    WITH (text_config = 'english');
+SET enable_seqscan = off;
+-- Before the fix, this failed an assertion on PG19.
+SELECT id,
+    round((content <@> to_bm25query('apple banana', 'zc_idx'))::numeric, 4) s
+FROM zc ORDER BY content <@> to_bm25query('apple banana', 'zc_idx'), id
+LIMIT 5;
+DELETE FROM zc WHERE id IN (1, 2, 5);
+VACUUM zc;
+SELECT bm25_summarize_index('zc_idx') ~ 'dead=3\)' AS has_dead_docs;
+-- Before the fix, this failed an assertion on PG19.
+SELECT id, round((content <@> to_bm25query('apple', 'zc_idx'))::numeric, 4) s
+FROM zc ORDER BY content <@> to_bm25query('apple', 'zc_idx'), id LIMIT 5;
+RESET enable_seqscan;
+RESET pg_textsearch.compress_segments;
+DROP TABLE zc;
+
 DROP EXTENSION pg_textsearch CASCADE;
