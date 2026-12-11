@@ -248,4 +248,48 @@ LIMIT 3;
 -- Cleanup
 DROP TABLE drift2_child CASCADE;
 DROP TABLE drift2_parent CASCADE;
+
+-- A child index scored differently cannot stand in for the parent index.
+CREATE TABLE ip(id int, title text);
+INSERT INTO ip VALUES (1, 'running shoes'), (2, 'run fast');
+CREATE TABLE ic() INHERITS (ip);
+INSERT INTO ic VALUES (3, 'runs daily'), (4, 'walking only'), (5, 'run run');
+CREATE INDEX ip_idx ON ip USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX ic_simple ON ic USING bm25 (title)
+    WITH (text_config = 'simple');
+SET enable_seqscan = off;
+-- Before the fix, this scored ic with ic_simple.
+\set VERBOSITY terse
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+\set VERBOSITY default
+CREATE INDEX ic_en ON ic USING bm25 (title) WITH (text_config = 'english');
+EXPLAIN (COSTS OFF)
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+RESET enable_seqscan;
+
+-- Standalone scoring of an empty parent uses a matching child index.
+CREATE TABLE ep(id int, title text);
+CREATE TABLE ec() INHERITS (ep);
+INSERT INTO ec VALUES (3, 'runs daily'), (4, 'walking only'), (5, 'run run');
+CREATE INDEX ep_idx ON ep USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX ec_simple ON ec USING bm25 (title)
+    WITH (text_config = 'simple');
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+-- Before the fix, this scored ec with ec_simple.
+\set VERBOSITY terse
+SELECT id, round((title <@> to_bm25query('run', 'ep_idx'))::numeric, 4) s
+FROM ep ORDER BY id;
+\set VERBOSITY default
+CREATE INDEX ec_en ON ec USING bm25 (title) WITH (text_config = 'english');
+-- Before the fix, this still scored ec with ec_simple.
+SELECT id, round((title <@> to_bm25query('run', 'ep_idx'))::numeric, 4) s
+FROM ep ORDER BY id;
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+DROP TABLE ip, ep CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

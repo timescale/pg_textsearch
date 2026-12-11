@@ -183,10 +183,24 @@ To turn a one-key index into a title/body index, **create a new multi-key
 index**; `REINDEX` rebuilds the existing definition, it does not add keys.
 After migrating queries, drop the superseded one-key index if applications
 pass a prepared `$1::bm25query`: a generic plan cannot see that value's index
-name and may choose the old sibling, which the scan rejects with
+name and may choose the old sibling. A sibling or inheritance-child index
+(including a TimescaleDB chunk index) serves a query that names another
+index only when it is scored with the same analyzers and BM25 parameters:
+identical keys, expressions, predicate, per-key `text_config`, `k1` and `b`
+as persisted at build time; otherwise the scan fails closed with
 `tpquery index mismatch`. Alternatively, use `plan_cache_mode =
 force_custom_plan` or pass the index name literally to `bm25_query()` or
 `to_bm25query()`.
+
+A generic (`$1`) plan that scans a same-key sibling differing only in `k1`,
+`b` or the partial-index predicate (`WHERE`) now fails with
+`tpquery index mismatch`; before 1.7.0 it returned the named index's scores.
+Name the scanned index, use a custom plan, or drop the sibling.
+
+After `ALTER INDEX ... SET (text_config | k1 | b)` on an inheritance parent
+or hypertable index, REINDEX the parent **and every child or chunk index**.
+A child index created after the ALTER, or a parent reindexed without its
+children, no longer stands in for the parent and fails closed.
 
 **Replicas and rollback:** older binaries cannot read the new v10/V6
 formats. Upgrade every server that reads these indexes before allowing

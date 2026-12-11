@@ -276,11 +276,22 @@ The ranking contract:
   the ordered index scan's scores, in its order apart from ties, for the
   scan's candidates. A generic plan resolves an index name written literally
   in `bm25_query()` or `to_bm25query()`, but cannot see one inside a prepared
-  `$1::bm25query` value. If a same-first-key sibling index remains, that
-  generic plan may choose it and the scan fails closed with
-  `tpquery index mismatch`; drop the superseded index, force a custom plan, or
-  pass the index name literally. Without a Boolean filter in the scan, the
-  candidates are
+  `$1::bm25query` value. A sibling or inheritance-child index (including a
+  TimescaleDB chunk index) serves a query that names another index only when
+  it is scored with the same analyzers and BM25 parameters: identical keys,
+  expressions, predicate, per-key `text_config`, `k1` and `b` as persisted at
+  build time. Otherwise the scan fails closed with `tpquery index mismatch`,
+  the plan with `query specifies index ... but planner chose ...`, or, for an
+  inheritance parent scored standalone, with `BM25 index ... on inheritance
+  child ... does not match the keys or scoring options of index ...`; drop
+  the superseded index, force a custom plan, or pass the index name
+  literally. On a partitioned table, PostgreSQL adopts a partition's
+  existing BM25 index by keys alone, without comparing analyzers or BM25
+  parameters: on `CREATE INDEX` on the partitioned parent,
+  `ALTER TABLE ... ATTACH PARTITION` and `ALTER INDEX ... ATTACH PARTITION`.
+  An adopted leaf index with different options is not detected; create
+  matching leaf indexes, or drop a differing one before creating or
+  attaching. Without a Boolean filter in the scan, the candidates are
   the rows that hit a posting of an analyzed ranked term; hits of a
   zero-weight clause, or of a positive weight that underflows, stay
   candidates at score 0. When a `key @@ tsquery` filter is answered inside

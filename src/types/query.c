@@ -1689,12 +1689,14 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("BM25 index \"%s\" on inheritance child \"%s\" does "
-						"not match the keys of index \"%s\"",
+						"not match the keys or scoring options of index "
+						"\"%s\"",
 						get_rel_name(incompatible),
 						get_rel_name(IndexGetRelation(incompatible, false)),
 						get_rel_name(parent_index_oid)),
-				 errhint("Create the child index with the same key columns, "
-						 "in the same order, as the parent index.")));
+				 errhint("Create or REINDEX the child index with the same key "
+						 "columns, text search configurations, k1 and b as "
+						 "the parent index.")));
 
 	return result;
 }

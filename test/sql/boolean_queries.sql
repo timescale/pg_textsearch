@@ -768,4 +768,25 @@ RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE boolean_null_single;
 
+-- An implicit ORDER BY keeps its index when SELECT names another.
+-- Before the fix, this scanned u_r, which cannot evaluate 'simple'.
+CREATE TABLE u(id int, a text);
+INSERT INTO u VALUES
+    (1, 'quick fox'), (2, 'quick dog'), (3, 'slow fox'), (4, 'quick cat'),
+    (5, 'quickly runs');
+CREATE INDEX u_o ON u USING bm25 (a) WITH (text_config = 'simple');
+CREATE INDEX u_r ON u USING bm25 (a) WITH (text_config = 'english');
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+SET client_min_messages = error;
+EXPLAIN (COSTS OFF)
+SELECT id, round((a <@> to_bm25query('quick', 'u_r'))::numeric, 4) AS s
+FROM u WHERE a @@ 'quick'::tsquery ORDER BY a <@> 'quick', id LIMIT 5;
+SELECT id, round((a <@> to_bm25query('quick', 'u_r'))::numeric, 4) AS s
+FROM u WHERE a @@ 'quick'::tsquery ORDER BY a <@> 'quick', id LIMIT 5;
+RESET client_min_messages;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE u;
+
 DROP EXTENSION pg_textsearch;

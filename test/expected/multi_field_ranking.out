@@ -3647,7 +3647,7 @@ SET enable_bitmapscan=off;
 \set VERBOSITY terse
 SELECT id FROM mfs_parent
 ORDER BY a <@> bm25_query('mfs_parent_idx',bm25_field(2,'needle')), id;
-ERROR:  BM25 index "mfs_swap_idx" on inheritance child "mfs_swap" does not match the keys of index "mfs_parent_idx"
+ERROR:  BM25 index "mfs_swap_idx" on inheritance child "mfs_swap" does not match the keys or scoring options of index "mfs_parent_idx"
 \set VERBOSITY default
 DROP TABLE mfs_swap;
 CREATE TABLE mfs_good() INHERITS (mfs_parent);

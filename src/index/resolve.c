@@ -22,6 +22,7 @@
 #include <nodes/bitmapset.h>
 #include <optimizer/optimizer.h>
 #include <rewrite/rewriteManip.h>
+#include <storage/bufmgr.h>
 #include <utils/acl.h>
 #include <utils/builtins.h>
 #include <utils/fmgroids.h>
@@ -30,6 +31,7 @@
 #include <utils/rel.h>
 #include <utils/syscache.h>
 
+#include "index/metapage.h"
 #include "index/resolve.h"
 
 /*
@@ -421,7 +423,11 @@ tp_anchor_field_attnos(Oid relid, AttrNumber attno)
  * to the parent index (e.g., TimescaleDB hypertables). Instead we check:
  * 1. Both indexes use the BM25 access method
  * 2. The scan index's table inherits from the query index's table
- * 3. Every ordered key matches after translating inherited columns
+ * 3. Every ordered key, expression and the predicate match after translating
+ *    inherited columns
+ * 4. Both are scored alike: the same persisted per-key analyzers, k1 and b.
+ *    A partitioned query index is compared through its leaf on the scan's
+ *    table.
  */
 bool
 tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
@@ -430,6 +436,7 @@ tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
 	Relation query_index;
 	Relation scan_heap;
 	Relation query_heap;
+	Relation leaf = NULL;
 	AttrMap *map;
 	bool	 result	   = true;
 	bool	 whole_row = false;
@@ -471,14 +478,56 @@ tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
 		}
 	}
 	query_exprs = map_variable_attnos(
-			(Node *)RelationGetIndexExpressions(query_index),
+			(Node *)list_make2(
+					RelationGetIndexExpressions(query_index),
+					RelationGetIndexPredicate(query_index)),
 			1,
 			0,
 			map,
 			scan_heap->rd_rel->reltype,
 			&whole_row);
 	result = result && !whole_row &&
-			 equal(query_exprs, RelationGetIndexExpressions(scan_index));
+			 equal(query_exprs,
+				   list_make2(
+						   RelationGetIndexExpressions(scan_index),
+						   RelationGetIndexPredicate(scan_index)));
+	if (query_index->rd_rel->relkind != RELKIND_PARTITIONED_INDEX)
+		leaf = query_index;
+	else if (result)
+	{
+		List	 *indexes = RelationGetIndexList(scan_heap);
+		ListCell *lc;
+
+		foreach (lc, indexes)
+		{
+			if (oid_inherits_from(lfirst_oid(lc), query_index_oid))
+			{
+				leaf = index_open(lfirst_oid(lc), AccessShareLock);
+				break;
+			}
+		}
+		list_free(indexes);
+	}
+	result = result && leaf != NULL &&
+			 leaf->rd_rel->relkind == RELKIND_INDEX &&
+			 scan_index->rd_rel->relkind == RELKIND_INDEX &&
+			 leaf->rd_index->indisvalid && scan_index->rd_index->indisvalid &&
+			 RelationGetNumberOfBlocks(leaf) > 0 &&
+			 RelationGetNumberOfBlocks(scan_index) > 0;
+	if (result)
+	{
+		TpIndexMetaPage qm = tp_get_metapage(leaf);
+		TpIndexMetaPage sm = tp_get_metapage(scan_index);
+
+		for (int i = 0; result && i < key_count; i++)
+			result = qm->fields[i].text_config_oid ==
+					 sm->fields[i].text_config_oid;
+		result = result && qm->k1 == sm->k1 && qm->b == sm->b;
+		pfree(qm);
+		pfree(sm);
+	}
+	if (leaf != NULL && leaf != query_index)
+		index_close(leaf, AccessShareLock);
 	free_attrmap(map);
 	table_close(query_heap, AccessShareLock);
 	table_close(scan_heap, AccessShareLock);

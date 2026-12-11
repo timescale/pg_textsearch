@@ -176,11 +176,18 @@ EXECUTE article_search(bm25_query(
 ```
 
 With a generic prepared plan, a `$1::bm25query` value does not expose its
-index name to the planner. If another BM25 index on the same first key is
-available, a generic plan can choose that sibling and fail closed with
-`tpquery index mismatch`. Drop a superseded index after migrating its users,
-set `plan_cache_mode = force_custom_plan`, or pass the index name literally
-to `bm25_query()` or `to_bm25query()`; those forms work with generic plans.
+index name to the planner, so the plan may scan another BM25 index on the
+same first key. A sibling or inheritance-child index (including a
+TimescaleDB chunk index) serves a query that names another index only when
+it is scored with the same analyzers and BM25 parameters: identical keys,
+expressions, predicate, per-key `text_config`, `k1` and `b` as persisted at
+build time. Otherwise the scan fails closed with `tpquery index mismatch`,
+the plan with `query specifies index ... but planner chose ...`, or, for an
+inheritance parent scored standalone, with `BM25 index ... on inheritance
+child ... does not match the keys or scoring options of index ...`. Drop a
+superseded index after migrating its users, set
+`plan_cache_mode = force_custom_plan`, or pass the index name literally to
+`bm25_query()` or `to_bm25query()`; those forms work with generic plans.
 
 **Candidates and ties:** without a pushed-down Boolean filter, the ranked
 index scan returns the union of documents matching any analyzed clause

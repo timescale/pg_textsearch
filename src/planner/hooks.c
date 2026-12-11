@@ -3740,6 +3740,9 @@ fix_bm25_indexpaths(
 			continue;
 
 		indexpath->indexinfo = correct_indexinfo;
+		/* ORDER BY still ranks by the original index. */
+		if (tp_indexpath_requires_other_index(indexpath))
+			indexpath->indexinfo = find_index_opt_info(rel, index_oid);
 	}
 }
 

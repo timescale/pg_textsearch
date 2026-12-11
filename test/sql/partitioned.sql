@@ -461,4 +461,34 @@ RESET enable_indexscan;
 
 DROP TABLE leaf_parent CASCADE;
 RESET enable_seqscan;
+
+-- An unattached leaf index stands in for the partitioned index only when it
+-- is scored like the attached leaf index.
+CREATE TABLE pt(id int, title text) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100);
+INSERT INTO pt VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (4, 'walking only');
+CREATE INDEX pt_idx ON pt USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX pt1_extra ON pt1 USING bm25 (title)
+    WITH (text_config = 'english');
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE pt_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM pt ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+DROP INDEX pt1_extra;
+CREATE INDEX pt1_simple ON pt1 USING bm25 (title)
+    WITH (text_config = 'simple');
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+-- Before the fix, this returned only row 2, scored by pt1_simple.
+\set VERBOSITY sqlstate
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+\set VERBOSITY default
+DEALLOCATE pt_q;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+DROP TABLE pt;
 DROP EXTENSION pg_textsearch CASCADE;
