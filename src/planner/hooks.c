@@ -1533,12 +1533,15 @@ typedef struct PartitionScoreContext
 	Plan		 *plan;
 	Query		 *query;
 	List		 *query_stack;
+	Query		 *root; /* the query whose sort keys are followed */
 	/* (owning query, score) pairs, matched only within their owner */
 	List *ordering_scores;
 	List *ranked_scores; /* every score a sort clause ranks by */
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
-	List *ctes;			  /* recursive CTE columns being followed */
+	/* the followed input is a VALUES entry or function, not a scan */
+	bool  reject_field_input;
+	List *followed[2][2]; /* columns followed, by mode */
 } PartitionScoreContext;
 
 /*
@@ -1905,6 +1908,22 @@ collect_nested_score(Node *node, void *arg)
 }
 
 /*
+ * A column's lexical query stack is fixed, so following it again in the same
+ * mode collects nothing new; this also ends recursive self-references.
+ */
+static bool
+column_followed(PartitionScoreContext *context, TargetEntry *tle)
+{
+	List **followed = &context->followed[context->reject_field_input]
+										[context->rows_preserved];
+
+	if (list_member_ptr(*followed, tle))
+		return true;
+	*followed = lappend(*followed, tle);
+	return false;
+}
+
+/*
  * Follow a sort key through subquery and CTE columns to the score defining
  * it, which a pulled-up subquery or inlined CTE can expose to index paths.
  */
@@ -1919,13 +1938,21 @@ collect_ordering_score(
 	List		  *substack = NIL;
 	TargetEntry	  *tle;
 	bool		   preserved = context->rows_preserved;
-	List		  *ctes		 = context->ctes;
+	bool		   reject	 = context->reject_field_input;
 	bool		   recursive = false;
 
+	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
 	if (is_bm25_score_opexpr(expr, context->oids))
 	{
 		Var *tableoid;
 
+		if (reject)
+		{
+			if (score_needs_field_input((OpExpr *)expr, context->oids))
+				tp_report_cannot_bind_error();
+			return;
+		}
 		/* The query defining a score owns it, even through a Var. */
 		context->ranked_scores =
 				lappend(context->ranked_scores, list_make2(query, expr));
@@ -1960,7 +1987,21 @@ collect_ordering_score(
 		return;
 	}
 	var = (Var *)expr;
-	if (var->varlevelsup != 0 || var->varattno < 0 || var->varno <= 0 ||
+	if (var->varlevelsup != 0)
+	{
+		/* A followed subquery's outer column is the ranked query's own. */
+		List *outer = list_copy_tail(query_stack, var->varlevelsup);
+
+		if (list_member_ptr(outer, context->root))
+		{
+			var				 = copyObject(var);
+			var->varlevelsup = 0;
+			collect_ordering_score((Node *)var, outer, context);
+		}
+		list_free(outer);
+		return;
+	}
+	if (var->varattno < 0 || var->varno <= 0 ||
 		var->varno > list_length(query->rtable))
 		return;
 	if (var->varattno == 0)
@@ -2002,10 +2043,11 @@ collect_ordering_score(
 			context->rows_preserved = preserved &&
 									  (subquery->setOperations != NULL ||
 									   query_preserves_score_rows(subquery));
-			collect_ordering_score(
-					(Node *)tle->expr,
-					lcons(subquery, list_copy(query_stack)),
-					context);
+			if (column_followed(context, tle))
+				continue;
+			substack = lcons(subquery, list_copy(query_stack));
+			collect_ordering_score((Node *)tle->expr, substack, context);
+			list_free(substack);
 		}
 		context->rows_preserved = preserved;
 		return;
@@ -2062,9 +2104,14 @@ collect_ordering_score(
 	{
 		ListCell *lc;
 
+		/* A VALUES entry or function input is not a scan column. */
+		context->reject_field_input = true;
 		foreach (lc, rte->values_lists)
-			reject_unbound_score(
-					list_nth(lfirst(lc), var->varattno - 1), context->oids);
+			collect_ordering_score(
+					list_nth(lfirst(lc), var->varattno - 1),
+					query_stack,
+					context);
+		context->reject_field_input = reject;
 		return;
 	}
 	else if (rte->rtekind == RTE_FUNCTION)
@@ -2072,23 +2119,26 @@ collect_ordering_score(
 		AttrNumber attno = var->varattno;
 		ListCell  *lc;
 
-		/* A function argument is not a scan column, so it cannot bind. */
+		context->reject_field_input = true;
 		foreach (lc, rte->functions)
 		{
 			RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
 
 			if (attno <= rtfunc->funccolcount)
 			{
-				reject_unbound_score(rtfunc->funcexpr, context->oids);
+				collect_ordering_score(rtfunc->funcexpr, query_stack, context);
 				break;
 			}
 			attno -= rtfunc->funccolcount;
 		}
+		context->reject_field_input = reject;
 		return;
 	}
 	else if (rte->rtekind == RTE_TABLEFUNC)
 	{
-		reject_unbound_score((Node *)rte->tablefunc, context->oids);
+		context->reject_field_input = true;
+		collect_ordering_score((Node *)rte->tablefunc, query_stack, context);
+		context->reject_field_input = reject;
 		return;
 	}
 	if (subquery == NULL)
@@ -2098,8 +2148,7 @@ collect_ordering_score(
 			subquery->commandType == CMD_SELECT ? subquery->targetList
 												: subquery->returningList,
 			var->varattno);
-	/* A self-reference reads rows its base term already scored. */
-	if (tle == NULL || tle->resjunk || list_member_ptr(ctes, tle))
+	if (tle == NULL || tle->resjunk)
 		return;
 	/* RETURNING scores the modified row, whose fields are not carried. */
 	if (subquery->commandType != CMD_SELECT)
@@ -2108,11 +2157,10 @@ collect_ordering_score(
 	context->rows_preserved = preserved && !recursive &&
 							  (subquery->setOperations != NULL ||
 							   query_preserves_score_rows(subquery));
-	if (recursive)
-		context->ctes = lcons(tle, list_copy(ctes));
-	collect_ordering_score((Node *)tle->expr, substack, context);
+	if (!column_followed(context, tle))
+		collect_ordering_score((Node *)tle->expr, substack, context);
+	list_free(substack);
 	context->rows_preserved = preserved;
-	context->ctes			= ctes;
 }
 
 static bool
@@ -2132,6 +2180,8 @@ collect_ordering_scores_walker(Node *node, void *arg)
 		context->query_stack = lcons(query, list_copy(saved));
 		/* A grouped sort key still needs its clause field bound per row. */
 		context->rows_preserved = query_preserves_score_rows(query);
+		context->root			= query;
+		memset(context->followed, 0, sizeof(context->followed));
 		foreach (lc, query->sortClause)
 			collect_ordering_score(
 					(Node *)get_sortgroupclause_expr(

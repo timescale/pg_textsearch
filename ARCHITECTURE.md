@@ -348,7 +348,8 @@ The ranking contract:
   `GROUP BY` or `DISTINCT`) is a ranking, as is an expression of a score in
   that ordering, such as a negation, cast, `COALESCE` or merged join column.
   Any other use of a score, such as an aggregate, a window `ORDER BY`, a
-  `WHERE` filter in a query without that ordering, or a plain projection,
+  sublink or scalar subquery (`ORDER BY (SELECT a.s)`, `s IN (SELECT ...)`),
+  a `WHERE` filter in a query without that ordering, or a plain projection,
   is operator evaluation: it scores the left operand's text with the
   requested field's analyzer, statistics and weight. For a typed
   later field anchored on the first key, that is the first key's text, not

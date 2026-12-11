@@ -203,12 +203,13 @@ tables where PostgreSQL may prefer a sequential scan.
 A single-clause typed query can be evaluated standalone. In a ranking,
 including an `ORDER BY` expression of the score such as `-(score)`, it
 uses the requested column of the anchored row; without the query's own
-`ORDER BY`, it scores the supplied left-hand text with the requested field's
-analyzer/statistics/weight instead. A heap plan can include non-candidate
-rows at score zero and does not guarantee CTID tie ordering; a standalone
-SQL NULL operand can yield NULL. Do not treat standalone evaluation as an
-interchangeable candidate filter, or use numeric BM25 score thresholds as
-a generic text-match predicate.
+`ORDER BY`, or inside a sublink such as `ORDER BY (SELECT a.s)` or
+`s IN (SELECT ...)`, it scores the supplied left-hand text with the
+requested field's analyzer/statistics/weight instead. A heap plan can
+include non-candidate rows at score zero and does not guarantee CTID tie
+ordering; a standalone SQL NULL operand can yield NULL. Do not treat
+standalone evaluation as an interchangeable candidate filter, or use
+numeric BM25 score thresholds as a generic text-match predicate.
 
 Legacy `to_bm25query(text, index_name)` and implicit text queries still
 select the first key. Concatenation/array expression indexes remain useful

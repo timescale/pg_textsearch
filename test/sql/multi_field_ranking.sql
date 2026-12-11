@@ -1899,6 +1899,38 @@ FROM (WITH RECURSIVE c(id, s, x, n) AS (
           SELECT id, 0::float8, :mf_score, 0 FROM mf_rank_fallback
           UNION ALL SELECT id, x, x, n + 1 FROM c WHERE n < 1)
       SELECT id, s FROM c WHERE n = 1 ORDER BY s, id) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS recursive_cte_rotated_bound
+FROM (WITH RECURSIVE c(id, s, x, y, n) AS (
+          SELECT id, 0::float8, 0::float8, :mf_score, 0 FROM mf_rank_fallback
+          UNION ALL SELECT id, x, y, s, n + 1 FROM c WHERE n < 2)
+      SELECT id, s FROM c WHERE n = 2 ORDER BY s, id) r;
+-- Following sort-key columns stays linear in densely self-referencing CTEs.
+SET statement_timeout = '10s';
+DO $$
+DECLARE
+    total text := (SELECT string_agg('c' || i, ' + ' ORDER BY i)
+                   FROM generate_series(1, 14) i);
+    score text := ', (SELECT min(title <@> to_bm25query(''running'', '
+                  '''mf_rank_fallback_idx'')) FROM mf_rank_fallback) FROM ';
+    q     text;
+BEGIN
+    SELECT format('WITH RECURSIVE r(%s, n) AS (SELECT %s, 0 UNION ALL '
+                  'SELECT %s, n + 1 FROM r WHERE n < 2) '
+                  'SELECT r.c1%sr ORDER BY r.c1',
+                  string_agg('c' || i, ', ' ORDER BY i),
+                  string_agg('0::float8', ', '),
+                  string_agg(total, ', '), score)
+    INTO q FROM generate_series(1, 14) i;
+    EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
+    SELECT format('WITH c0 AS MATERIALIZED (SELECT 0::float8 AS s), %s '
+                  'SELECT s%sc40 ORDER BY s',
+                  string_agg(format('c%s AS MATERIALIZED (SELECT a.s + b.s '
+                                    'AS s FROM c%s a, c%s b)', i, i - 1,
+                                    i - 1), ', ' ORDER BY i), score)
+    INTO q FROM generate_series(1, 40) i;
+    EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
+END $$;
+RESET statement_timeout;
 -- A sort key that is an expression of a score ranks by that score.
 \set mf_neg :mf_rows ' ORDER BY -(' :mf_score ') DESC, id'
 \set mf_coalesce :mf_rows ' ORDER BY coalesce(' :mf_score ', 0), id'
@@ -1959,6 +1991,10 @@ SELECT t.id, v.s FROM mf_rank_fallback t,
      LATERAL (VALUES (:mf_score)) v(s) ORDER BY v.s, t.id;
 SELECT t.id, v.s FROM mf_rank_fallback t,
      LATERAL (VALUES (-(:mf_score))) v(s) ORDER BY v.s, t.id;
+SELECT t.id, v.s FROM mf_rank_fallback t,
+     LATERAL (VALUES (coalesce(:mf_score, 0))) v(s) ORDER BY v.s, t.id;
+SELECT a.id, v.s FROM (:mf_rows) a, LATERAL (VALUES (a.s)) v(s)
+ORDER BY v.s, a.id;
 -- Nor can a function in FROM; another of its columns is not a ranking.
 SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
 ORDER BY u.s, t.id;
@@ -1972,9 +2008,25 @@ ORDER BY u.g, t.id;
 -- A whole-row sort key ranks by each of its columns.
 \set mf_whole 'SELECT (x).id, (x).s FROM (SELECT ' :mf_score ' AS s, id FROM mf_rank_fallback) x ORDER BY x'
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
+-- A lateral subquery's outer score column is the ranked query's own.
+\set mf_lateral 'SELECT a.id, -l.x AS s FROM (' :mf_rows ') a, LATERAL (SELECT -a.s AS x) l ORDER BY l.x DESC, a.id'
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS lateral_bound
+FROM (SELECT a.id, l.x AS s FROM (:mf_rows) a, LATERAL (SELECT a.s AS x) l
+      ORDER BY l.x, a.id) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS lateral_neg_bound
+FROM (:mf_lateral) r;
+-- A sublink's own sort key over an outer score is operator evaluation.
+SELECT a.id, a.s, (SELECT 1 ORDER BY a.s LIMIT 1) AS one
+FROM (:mf_rows) a ORDER BY a.id;
 RESET enable_indexscan;
 SET enable_seqscan = off;
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS whole_row_bound FROM (:mf_whole) r;
+SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS lateral_neg_bound
+FROM (:mf_lateral) r;
+SELECT t.id, v.s FROM mf_rank_fallback t,
+     LATERAL (VALUES (-(:mf_score))) v(s) ORDER BY v.s, t.id LIMIT 2;
+SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
+ORDER BY u.s, t.id LIMIT 2;
 BEGIN;
 WITH u AS (UPDATE mf_rank_fallback SET id = id RETURNING id, :mf_score AS s)
 SELECT * FROM u ORDER BY s, id;
@@ -1989,6 +2041,16 @@ WITH d AS (DELETE FROM mf_rank_fallback t
            USING (SELECT id, body, :mf_score AS s FROM mf_rank_fallback) sub
            WHERE t.id = sub.id RETURNING sub.id, sub.s, sub.body)
 SELECT id, s FROM d ORDER BY s, id;
+ROLLBACK;
+BEGIN;
+WITH u AS (UPDATE mf_rank_fallback t SET id = t.id FROM (:mf_rows) sub
+           WHERE t.id = sub.id RETURNING sub.id, sub.s)
+SELECT * FROM u ORDER BY s, id;
+ROLLBACK;
+BEGIN;
+WITH m AS (MERGE INTO mf_rank_fallback t USING (:mf_rows) sub ON t.id = sub.id
+           WHEN MATCHED THEN UPDATE SET id = t.id RETURNING sub.id, sub.s)
+SELECT * FROM m ORDER BY s, id;
 ROLLBACK;
 DROP TABLE mf_rank_fallback;
 -- The requested field may have a different input type from the anchor.
