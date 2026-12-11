@@ -1995,9 +1995,10 @@ collect_ordering_score(
 
 		if (list_member_ptr(outer, context->root))
 		{
-			var				 = copyObject(var);
-			var->varlevelsup = 0;
-			collect_ordering_score((Node *)var, outer, context);
+			Var column = *var;
+
+			column.varlevelsup = 0;
+			collect_ordering_score((Node *)&column, outer, context);
 		}
 		list_free(outer);
 		return;
@@ -2008,12 +2009,12 @@ collect_ordering_score(
 	if (var->varattno == 0)
 	{
 		/* A whole-row key compares each column of its row. */
-		Var *column	  = copyObject(var);
-		int	 ncolumns = list_length(
-				 rt_fetch(var->varno, query->rtable)->eref->colnames);
+		Var column	 = *var;
+		int ncolumns = list_length(
+				rt_fetch(var->varno, query->rtable)->eref->colnames);
 
-		while (column->varattno++ < ncolumns)
-			collect_ordering_score((Node *)column, query_stack, context);
+		while (column.varattno++ < ncolumns)
+			collect_ordering_score((Node *)&column, query_stack, context);
 		return;
 	}
 

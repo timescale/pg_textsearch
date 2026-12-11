@@ -1935,6 +1935,14 @@ BEGIN
                                     ORDER BY i))
     INTO q FROM generate_series(1, 40) i;
     EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
+    SELECT format('SELECT l.x%s(SELECT id, 0::float8 AS s FROM '
+                  'mf_rank_fallback) a, LATERAL (SELECT f40.s AS x FROM '
+                  'abs(a.s) f0(s), %s) l ORDER BY l.x',
+                  score, string_agg(format('abs(f%s.s + f%s.s) f%s(s)',
+                                           i - 1, i - 1, i), ', '
+                                    ORDER BY i))
+    INTO q FROM generate_series(1, 40) i;
+    EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
 END $$;
 RESET statement_timeout;
 -- A sort key that is an expression of a score ranks by that score.
@@ -2021,6 +2029,10 @@ FROM (SELECT a.id, l.x AS s FROM (:mf_rows) a, LATERAL (SELECT a.s AS x) l
       ORDER BY l.x, a.id) r;
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS lateral_neg_bound
 FROM (:mf_lateral) r;
+-- A lateral CTE's outer score column cannot bind.
+SELECT a.id, l.x FROM (:mf_rows) a,
+     LATERAL (WITH c AS (SELECT a.s AS x) SELECT x FROM c) l
+ORDER BY l.x, a.id;
 -- A sublink's own sort key over an outer score is operator evaluation.
 SELECT a.id, a.s, (SELECT 1 ORDER BY a.s LIMIT 1) AS one
 FROM (:mf_rows) a ORDER BY a.id;
