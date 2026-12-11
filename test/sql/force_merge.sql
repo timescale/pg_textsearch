@@ -278,9 +278,13 @@ BEGIN
         RAISE EXCEPTION 'single L1 layout was not constructed: %',
                         single_summary;
     END IF;
-    IF regexp_count(deep_summary, 'L[0-7] Segment [0-9]+:') <> 1
-       OR deep_summary !~ 'L1 Segment 1:' THEN
-        RAISE EXCEPTION 'deep cascade did not settle at one L1 segment: %',
+    -- The one-page last spill sits outside the three-page L1's
+    -- factor-of-two consolidation window, so it stays an L0 tail.
+    IF regexp_count(deep_summary, 'L[0-7] Segment [0-9]+:') <> 2
+       OR deep_summary !~ E'L0 Segment 1: [^\n]*, docs=1\n'
+       OR deep_summary !~ E'L1 Segment 1: [^\n]*, docs=255\n'
+       OR bm25_needs_compaction('force_tier_deep_idx'::regclass) THEN
+        RAISE EXCEPTION 'deep cascade did not settle at L1 plus L0 tail: %',
                         deep_summary;
     END IF;
     IF regexp_count(mixed_summary, 'L[0-7] Segment [0-9]+:') <> 2

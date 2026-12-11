@@ -64,11 +64,23 @@ error() {
 }
 
 # -------------------------------------------------------------------
-# Cleanup. Each script's main() should `trap repl_cleanup EXIT INT TERM`
-# AFTER setting PRIMARY_DIR/STANDBY_DIR/STANDBY2_DIR.
+# Cleanup. Each script's main() should `trap repl_cleanup EXIT` AFTER
+# setting PRIMARY_DIR/STANDBY_DIR/STANDBY2_DIR, and install the signal
+# handlers with `repl_trap_signals`.
+#
+# A script that needs extra teardown wraps this in its own EXIT
+# handler. Such a wrapper must save `$?` on entry and pass it here as
+# $1, because its own teardown commands destroy the script's real exit
+# status. Do NOT try to restore the status with a `(exit "$rc")`
+# subshell: under `set -e` a non-zero one aborts the trap handler, so
+# the wrapper never reaches this function and nothing is cleaned up.
+#
+# Teardown itself runs with errexit off, so one failing stop or
+# `rm -rf` cannot leave the remaining instances running.
 # -------------------------------------------------------------------
 repl_cleanup() {
-    local exit_code=$?
+    local exit_code=${1:-$?}
+    set +e
     log "Cleaning up replication test environment..."
     if [ $exit_code -ne 0 ]; then
         warn "Test failed - dumping logs:"
@@ -92,12 +104,23 @@ repl_cleanup() {
     done
     for dir in "${PRIMARY_DIR:-}" "${STANDBY_DIR:-}" \
                "${STANDBY2_DIR:-}"; do
-        [ -z "$dir" ] || rm -rf "${dir}"
+        [ -z "$dir" ] || rm -rf "${dir}" || true
     done
     if [ -n "${REPL_OWNED_SOCKET_DIR:-}" ]; then
         rm -rf "${REPL_OWNED_SOCKET_DIR}"
     fi
     exit $exit_code
+}
+
+# Signal handlers must be SEPARATE from the EXIT handler. With a
+# combined `trap handler EXIT INT TERM`, the handler runs on a signal
+# with `$?` still 0, so SIGINT and SIGTERM are reported as success.
+# These set the conventional 128+N status and exit, which fires the
+# EXIT trap exactly once to do the real teardown while preserving the
+# signal status.
+repl_trap_signals() {
+    trap 'trap - INT TERM; exit 130' INT
+    trap 'trap - INT TERM; exit 143' TERM
 }
 
 # -------------------------------------------------------------------

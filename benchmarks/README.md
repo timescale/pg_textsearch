@@ -26,6 +26,41 @@ python3 run_build_memory.py
 
 ## Datasets
 
+### Multi-Field SQL Gold Set (No Download)
+
+From the repository root, on PostgreSQL 17 or newer:
+
+```bash
+# Generate without installing pg_textsearch in this database.
+psql -Xq -v ON_ERROR_STOP=1 -v emit=1 \
+    -f benchmarks/sql/multi_field_gold.sql > /tmp/multi_field_gold.csv
+diff --strip-trailing-cr -u benchmarks/expected/multi_field_gold.csv \
+    /tmp/multi_field_gold.csv
+
+# Also check the public typed index scan (extension installed/preloaded).
+psql -Xq -v ON_ERROR_STOP=1 -f benchmarks/sql/multi_field_gold.sql
+```
+
+The eight original synthetic documents reuse the small corpus in
+`test/sql/multi_field_ranking.sql`; no external dataset is redistributed.
+The checked-in CSV was generated on PostgreSQL 17.11 by the existing
+`multi_field_bm25_reference()` in `test/sql/validation.sql`, **not** by the
+extension's exhaustive scorer. Generation runs before any BM25 index is
+created and also works in a database with only `plpgsql` installed.
+Everything runs in a rolled-back transaction.
+
+The five queries cover independent field statistics, English vs. simple
+analysis, NULL/empty/stopword-only fields, repeated query terms, missing
+terms, weighted sums and zero-weight candidates. The reference uses
+index-wide document count for IDF, per-field populated-document averages,
+and quantized field lengths. CSV scores are **positive** BM25 rounded to
+four decimals; `<@>` returns their negatives. Ties use insertion-order CTIDs,
+reported as stable document IDs. These are mathematical ranking fixtures,
+not human relevance judgments or a performance result. The ordinary
+`multi_field_gold` regression verifies both CSV/reference equality and
+the public typed index scan; broader lifecycle coverage remains in
+`multi_field_ranking`.
+
 ### Cranfield Collection (Quick Validation)
 - **Size:** 1,400 aerodynamics abstracts, 225 queries
 - **Purpose:** Quick validation of BM25 correctness and basic performance
@@ -37,6 +72,137 @@ python3 run_build_memory.py
 - **Source:** [Microsoft MS MARCO](https://microsoft.github.io/msmarco/)
 - **Download:** ~2GB compressed
 - **Time:** Index build may take 30+ minutes depending on hardware
+
+### MS MARCO v2 Title/Body (Optional Multi-Field)
+
+Use the **document** corpus, not the 138M-passage collection used by the
+existing v2 runner. The [official dataset description][msmarco-v2] specifies
+11,959,635 documents in a tar of 60 gzipped JSONL files (about 32.3 GiB).
+`docid`, `title` and `body` are retained; URL/headings are not indexed.
+The query source is the document-ranking **dev1** set,
+`docv2_dev_queries.tsv` (4,552 queries), not passage queries.
+
+The script requires Python 3.10+ and `psql`; no Python packages. Downloads
+are deliberately separate. **Nothing in ordinary tests downloads data.**
+Allow space for the archive, converted CSV, heap, index and WAL; the
+100K-document prefix below is a smoke/scale sample, not the full collection
+or a statistically representative sample. `--limit 0` selects all documents.
+The whole archive is hashed even when only a prefix is converted.
+
+Run these commands from the repository root on the database server, using
+a disposable database and the extension built from this checkout:
+
+```bash
+# Build/install, configure shared_preload_libraries and restart as usual.
+revision=$(git rev-parse HEAD)
+mkdir -p benchmarks/datasets/msmarco-v2/data
+data="$PWD/benchmarks/datasets/msmarco-v2/data"
+base=https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking
+curl -fL --retry 3 "$base/msmarco_v2_doc.tar" \
+    -o "$data/msmarco_v2_doc.tar"
+curl -fL --retry 3 "$base/docv2_dev_queries.tsv" \
+    -o "$data/docv2_dev_queries.tsv"
+
+runner=benchmarks/datasets/msmarco-v2/multi_field.py
+python3 "$runner" prepare \
+    --corpus "$data/msmarco_v2_doc.tar" \
+    --queries "$data/docv2_dev_queries.tsv" \
+    --output "$data/title-body-100k" --limit 100000 --query-limit 100
+
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=msmarco_multifield
+createdb "$PGDATABASE"
+hardware="$(uname -a; lscpu; free -h; lsblk -d -o NAME,MODEL,SIZE,ROTA)"
+python3 "$runner" run --data "$data/title-body-100k" \
+    --output benchmarks/results/title-body-100k \
+    --extension-revision "$revision" --hardware "$hardware" \
+    --top-k 10 --repetitions 5
+```
+
+Set `PGUSER`/`.pgpass` as needed, never put passwords in arguments. The
+runner refuses to connect unless `--dbname` (a database name or libpq
+conninfo), `PGDATABASE` or `PGSERVICE` names the target explicitly; it
+then records the resolved database, role, server address/port and
+postmaster start time in `versions.csv` and `summary.json`. For a
+remote server, `--hardware` must describe the **server**, not the client.
+Include VM/container CPU and memory limits and disk type. Both output
+directories must be new. The runner creates `pgts_mf_bench` and refuses to
+overwrite an existing schema; it never drops data. Retain the schema for
+inspection or delete only your disposable database when finished.
+
+Preparation records input filenames, SHA-256 hashes, shard order, row
+counts, prefix limits and exact arguments in `manifest.json`; CSV hashes
+are checked again before loading. Empty strings remain empty strings.
+Use `--label` to identify a different corpus or synthetic smoke data
+honestly. Source URLs above were reachable on 2026-12-09; the document
+archive reported 34,648,862,720 bytes. Corpus contents are not checked in.
+
+The workload is deliberately fixed: English analysis on both fields,
+`k1=1.2`, `b=0.75`, title weight 2, body weight 1, same text in both
+clauses, no Boolean filter, one client and an explicit typed top-k query.
+This is a weighted sum of field BM25 scores, **not BM25F**. It records
+index-build seconds, heap/index bytes, PostgreSQL/extension versions,
+relevant settings, the supplied binary-build revision, runner revision,
+dirty-tree state, hardware description and exact executable SQL.
+`results.csv` preserves document IDs/negative scores; `samples.csv`
+preserves every analyzed plan and server execution time. Each query first
+runs once unmeasured, then five times by default. `enable_seqscan=off`
+requests the BM25 path; a run fails unless each measured plan uses it.
+
+`summary.json` reports per-query median/min/max **server execution**
+milliseconds, including EXPLAIN instrumentation overhead but excluding
+client/network and planning time. These are warm-query, sequential timings,
+not cold-cache latency, concurrent throughput, or relevance metrics.
+No qrels are used; a prefix corpus cannot support full-corpus recall claims.
+After creating its output directory, a failed run returns nonzero and
+leaves `status: error` plus any SQL logs, never a success-shaped partial
+measurement. The schema may be partially populated.
+
+#### Validation and comparison status
+
+Besides synthetic checks, a bounded run on 2026-12-09 used the first 1,000
+documents from `msmarco_v2_doc/msmarco_doc_00.gz` and the first 100 official
+dev1 queries. An HTTP 206 response supplied the first 16 MiB of the tar;
+the complete query file added 191,992 bytes. The document prefix was
+repacked as a valid, explicitly derived sample tar, not passed off as the
+full archive. The source gzip trailer/CRC was unavailable from that range.
+On PostgreSQL 17.11, all 500 measured plans used `documents_bm25`;
+10 queries returned no hits. This is a small, biased warm-query smoke run,
+not full-corpus performance or relevance evidence. Runner and extension
+source revision: `6427368570a819f4b3198eb3492ed89e9ad8d31c`, whose C sources
+are those of `dc2159fad47006b8f6c3611ed70d3fd3d3e8ed6f`; later extension
+changes were not re-measured.
+
+No title/body comparative numbers are claimed. The validation host had no
+`pg_search` installation and no running Docker engine. The existing
+ParadeDB passage scripts are **not** an apples-to-apples title/body baseline,
+and current [ParadeDB field/tokenizer syntax][paradedb-text] also differs
+from those scripts.
+
+For a publishable comparison, pin a ParadeDB release on a separate server
+or database (the extensions' access methods can conflict), import these
+exact CSVs, and keep hardware, PostgreSQL version/settings, build workers,
+field weights, query set/order, top-k, warmups and cache state identical.
+Verify both plans use their native indexes. Check analyzed tokens,
+stopwords, repeated query terms, sparse-field average lengths and IDF
+denominators before calling scores/rankings equivalent: "English" and
+matching `k1`/`b` alone do not prove equivalence. Record result overlap and
+explain ranking differences rather than treating raw scores as a speed
+comparison. Until those checks can be run, this is a reproducible
+pg_textsearch workload, not evidence that either engine is faster.
+
+[msmarco-v2]: https://microsoft.github.io/msmarco/TREC-Deep-Learning.html
+[paradedb-text]: https://www.paradedb.com/docs/reference/indexing/field-types/text
+
+The small converter/failure checks run with
+`make test-multi-field-benchmark`. To include the SQL runner end to end,
+point `PGHOST`, `PGPORT`, `PGUSER` and `PGDATABASE` (or `PGSERVICE`) at a
+fresh disposable database with the extension preloaded, then run:
+
+```bash
+MULTI_FIELD_BENCHMARK_TEST=1 \
+MULTI_FIELD_EXTENSION_REVISION="$(git rev-parse HEAD)" \
+python3 test/scripts/multi_field_benchmark_test.py
+```
 
 ### Wikipedia (Real-World Content)
 - **Size:** Configurable (10K, 100K, 1M, or full ~6M articles)

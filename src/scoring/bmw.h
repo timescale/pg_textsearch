@@ -12,10 +12,12 @@
 #include <postgres.h>
 
 #include <storage/itemptr.h>
+#include <tsearch/ts_type.h>
 #include <utils/memutils.h>
 
 #include "index/source.h"
 #include "index/state.h"
+#include "scoring/bm25.h"
 #include "segment/graph_snapshot.h"
 #include "segment/io.h"
 #include "segment/segment.h"
@@ -30,6 +32,10 @@
  * Supports deferred CTID resolution: segment results store (seg_block, doc_id)
  * and resolve CTIDs only at extraction time. Memtable results have CTIDs
  * immediately (seg_block = InvalidBlockNumber).
+ *
+ * Scores are float8 because a weighted multi-field query sums float4
+ * per-term contributions scaled by float8 clause weights.  Unweighted
+ * single-field scoring stores float4-valued scores here unchanged.
  */
 typedef struct TpTopKHeap
 {
@@ -37,7 +43,7 @@ typedef struct TpTopKHeap
 	BlockNumber		*seg_blocks; /* Segment root block (InvalidBlockNumber =
 									memtable) */
 	uint32 *doc_ids;			 /* Segment-local doc IDs */
-	float4 *scores;				 /* Parallel array of scores */
+	float8 *scores;				 /* Parallel array of scores */
 	int		capacity;			 /* k - maximum results */
 	int		size;				 /* Current entries (0 to k) */
 } TpTopKHeap;
@@ -57,10 +63,10 @@ extern void tp_topk_free(TpTopKHeap *heap);
  * Get current threshold (minimum score to enter top-k).
  * Returns 0 if heap not yet full.
  */
-static inline float4
+static inline float8
 tp_topk_threshold(TpTopKHeap *heap)
 {
-	return (heap->size >= heap->capacity) ? heap->scores[0] : 0.0f;
+	return (heap->size >= heap->capacity) ? heap->scores[0] : 0.0;
 }
 
 /*
@@ -69,29 +75,40 @@ tp_topk_threshold(TpTopKHeap *heap)
  * Returns false for equal scores since they may qualify via CTID tie-breaking.
  */
 static inline bool
-tp_topk_dominated(TpTopKHeap *heap, float4 score)
+tp_topk_dominated(TpTopKHeap *heap, float8 score)
 {
 	return heap->size >= heap->capacity && score < heap->scores[0];
 }
 
 /*
- * Add a memtable result to the top-k heap.
- * CTID is known immediately for memtable entries.
+ * Add a result whose heap-tuple CTID is already known.
+ *
+ * Memtable postings carry their CTID directly, and the weighted
+ * multi-field scorer resolves each segment document's CTID while the
+ * segment reader is still open.  Entries added this way compare by
+ * (score DESC, CTID ASC) against every other resolved entry, which is
+ * the only tie-break that is valid across sources.
  */
 extern void
-tp_topk_add_memtable(TpTopKHeap *heap, ItemPointerData ctid, float4 score);
+tp_topk_add_resolved(TpTopKHeap *heap, ItemPointerData ctid, float8 score);
 
 /*
- * Add a segment result to the top-k heap.
- * CTID resolution is deferred until extraction.
+ * Add a segment result whose CTID resolution is deferred until
+ * extraction (see tp_topk_resolve_ctids).
+ *
+ * Only the unweighted single-field entry points use this: it saves a
+ * CTID lookup per scored document, at the cost of comparing equal
+ * scores by segment-local doc ID, which is not ordered across segments.
+ * Paths that must be exact on ties resolve first and use
+ * tp_topk_add_resolved() instead.
  */
 extern void tp_topk_add_segment(
-		TpTopKHeap *heap, BlockNumber seg_block, uint32 doc_id, float4 score);
+		TpTopKHeap *heap, BlockNumber seg_block, uint32 doc_id, float8 score);
 
 /*
  * Resolve CTIDs for segment results in the heap.
- * Must be called before tp_topk_extract.
- * Opens segments as needed to look up CTIDs.
+ * Must be called before tp_topk_extract when entries were added with
+ * tp_topk_add_segment().  Opens segments as needed to look up CTIDs.
  */
 extern void tp_topk_resolve_ctids(TpTopKHeap *heap, Relation index);
 
@@ -102,7 +119,7 @@ extern void tp_topk_resolve_ctids(TpTopKHeap *heap, Relation index);
  * Note: Call tp_topk_resolve_ctids first if heap contains segment results.
  */
 extern int
-tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float4 *scores);
+tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float8 *scores);
 
 /*
  * BMW statistics for debugging/EXPLAIN ANALYZE
@@ -214,3 +231,77 @@ extern float4 tp_compute_block_max_score(
 		float4		 k1,
 		float4		 b,
 		float4		 avg_doc_len);
+
+/*
+ * One exact field-qualified Boolean filter clause.
+ *
+ * `query` is evaluated against `field_id`'s indexed terms only, with
+ * PostgreSQL's own ternary truth evaluation (src/access/boolean.c) as
+ * the authority.  Every clause must hold, so several clauses are a
+ * cross-field AND.  Only shapes the Boolean evaluator answers exactly
+ * are accepted; lossy shapes are rejected rather than filtered
+ * approximately.
+ */
+typedef struct TpBooleanFieldClause
+{
+	TpFieldId field_id;
+	TSQuery	  query;
+} TpBooleanFieldClause;
+
+/*
+ * One executor search request.
+ *
+ * `ranking` carries the weighted field clauses whose union forms the
+ * candidate set and whose weighted BM25 sum is the score.  `filters`
+ * carries `filter_count` exact Boolean clauses that every result must
+ * satisfy: filtering can only remove candidates and never changes a
+ * pruning bound.  A document that satisfies every filter but has no
+ * ranked contribution is still a result, with score 0.0.
+ */
+typedef struct TpSearchQuery
+{
+	TpScoringQuery		  ranking;
+	TpBooleanFieldClause *filters;
+	uint16				  filter_count;
+} TpSearchQuery;
+
+/*
+ * Optimized field-aware weighted BM25 scorer.
+ *
+ * Returns the same answer as tp_score_documents_exhaustive() restricted
+ * to the documents every Boolean filter accepts, plus the filter-only
+ * documents described below -- same documents, same nonnegative float8
+ * scores, same (score DESC, CTID ASC) order -- but prunes with WAND
+ * pivots and block-max upper bounds instead of visiting every posting.
+ * Every clause's exact scores, global maxima
+ * and block maxima are multiplied by that clause's finite nonnegative
+ * weight, so the bounds stay upper bounds and pruning stays exact.  A
+ * zero-weight clause therefore bounds to zero: its documents remain
+ * candidates contributing exactly nothing.
+ *
+ * Filters are applied to each ranked candidate before it enters the
+ * top-K heap, and never to a bound, so pruning is unchanged by them.
+ * Once the ranked pass leaves room in the heap, the Boolean AND
+ * intersection is enumerated and every accepted document that carried
+ * no ranked contribution is added with score 0.0.
+ *
+ * Ties are exact: each segment document's CTID is resolved while its
+ * reader is open, before the document enters the top-K heap, and a
+ * document whose upper bound merely equals the current threshold is
+ * still scored, because an equal score can win the CTID tie-break.
+ *
+ * The caller holds the per-index lock at LW_SHARED.  The scorer takes
+ * one scoring snapshot and opens its memtable source without a term
+ * filter, since every ranked and filter term is read, and closes it
+ * before returning.
+ *
+ * Writes up to `max_results` results into `result_ctids` /
+ * `result_scores` (both caller-allocated) and returns their count.
+ */
+extern int tp_score_filtered_bmw(
+		TpLocalIndexState	*local_state,
+		Relation			 index,
+		const TpSearchQuery *query,
+		int					 max_results,
+		ItemPointer			 result_ctids,
+		float8				*result_scores);

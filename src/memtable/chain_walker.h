@@ -82,6 +82,7 @@ typedef struct TpMemtableChainSnapshot
 typedef struct TpChainWalkerRecord
 {
 	ItemPointerData ctid;
+	uint16			flags;
 	int32			doc_length;
 	const char	   *vector_bytes;
 	uint32			vector_len;

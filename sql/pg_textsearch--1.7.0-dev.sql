@@ -93,6 +93,26 @@ CREATE TYPE @extschema@.bm25query (
     ALIGNMENT = int4
 );
 
+CREATE TYPE @extschema@.bm25field AS (
+    position integer,
+    query_text text,
+    weight double precision
+);
+
+CREATE FUNCTION @extschema@.bm25_field(
+    field_position integer,
+    query_text text,
+    weight anycompatible DEFAULT 1.0
+)
+RETURNS @extschema@.bm25field
+AS 'MODULE_PATHNAME', 'bm25_field'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25_query(index_name text, VARIADIC clauses @extschema@.bm25field[])
+RETURNS @extschema@.bm25query
+AS 'MODULE_PATHNAME', 'bm25_query'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
 -- Convert text to bm25query
 CREATE FUNCTION @extschema@.to_bm25query(input_text text)
 RETURNS @extschema@.bm25query
@@ -152,6 +172,17 @@ RETURNS float8
 AS 'MODULE_PATHNAME', 'bm25_text_bm25query_score'
 LANGUAGE C STABLE STRICT PARALLEL UNSAFE COST 1000;
 
+-- Planner-only overload that also carries the scored column, so a heap
+-- fallback validates a run-time query value's anchor like an index scan.
+-- Its variadic arguments are an int8 anchor descriptor followed by (attno,
+-- value) pairs of the row's candidate clause fields.
+-- Not STRICT: a bound clause field is scored even when the anchor is NULL.
+CREATE FUNCTION @extschema@.bm25_text_bm25query_score(
+    text, @extschema@.bm25query, internal, VARIADIC "any")
+RETURNS float8
+AS 'MODULE_PATHNAME', 'bm25_text_bm25query_score'
+LANGUAGE C STABLE PARALLEL UNSAFE COST 1000;
+
 -- bm25query equality function
 CREATE FUNCTION @extschema@.bm25query_eq(@extschema@.bm25query, @extschema@.bm25query)
 RETURNS boolean
@@ -204,6 +235,11 @@ CREATE OPERATOR @extschema@.= (
     HASHES
 );
 
+CREATE FUNCTION @extschema@.tp_opclass_options(internal)
+RETURNS void
+AS 'MODULE_PATHNAME', 'tp_opclass_options'
+LANGUAGE C IMMUTABLE PARALLEL SAFE;
+
 -- bm25 operator class for text columns
 -- The planner hook rewrites text <@> text to text <@> bm25query, so we only
 -- need to register the bm25query operator and support function here.
@@ -211,7 +247,8 @@ CREATE OPERATOR CLASS @extschema@.text_bm25_ops
 DEFAULT FOR TYPE text USING bm25 AS
     OPERATOR    1   pg_catalog.@@ (text, pg_catalog.tsquery),
     OPERATOR    1   @extschema@.<@> (text, @extschema@.bm25query) FOR ORDER BY float_ops,
-    FUNCTION    8   (text, @extschema@.bm25query)   @extschema@.bm25_text_bm25query_score(text, @extschema@.bm25query);
+    FUNCTION    8   (text, @extschema@.bm25query)   @extschema@.bm25_text_bm25query_score(text, @extschema@.bm25query),
+    FUNCTION    10  (text) @extschema@.tp_opclass_options(internal);
 
 -- BM25 scoring function for text[] <@> bm25query operations
 -- Flattens array elements with spaces, then scores as a single document.
@@ -235,6 +272,12 @@ RETURNS float8
 AS 'MODULE_PATHNAME', 'bm25_textarray_bm25query_score'
 LANGUAGE C STABLE STRICT PARALLEL UNSAFE COST 1000;
 
+CREATE FUNCTION @extschema@.bm25_textarray_bm25query_score(
+    text[], @extschema@.bm25query, internal, VARIADIC "any")
+RETURNS float8
+AS 'MODULE_PATHNAME', 'bm25_textarray_bm25query_score'
+LANGUAGE C STABLE PARALLEL UNSAFE COST 1000;
+
 -- <@> operator for text[] <@> bm25query operations
 CREATE OPERATOR @extschema@.<@> (
     LEFTARG = text[],
@@ -256,7 +299,8 @@ DEFAULT FOR TYPE text[] USING bm25 AS
                     FOR ORDER BY float_ops,
     FUNCTION    8   (text[], @extschema@.bm25query)
                     @extschema@.bm25_textarray_bm25query_score(
-                        text[], @extschema@.bm25query);
+                        text[], @extschema@.bm25query),
+    FUNCTION    10  (text[]) @extschema@.tp_opclass_options(internal);
 
 -- Debug function to dump index contents (memtable and segments)
 CREATE FUNCTION @extschema@.bm25_dump_index(text) RETURNS text
@@ -372,6 +416,68 @@ CREATE FUNCTION @extschema@.bm25_test_corrupt_tombstone_head(
     AS 'MODULE_PATHNAME', 'tp_test_corrupt_tombstone_head'
     LANGUAGE C VOLATILE STRICT;
 
+CREATE FUNCTION @extschema@.bm25_test_force_legacy_dense_v9(
+    index_name text)
+    RETURNS integer
+    AS 'MODULE_PATHNAME', 'tp_test_force_legacy_dense_v9'
+    LANGUAGE C VOLATILE STRICT;
+
+CREATE FUNCTION @extschema@.bm25_test_metapage_fields(
+    index_name text,
+    OUT version integer,
+    OUT field_count integer,
+    OUT legacy_dense boolean,
+    OUT field_id integer,
+    OUT input_type text,
+    OUT text_config text,
+    OUT populated_docs bigint,
+    OUT total_tokens bigint)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_metapage_fields'
+    LANGUAGE C STRICT STABLE;
+
+-- INTERNAL-ONLY test scaffold: drive the exhaustive (non-BMW) field-aware
+-- weighted BM25 scorer, kept as the correctness oracle for multi-field
+-- ranking.  `clauses` is
+--     field_id ':' weight ':' term [' ' term]...  [';' <next clause>]
+-- with already-analyzed lexemes.  Scores are nonnegative BM25 ordered
+-- (score DESC, CTID ASC); the public <@> operator exposes their
+-- negation.  Not a supported API: the grammar, signature and existence
+-- may change in ANY release.
+CREATE FUNCTION @extschema@.bm25_test_score_fields(
+    index_name text,
+    clauses text,
+    max_results integer DEFAULT 100,
+    OUT rank integer,
+    OUT doc_ctid tid,
+    OUT score double precision)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_score_fields'
+    LANGUAGE C STRICT VOLATILE;
+
+-- INTERNAL-ONLY test scaffold: drive the optimized field-aware weighted
+-- BM25 scorer (Block-Max WAND pruning) over exactly the clause grammar
+-- bm25_test_score_fields() takes, so the two can be compared row for
+-- row.  Pruning may only save work, never change the answer.
+-- `filters` additionally applies exact field-qualified Boolean AND
+-- filtering inside the same scan:
+--     field_id ':' tsquery-text [';' <next filter>]
+-- with raw tsquery syntax over already-analyzed lexemes.  A document
+-- that satisfies every filter but carries no ranked contribution is
+-- returned with score 0.0.  Not a supported API: the grammar, signature
+-- and existence may change in ANY release.
+CREATE FUNCTION @extschema@.bm25_test_score_fields_bmw(
+    index_name text,
+    clauses text,
+    max_results integer DEFAULT 100,
+    filters text DEFAULT '',
+    OUT rank integer,
+    OUT doc_ctid tid,
+    OUT score double precision)
+    RETURNS SETOF record
+    AS 'MODULE_PATHNAME', 'bm25_test_score_fields_bmw'
+    LANGUAGE C STRICT VOLATILE;
+
 -- Revoke public execute on debug functions (superuser-only).
 REVOKE EXECUTE ON FUNCTION @extschema@.bm25_dump_index(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION @extschema@.bm25_summarize_index(text) FROM PUBLIC;
@@ -381,6 +487,16 @@ REVOKE EXECUTE ON FUNCTION
     @extschema@.bm25_test_recycle_tombstone_head(text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION
     @extschema@.bm25_test_corrupt_tombstone_head(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_force_legacy_dense_v9(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_metapage_fields(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_score_fields(text, text, integer) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION
+    @extschema@.bm25_test_score_fields_bmw(text, text, integer, text)
+    FROM PUBLIC;
+
 -- The bm25_test_memtable_page / bm25_test_memtable_append /
 -- bm25_test_chain_source / bm25_memtable_chain /
 -- bm25_memtable_dead_pages functions are

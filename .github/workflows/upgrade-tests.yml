@@ -467,7 +467,7 @@ jobs:
           END $$;
 
           -- Phase 1b: A single INSERT MUST trigger the lazy
-          -- v6/v7/v8 -> current (v9) upgrade via
+          -- v6/v7/v8/v9 -> current (v10) upgrade via
           -- memtable_bootstrap_and_append's GenericXLog record
           -- (src/memtable/log.c calls tp_metapage_upgrade_to_current,
           -- which jumps a v6 or v7 page straight to the current
@@ -478,19 +478,19 @@ jobs:
           -- INSERT-path call would still be caught here even if
           -- VACUUM / force_merge still upgrade.
           INSERT INTO upgrade_docs (content)
-            VALUES ('first post-upgrade write to trigger legacy -> v9');
+            VALUES ('first post-upgrade write to trigger legacy -> v10');
 
           DO $$
           DECLARE dump_text text;
           BEGIN
             dump_text := bm25_dump_index('idx_upgrade_bm25');
-            IF dump_text NOT LIKE '%version: 9' || E'\n' || '%' THEN
+            IF dump_text NOT LIKE '%version: 10' || E'\n' || '%' THEN
               RAISE EXCEPTION
-                'FAIL: metapage not upgraded to v9 after first '
+                'FAIL: metapage not upgraded to v10 after first '
                 'INSERT (issues #383, #374, #380); dump excerpt: %',
                 substr(dump_text, 1, 400);
             END IF;
-            RAISE NOTICE 'PASS: single INSERT triggered legacy -> v9 '
+            RAISE NOTICE 'PASS: single INSERT triggered legacy -> v10 '
                          'lazy upgrade';
           END $$;
 
@@ -527,7 +527,7 @@ jobs:
             RAISE NOTICE 'PASS: new data searchable, id=%', rec.id;
           END $$;
 
-          -- Note: The legacy -> v9 upgrade is asserted in Phase 1b above
+          -- Note: The legacy -> v10 upgrade is asserted in Phase 1b above
           -- (in isolation from VACUUM / force_merge / additional
           -- INSERTs).  We rely on that assertion rather than
           -- re-checking here so that the test pinpoints the

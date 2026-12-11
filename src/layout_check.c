@@ -6,7 +6,9 @@
  *
  * The dictionary, skip index, CTID map and block posting structs are
  * stored as raw bytes in segments, so their layout is part of the
- * on-disk format.  TpExpullEntry (memtable arena) and TpSegmentPosting
+ * on-disk format.  The same applies to the field descriptor and
+ * statistics structs the V6 segment header and the v10 metapage carry.
+ * TpExpullEntry (memtable arena) and TpSegmentPosting
  * (postings handed to the scorer) are never written to disk, but the
  * code depends on their packed stride all the same.
  *
@@ -23,6 +25,7 @@
  */
 #include <postgres.h>
 
+#include "index/metapage.h"
 #include "memtable/expull.h"
 #include "segment/format.h"
 #include "segment/segment.h"
@@ -151,3 +154,57 @@ StaticAssertDecl(
 		offsetof(TpBlockPosting, fieldnorm) == 6, "TpBlockPosting.fieldnorm");
 StaticAssertDecl(
 		offsetof(TpBlockPosting, reserved) == 7, "TpBlockPosting.reserved");
+
+/*
+ * Field metadata written by the V6 segment format and by the v10
+ * metapage.  Both are read back by struct offset, so the descriptor
+ * and statistics layouts are part of the on-disk format, and the V6
+ * header tail must keep occupying the bytes that immediately follow
+ * the frozen V5 prefix.
+ */
+StaticAssertDecl(sizeof(TpFieldDescriptor) == 8, "TpFieldDescriptor size");
+StaticAssertDecl(
+		offsetof(TpFieldDescriptor, input_type) == 0,
+		"TpFieldDescriptor.input_type");
+StaticAssertDecl(
+		offsetof(TpFieldDescriptor, text_config_oid) == 4,
+		"TpFieldDescriptor.text_config_oid");
+
+StaticAssertDecl(sizeof(TpFieldStats) == 16, "TpFieldStats size");
+StaticAssertDecl(
+		offsetof(TpFieldStats, populated_docs) == 0,
+		"TpFieldStats.populated_docs");
+StaticAssertDecl(
+		offsetof(TpFieldStats, total_tokens) == 8,
+		"TpFieldStats.total_tokens");
+
+StaticAssertDecl(
+		sizeof(TpSegmentFieldStats) == 16, "TpSegmentFieldStats size");
+StaticAssertDecl(
+		offsetof(TpSegmentFieldStats, populated_docs) == 0,
+		"TpSegmentFieldStats.populated_docs");
+StaticAssertDecl(
+		offsetof(TpSegmentFieldStats, total_tokens) == 8,
+		"TpSegmentFieldStats.total_tokens");
+
+StaticAssertDecl(
+		offsetof(TpSegmentHeader, page_index) ==
+				offsetof(TpSegmentHeaderV5, page_index),
+		"V6 segment header diverges from the frozen V5 prefix");
+StaticAssertDecl(
+		offsetof(TpSegmentHeader, field_count) ==
+				offsetof(TpSegmentHeaderV5, page_index) + sizeof(BlockNumber),
+		"V6 field metadata no longer follows the V5 prefix");
+StaticAssertDecl(
+		TP_SEGMENT_V5_PREFIX_SIZE <= sizeof(TpSegmentHeaderV5),
+		"V5 prefix copy would read past a V5 header");
+StaticAssertDecl(
+		offsetof(TpSegmentHeader, alive_bitset_offset) ==
+						offsetof(TpSegmentHeaderV5, alive_bitset_offset) &&
+				offsetof(TpSegmentHeader, total_tokens) ==
+						offsetof(TpSegmentHeaderV5, total_tokens),
+		"V6 segment header prefix diverges from V5");
+StaticAssertDecl(
+		offsetof(TpSegmentHeader, field_stats_offset) ==
+				offsetof(TpSegmentHeader, field_count) + 2 * sizeof(uint16),
+		"V6 field statistics offset moved inside the segment header");

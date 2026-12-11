@@ -70,6 +70,7 @@ OBJS = \
 	src/types/query.o \
 	src/index/compaction_job.o \
 	src/index/compaction_request.o \
+	src/index/fields.o \
 	src/index/state.o \
 	src/index/registry.o \
 	src/index/metapage.o \
@@ -94,6 +95,11 @@ PG_CPPFLAGS = -I$(srcdir)/src -g -O2 -Wall -Wextra -Wunused-function -Wunused-va
 #  -Wpacked-not-aligned: intentionally packed on-disk structs
 PG_CPPFLAGS += -Wno-unknown-warning-option -Wno-clobbered -Wno-packed-not-aligned
 
+# Index scans and heap plans must score a document identically, so the
+# compiler may not fuse multiply-adds (x86-64-v3 and arm64 targets would)
+# differently in each path.
+PG_CPPFLAGS += -ffp-contract=off
+
 # Uncomment the following line to enable debug index dumps
 # PG_CPPFLAGS += -DDEBUG_DUMP_INDEX
 
@@ -108,6 +114,11 @@ REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
 REGRESS += boolean_candidates
+REGRESS += multi_field
+REGRESS += multi_field_dml
+REGRESS += multi_field_ranking
+REGRESS += multi_field_gold
+REGRESS += opclass_options_upgrade
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG ?= pg_config
@@ -149,10 +160,20 @@ install-test-injection test-injection-sql test-injection-shell:
 endif
 
 # SQL regression tests
+test installcheck test-local: test-upgrade-sql test-cleanup-status
+
+test-upgrade-sql:
+	@bash test/scripts/upgrade_sql_source.sh
+
+test-cleanup-status:
+	@bash test/scripts/cleanup_status_source.sh
+
+.PHONY: test-upgrade-sql test-cleanup-status
+
 test: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-multi-field-benchmark
 	@echo "Running SQL regression tests..."
 	@$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS)
 
@@ -189,6 +210,9 @@ test-filtered-seed-benchmark:
 test-build-memory-benchmark:
 	@python3 test/scripts/build_memory_benchmark_test.py
 
+test-multi-field-benchmark:
+	@python3 test/scripts/multi_field_benchmark_test.py
+
 # No server required: shared replication transport and cleanup contract.
 test-replication-transport:
 	@bash test/scripts/replication_transport_test.sh
@@ -199,11 +223,12 @@ test-durable:
 
 installcheck: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
-	test-filtered-seed-benchmark test-build-memory-benchmark
+	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-multi-field-benchmark
 test-local: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-multi-field-benchmark
 
 # Custom local test target with dedicated PostgreSQL instance
 test-local: install
@@ -266,6 +291,8 @@ test-recovery:
 	@cd test/scripts && ./shutdown_spill.sh
 	@cd test/scripts && ./compaction_recovery.sh
 	@cd test/scripts && ./alive_bitset_recovery.sh
+	@cd test/scripts && ./crash_safety_spill.sh
+	@cd test/scripts && PG_CONFIG="$(PG_CONFIG)" ./segment_wal_recovery.sh
 
 test-segment:
 	@echo "Running multi-backend segment tests..."

@@ -1,16 +1,20 @@
 -- Test binary I/O for bm25query type (COPY BINARY)
 CREATE EXTENSION IF NOT EXISTS pg_textsearch;
 -- Create a table and index for testing
-CREATE TABLE binary_io_docs (id SERIAL PRIMARY KEY, content TEXT);
-INSERT INTO binary_io_docs (content) VALUES
-    ('hello world test'),
-    ('database search query');
-CREATE INDEX binary_io_idx ON binary_io_docs USING bm25(content)
+CREATE TABLE binary_io_docs (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT
+);
+INSERT INTO binary_io_docs (title, body) VALUES
+    ('hello world test', 'alpha title body'),
+    ('database search query', 'beta body text');
+CREATE INDEX binary_io_idx ON binary_io_docs USING bm25(title, body)
     WITH (text_config='english');
 NOTICE:  BM25 index build started for relation binary_io_idx
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
-NOTICE:  BM25 index build completed: 2 documents, avg_length=3.00
+NOTICE:  BM25 index build completed: 2 documents, avg_length=6.00
 -- A partitioned parent index has a different relkind from a leaf index.
 CREATE TABLE binary_io_parent (id INT, content TEXT)
     PARTITION BY RANGE (id);
@@ -22,29 +26,475 @@ CREATE TABLE query_export (id SERIAL, q bm25query);
 INSERT INTO query_export (q) VALUES
     (to_bm25query('hello world', 'binary_io_idx')),
     (to_bm25query('database search', 'binary_io_idx')),
+    (
+        bm25_query(
+            'binary_io_idx',
+            bm25_field(1, 'alpha', 2.0),
+            bm25_field(2, 'beta')
+        )
+    ),
     (to_bm25query('hello')),
     (to_bm25query('hello', 'binary_io_parent_idx'));
 -- Show original data before COPY
 SELECT id, q::text AS original_query FROM query_export ORDER BY id;
- id |        original_query         
-----+-------------------------------
-  1 | binary_io_idx:hello world
-  2 | binary_io_idx:database search
-  3 | hello
-  4 | binary_io_parent_idx:hello
-(4 rows)
+ id |                          original_query                          
+----+------------------------------------------------------------------
+  1 | pg_textsearch.query.v2:public.binary_io_idx:hello world
+  2 | pg_textsearch.query.v2:public.binary_io_idx:database search
+  3 | pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta}
+  4 | pg_textsearch.query.v2::hello
+  5 | pg_textsearch.query.v2:public.binary_io_parent_idx:hello
+(5 rows)
 
+-- Deterministic typed-query text I/O
+SELECT q::text::bm25query = q AS typed_text_roundtrip_match
+FROM query_export WHERE id = 3;
+ typed_text_roundtrip_match 
+----------------------------
+ t
+(1 row)
+
+WITH semicolon_query AS (
+    SELECT bm25_query(
+        'binary_io_idx',
+        bm25_field(1, 'a;b')
+    ) AS q
+)
+SELECT
+    q::text AS original_text,
+    ((q::text)::bm25query)::text AS reparsed_text,
+    (q::text)::bm25query = q AS semicolon_roundtrip_match
+FROM semicolon_query;
+                     original_text                      |                     reparsed_text                      | semicolon_roundtrip_match 
+--------------------------------------------------------+--------------------------------------------------------+---------------------------
+ pg_textsearch.query.v3:public.binary_io_idx:{1:1:a\;b} | pg_textsearch.query.v3:public.binary_io_idx:{1:1:a\;b} | t
+(1 row)
+
+-- =============================================================================
+-- Legacy text values keep their legacy meaning
+--
+-- v1/v2 query text is arbitrary user text that may contain braces, so
+-- '{foo}' and 'binary_io_idx:{foo}' are legitimate legacy literals whose
+-- output has to parse back to the same value. Only a disjoint versioned
+-- prefix selects the strict typed parser; unmarked payloads stay legacy.
+-- =============================================================================
+SELECT '{foo}'::bm25query::text AS legacy_braces;
+         legacy_braces         
+-------------------------------
+ pg_textsearch.query.v2::{foo}
+(1 row)
+
+SELECT 'binary_io_idx:{foo}'::bm25query::text AS legacy_index_braces;
+                legacy_index_braces                
+---------------------------------------------------
+ pg_textsearch.query.v2:public.binary_io_idx:{foo}
+(1 row)
+
+SELECT '{alpha beta}'::bm25query::text AS legacy_braced_phrase;
+         legacy_braced_phrase         
+--------------------------------------
+ pg_textsearch.query.v2::{alpha beta}
+(1 row)
+
+-- Digits alone are not a clause prefix.
+SELECT 'binary_io_idx:{1 2 3}'::bm25query::text AS legacy_braced_digits;
+                legacy_braced_digits                 
+-----------------------------------------------------
+ pg_textsearch.query.v2:public.binary_io_idx:{1 2 3}
+(1 row)
+
+SELECT ('{foo}'::bm25query)::text::bm25query = '{foo}'::bm25query
+    AS legacy_braces_roundtrip_match;
+ legacy_braces_roundtrip_match 
+-------------------------------
+ t
+(1 row)
+
+SELECT ('binary_io_idx:{foo}'::bm25query)::text::bm25query
+           = 'binary_io_idx:{foo}'::bm25query
+    AS legacy_index_braces_roundtrip_match;
+ legacy_index_braces_roundtrip_match 
+-------------------------------------
+ t
+(1 row)
+
+-- A braced legacy value still scores through its index.
+SELECT count(*) AS legacy_braced_matches
+FROM binary_io_docs
+WHERE (title <@> 'binary_io_idx:{hello}'::bm25query) < 0;
+ legacy_braced_matches 
+-----------------------
+                     1
+(1 row)
+
+-- The v3 text form still parses, with and without an index name.
+-- Direct old literals and base-emitted text must preserve legacy payloads.
+SELECT raw::bm25query = CASE WHEN named
+    THEN to_bm25query(payload, 'binary_io_idx')
+    ELSE to_bm25query(payload) END AS old_input_preserves_payload
+FROM (VALUES
+    ('\plain', '\plain', false),
+    ('binary_io_idx:\plain', '\plain', true),
+    ('binary_io_idx:{1:2:alpha}', '{1:2:alpha}', true),
+    ('binary_io_idx:{1:2:alpha;bogus}', '{1:2:alpha;bogus}', true),
+    ('{foo}', '{foo}', false)
+) t(raw, payload, named);
+ old_input_preserves_payload 
+-----------------------------
+ t
+ t
+ t
+ t
+ t
+(5 rows)
+
+-- Serialization must preserve the actual index, not a same-name shadow.
+CREATE TABLE query_identifier_export (id int, index_name text, q bm25query);
+CREATE SCHEMA query_shadow;
+CREATE TABLE query_shadow.docs (body text);
+DO $$
+DECLARE
+    names text[];
+    qualified text;
+    n int := 0;
+BEGIN
+    FOREACH names SLICE 1 IN ARRAY ARRAY[
+        ['MixedSchema','MixedIdx'], ['schema.dot','idx.dot'],
+        ['schema space','idx space'], ['schema"quote','idx"quote'],
+        ['schema:colon','idx:colon'], ['schema:{brace','idx:{brace'],
+        ['schema:\slash','idx:\slash']
+    ] LOOP
+        n := n + 1;
+        EXECUTE format('CREATE SCHEMA %I', names[1]);
+        EXECUTE format('CREATE TABLE %I.docs (body text)', names[1]);
+        qualified := format('%I.%I', names[1], names[2]);
+        EXECUTE format('CREATE INDEX %I ON %I.docs USING bm25(body)'
+                       ' WITH(text_config=''simple'')', names[2], names[1]);
+        EXECUTE format('CREATE INDEX %I ON query_shadow.docs USING bm25(body)'
+                       ' WITH(text_config=''simple'')', names[2]);
+        INSERT INTO query_identifier_export VALUES
+            (2*n, qualified, to_bm25query('{1:2:alpha;bogus}', qualified)),
+            (2*n+1, qualified, bm25_query(qualified,bm25_field(1,'a;b\c')));
+    END LOOP;
+END $$;
+NOTICE:  BM25 index build started for relation MixedIdx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation MixedIdx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx.dot
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx.dot
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx space
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx space
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx"quote
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx"quote
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:colon
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:colon
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:{brace
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:{brace
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:\slash
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+NOTICE:  BM25 index build started for relation idx:\slash
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+-- The established raw, case-sensitive constructor convention still works.
+SET search_path = "MixedSchema", public;
+SELECT to_bm25query('alpha','MixedIdx') =
+       to_bm25query('alpha','"MixedSchema"."MixedIdx"') AS raw_name_unchanged;
+ raw_name_unchanged 
+--------------------
+ t
+(1 row)
+
+SELECT bool_and(q::text::bm25query = q) AS normal_path_identifiers
+FROM query_identifier_export;
+ normal_path_identifiers 
+-------------------------
+ t
+(1 row)
+
+CREATE TEMP TABLE query_identifier_import
+    (id int, index_name text, q public.bm25query);
+\copy public.query_identifier_export TO 'query_identifiers.txt'
+\copy query_identifier_import FROM 'query_identifiers.txt'
+SELECT count(*) = 14 AND bool_and(e.q = i.q) AS normal_copy_preserves_index
+FROM query_identifier_export e FULL JOIN query_identifier_import i USING(id);
+ normal_copy_preserves_index 
+-----------------------------
+ t
+(1 row)
+
+TRUNCATE query_identifier_import;
+SET search_path = '';
+SELECT bool_and(q::text::public.bm25query OPERATOR(public.=) q)
+    AS empty_path_identifiers FROM public.query_identifier_export;
+ empty_path_identifiers 
+------------------------
+ t
+(1 row)
+
+\copy public.query_identifier_export TO 'query_identifiers.txt'
+\copy query_identifier_import FROM 'query_identifiers.txt'
+SET search_path = query_shadow, "MixedSchema", public;
+SELECT count(*) = 14 AND bool_and(e.q = i.q) AS identifier_copy_preserves_index
+FROM query_identifier_export e FULL JOIN query_identifier_import i USING(id);
+ identifier_copy_preserves_index 
+---------------------------------
+ t
+(1 row)
+
+SELECT bool_and(q::text::bm25query = q) AS shadowed_path_identifiers
+FROM query_identifier_export;
+ shadowed_path_identifiers 
+---------------------------
+ t
+(1 row)
+
+TRUNCATE query_identifier_import;
+\copy public.query_identifier_export TO 'query_identifiers.txt'
+\copy query_identifier_import FROM 'query_identifiers.txt'
+SELECT count(*) = 14 AND bool_and(e.q = i.q) AS shadowed_copy_preserves_index
+FROM query_identifier_export e FULL JOIN query_identifier_import i USING(id);
+ shadowed_copy_preserves_index 
+-------------------------------
+ t
+(1 row)
+
+RESET search_path;
+DROP TABLE query_identifier_export, query_identifier_import;
+DROP SCHEMA "MixedSchema", "schema.dot", "schema space", "schema""quote",
+    "schema:colon", "schema:{brace", "schema:\slash", query_shadow CASCADE;
+NOTICE:  drop cascades to 8 other objects
+DETAIL:  drop cascades to table query_shadow.docs
+drop cascades to table "schema:\slash".docs
+drop cascades to table "schema:{brace".docs
+drop cascades to table "schema:colon".docs
+drop cascades to table "schema""quote".docs
+drop cascades to table "schema space".docs
+drop cascades to table "schema.dot".docs
+drop cascades to table "MixedSchema".docs
+\! rm -f query_identifiers.txt
+-- Constructors can carry arbitrary legacy text, including the typed grammar.
+-- Text COPY uses type output/input just like dump restoration.
+CREATE TEMP TABLE query_collision_export (id int, q bm25query);
+INSERT INTO query_collision_export
+SELECT row_number() OVER (), q FROM (
+    SELECT to_bm25query(payload) AS q FROM (VALUES
+        ('{1:2:alpha}'), ('{1:2:alpha;bogus}'),
+        ('{1:-1:alpha}'), ('\{1:2:alpha}'), ('\plain'),
+        ('a:b'), ('{foo}'), ('pg_textsearch.query.v2::literal'),
+        ('pg_textsearch.query.v3::{1:1:alpha}')
+    ) t(payload)
+    UNION ALL
+    SELECT to_bm25query(payload, 'binary_io_idx') FROM (VALUES
+        ('{1:2:alpha}'), ('{1:2:alpha;bogus}'),
+        ('{1:-1:alpha}'), ('\{1:2:alpha}'), ('\plain'), ('{foo}'),
+        ('pg_textsearch.query.v2::literal'),
+        ('pg_textsearch.query.v3::{1:1:alpha}')
+    ) t(payload)
+    UNION ALL
+    SELECT 'pg_textsearch.query.v3::{1:2:alpha}'::bm25query
+    UNION ALL
+    SELECT bm25_query('binary_io_idx', bm25_field(1,'a;b\c',2))
+) queries;
+SELECT id, q::text, q::text::bm25query = q AS preserves_query
+FROM query_collision_export ORDER BY id;
+ id |                                        q                                        | preserves_query 
+----+---------------------------------------------------------------------------------+-----------------
+  1 | pg_textsearch.query.v2::{1:2:alpha}                                             | t
+  2 | pg_textsearch.query.v2::{1:2:alpha;bogus}                                       | t
+  3 | pg_textsearch.query.v2::{1:-1:alpha}                                            | t
+  4 | pg_textsearch.query.v2::\{1:2:alpha}                                            | t
+  5 | pg_textsearch.query.v2::\plain                                                  | t
+  6 | pg_textsearch.query.v2::a:b                                                     | t
+  7 | pg_textsearch.query.v2::{foo}                                                   | t
+  8 | pg_textsearch.query.v2::pg_textsearch.query.v2::literal                         | t
+  9 | pg_textsearch.query.v2::pg_textsearch.query.v3::{1:1:alpha}                     | t
+ 10 | pg_textsearch.query.v2:public.binary_io_idx:{1:2:alpha}                         | t
+ 11 | pg_textsearch.query.v2:public.binary_io_idx:{1:2:alpha;bogus}                   | t
+ 12 | pg_textsearch.query.v2:public.binary_io_idx:{1:-1:alpha}                        | t
+ 13 | pg_textsearch.query.v2:public.binary_io_idx:\{1:2:alpha}                        | t
+ 14 | pg_textsearch.query.v2:public.binary_io_idx:\plain                              | t
+ 15 | pg_textsearch.query.v2:public.binary_io_idx:{foo}                               | t
+ 16 | pg_textsearch.query.v2:public.binary_io_idx:pg_textsearch.query.v2::literal     | t
+ 17 | pg_textsearch.query.v2:public.binary_io_idx:pg_textsearch.query.v3::{1:1:alpha} | t
+ 18 | pg_textsearch.query.v3::{1:2:alpha}                                             | t
+ 19 | pg_textsearch.query.v3:public.binary_io_idx:{1:2:a\;b\\c}                       | t
+(19 rows)
+
+-- pg_dump writes and restores text COPY with an empty search_path.
+SET search_path = '';
+\copy query_collision_export TO 'query_collision.txt'
+CREATE TEMP TABLE query_collision_import (id int, q public.bm25query);
+\copy query_collision_import FROM 'query_collision.txt'
+RESET search_path;
+SELECT count(*) = 19 AND bool_and(e.q = i.q) AS text_copy_preserves_queries
+FROM query_collision_export e FULL JOIN query_collision_import i USING (id);
+ text_copy_preserves_queries 
+-----------------------------
+ t
+(1 row)
+
+DROP TABLE query_collision_export, query_collision_import;
+\! rm -f query_collision.txt
+SELECT 'pg_textsearch.query.v3::{1:2:alpha}'::bm25query::text AS v3_without_index;
+          v3_without_index           
+-------------------------------------
+ pg_textsearch.query.v3::{1:2:alpha}
+(1 row)
+
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta}'::bm25query::text AS v3_with_index;
+                          v3_with_index                           
+------------------------------------------------------------------
+ pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta}
+(1 row)
+
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta}'::bm25query =
+       (SELECT q FROM query_export WHERE id = 3) AS v3_text_matches_constructor;
+ v3_text_matches_constructor 
+-----------------------------
+ t
+(1 row)
+
+-- Only explicitly enveloped input is typed; malformed marked values
+-- fail strictly without being reinterpreted as legacy text.
+\set VERBOSITY terse
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;bogus}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{0:1:alpha}'::bm25query;
+ERROR:  bm25 field position must be at least 1 at character 8
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{1:-1:alpha}'::bm25query;
+ERROR:  bm25 clause weight must be finite and nonnegative at character 8
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{1:NaN:alpha}'::bm25query;
+ERROR:  bm25 clause weight must be finite and nonnegative at character 8
+SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{5:1:alpha}'::bm25query;
+ERROR:  bm25 field position 5 exceeds index field count 2 at character 8
+SELECT 'pg_textsearch.query.v3::{bogus}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::not-braced'::bm25query;
+ERROR:  invalid input syntax for bm25query envelope at character 8
+SELECT 'pg_textsearch.query.v3:public.missing_idx:{1:1:x}'::bm25query;
+ERROR:  index "public.missing_idx" does not exist at character 8
+SELECT 'pg_textsearch.query.v2:public."unclosed:literal'::bm25query;
+ERROR:  invalid input syntax for bm25query envelope at character 8
+\set VERBOSITY default
+-- Public positions must fit the non-sentinel durable field ID before casts.
+SELECT 'pg_textsearch.query.v3::{65535:1:x}'::bm25query::text AS maximum_field_position;
+       maximum_field_position        
+-------------------------------------
+ pg_textsearch.query.v3::{65535:1:x}
+(1 row)
+
+\set VERBOSITY terse
+SELECT 'pg_textsearch.query.v3::{65536:1:x}'::bm25query;
+ERROR:  bm25 field position must be at most 65535 at character 8
+SELECT 'pg_textsearch.query.v3::{65537:1:x}'::bm25query;
+ERROR:  bm25 field position must be at most 65535 at character 8
+SELECT 'pg_textsearch.query.v3::{99999999999999999999999999999:1:x}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{1:1:x;-4294967295:1:y}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{1:1:x;-999999999999999999999999999:1:y}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{1:1:x;+4294967297:1:y}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{1:1:x;65537:1:y}'::bm25query;
+ERROR:  bm25 field position must be at most 65535 at character 8
+SELECT bm25_field(65536,'x');
+ERROR:  bm25 field position must be at most 65535
+SELECT bm25_field(65537,'x');
+ERROR:  bm25 field position must be at most 65535
+\set VERBOSITY default
 -- Test COPY TO BINARY (exercises tpquery_send)
--- Use \copy (client-side) to avoid /tmp permission issues
-\copy query_export TO '/tmp/query_export.bin' WITH (FORMAT binary)
+-- The text parser and the array constructor share the uint16 clause limit.
+-- Inspect the accepted boundary's size without serializing every clause.
+SELECT pg_column_size(
+    ('pg_textsearch.query.v3::{' || repeat('1:1:x;', 65534) || '1:1:x}')::bm25query
+) > 65535 * 24 AS maximum_clause_count_preserved;
+ maximum_clause_count_preserved 
+--------------------------------
+ t
+(1 row)
+
+\set VERBOSITY terse
+SELECT pg_column_size(
+    ('pg_textsearch.query.v3::{' || repeat('1:1:x;', 65535) || '1:1:x}')::bm25query);
+ERROR:  bm25_query supports at most 65535 clauses
+SELECT pg_column_size(
+    ('pg_textsearch.query.v3::{' || repeat('1:1:x;', 65536) || '1:1:x}')::bm25query);
+ERROR:  bm25_query supports at most 65535 clauses
+\set VERBOSITY default
+-- Traversing moderately large values exercises validation and all clauses,
+-- rather than just parsing a header. COPY below covers the binary path too.
+CREATE TABLE query_many_export AS
+SELECT ('pg_textsearch.query.v3::{' || repeat('1:1:x;', 999) || '1:1:x}')::bm25query AS q;
+SELECT q::text::bm25query = q AS many_clauses_text_roundtrip
+FROM query_many_export;
+ many_clauses_text_roundtrip 
+-----------------------------
+ t
+(1 row)
+
+\copy query_many_export TO 'query_many.bin' WITH (FORMAT binary)
+CREATE TABLE query_many_import (q bm25query);
+\copy query_many_import FROM 'query_many.bin' WITH (FORMAT binary)
+SELECT i.q = e.q AS many_clauses_binary_roundtrip
+FROM query_many_import i CROSS JOIN query_many_export e;
+ many_clauses_binary_roundtrip 
+-------------------------------
+ t
+(1 row)
+
+DROP TABLE query_many_export, query_many_import;
+\! rm -f query_many.bin
+-- Use \copy (client-side) with a workspace-relative file
+\copy query_export TO 'query_export.bin' WITH (FORMAT binary)
 -- Test COPY FROM BINARY (exercises tpquery_recv)
 CREATE TABLE query_import (id int, q bm25query);
-\copy query_import FROM '/tmp/query_export.bin' WITH (FORMAT binary)
+\copy query_import FROM 'query_export.bin' WITH (FORMAT binary)
 -- Verify data was imported correctly
 SELECT COUNT(*) AS imported_count FROM query_import;
  imported_count 
 ----------------
-              4
+              5
 (1 row)
 
 -- Verify the queries are equivalent
@@ -56,14 +506,473 @@ SELECT
 FROM query_export e
 JOIN query_import i ON e.id = i.id
 ORDER BY e.id;
- id |           exported            |           imported            | queries_match 
-----+-------------------------------+-------------------------------+---------------
-  1 | binary_io_idx:hello world     | binary_io_idx:hello world     | t
-  2 | binary_io_idx:database search | binary_io_idx:database search | t
-  3 | hello                         | hello                         | t
-  4 | binary_io_parent_idx:hello    | binary_io_parent_idx:hello    | t
-(4 rows)
+ id |                             exported                             |                             imported                             | queries_match 
+----+------------------------------------------------------------------+------------------------------------------------------------------+---------------
+  1 | pg_textsearch.query.v2:public.binary_io_idx:hello world          | pg_textsearch.query.v2:public.binary_io_idx:hello world          | t
+  2 | pg_textsearch.query.v2:public.binary_io_idx:database search      | pg_textsearch.query.v2:public.binary_io_idx:database search      | t
+  3 | pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta} | pg_textsearch.query.v3:public.binary_io_idx:{1:2:alpha;2:1:beta} | t
+  4 | pg_textsearch.query.v2::hello                                    | pg_textsearch.query.v2::hello                                    | t
+  5 | pg_textsearch.query.v2:public.binary_io_parent_idx:hello         | pg_textsearch.query.v2:public.binary_io_parent_idx:hello         | t
+(5 rows)
 
+-- =============================================================================
+-- The value's byte image is deterministic
+--
+-- A v3 clause is a TpQueryClause copied into the value with memcpy, and
+-- that struct carries six bytes of ABI padding between its uint16 field
+-- ID and its float8 weight. Padding left uninitialised becomes part of
+-- the value, so two logically identical queries built through different
+-- paths would differ byte for byte -- and PostgreSQL compares Const
+-- datums byte-wise (datumIsEqual) when it matches an ORDER BY expression
+-- against its target-list copy.
+--
+-- bm25query and bytea are both int-aligned varlenas, so a
+-- binary-coercible cast exposes the payload. Offsets are 1-based into
+-- the varlena DATA (a bytea value does not carry its length header):
+-- version(1) flags(1) pad(2) index_oid(4) clause_count(2) reserved(2)
+-- text_bytes(4), then 24-byte clauses whose padding is bytes 3..8 of
+-- each clause.
+-- =============================================================================
+CREATE CAST (bm25query AS bytea) WITHOUT FUNCTION;
+WITH built AS (
+    SELECT bm25_query(
+               'binary_io_idx',
+               bm25_field(1, 'alpha', 2.0),
+               bm25_field(2, 'beta')
+           ) AS q
+)
+SELECT
+    substring(q::bytea from 19 for 6) = '\x000000000000'::bytea
+        AS clause0_padding_zeroed,
+    substring(q::bytea from 43 for 6) = '\x000000000000'::bytea
+        AS clause1_padding_zeroed,
+    q::bytea = (q::text)::bm25query::bytea AS text_path_bytes_match,
+    q::bytea = (SELECT i.q::bytea FROM query_import i WHERE i.id = 3)
+        AS binary_path_bytes_match
+FROM built;
+ clause0_padding_zeroed | clause1_padding_zeroed | text_path_bytes_match | binary_path_bytes_match 
+------------------------+------------------------+-----------------------+-------------------------
+ t                      | t                      | t                     | t
+(1 row)
+
+DROP CAST (bm25query AS bytea);
+-- Reject invalid typed-query constructor inputs
+\set VERBOSITY terse
+SELECT bm25_field(0, 'alpha');
+ERROR:  bm25 field position must be at least 1
+SELECT bm25_field(1, 'alpha', 'NaN'::float8);
+ERROR:  bm25 clause weight must be finite and nonnegative
+SELECT bm25_field(1, 'alpha', -1.0);
+ERROR:  bm25 clause weight must be finite and nonnegative
+SELECT bm25_field(1, NULL, 1.0);
+ERROR:  bm25 field query text must not be null
+SELECT bm25_field(1, 'alpha', NULL);
+ERROR:  bm25 clause weight must not be null
+SELECT bm25_query('binary_io_idx', VARIADIC ARRAY[]::bm25field[]);
+ERROR:  bm25_query requires at least one bm25_field clause
+-- The weight casts as weight::double precision would
+CREATE DOMAIN binary_io_weight AS numeric CHECK (VALUE >= 0);
+SELECT (bm25_field(1, 'a', 2)).weight AS int_weight,
+       (bm25_field(1, 'a', 3::bigint)).weight AS bigint_weight,
+       (bm25_field(1, 'a', 2.5::real)).weight AS real_weight,
+       (bm25_field(1, 'a', '0.25')).weight AS text_weight,
+       (bm25_field(1, 'a', '0.75'::jsonb)).weight AS jsonb_weight,
+       (bm25_field(1, 'a', 1.5::binary_io_weight)).weight AS domain_weight;
+ int_weight | bigint_weight | real_weight | text_weight | jsonb_weight | domain_weight 
+------------+---------------+-------------+-------------+--------------+---------------
+          2 |             3 |         2.5 |        0.25 |         0.75 |           1.5
+(1 row)
+
+SELECT bm25_field(1, 'alpha', true);
+ERROR:  cannot cast type boolean to double precision
+SELECT bm25_field(1, 'alpha', 'heavy');
+ERROR:  invalid input syntax for type double precision: "heavy"
+CREATE DOMAIN binary_io_ints AS int[];
+SELECT '{1}'::binary_io_ints::float8;
+ERROR:  cannot cast type binary_io_ints to double precision at character 29
+SELECT bm25_field(1, 'alpha', '{1}'::binary_io_ints);
+ERROR:  cannot cast type binary_io_ints to double precision
+DROP DOMAIN binary_io_ints;
+DROP DOMAIN binary_io_weight;
+-- A function cast needs EXECUTE on its function, in bm25_field as in SQL
+CREATE TYPE binary_io_boxed AS (v float8);
+CREATE FUNCTION binary_io_unbox(binary_io_boxed) RETURNS float8
+    LANGUAGE sql IMMUTABLE AS 'SELECT $1.v';
+CREATE CAST (binary_io_boxed AS float8)
+    WITH FUNCTION binary_io_unbox(binary_io_boxed);
+-- bm25_field is immutable and parallel safe, so a cast it runs must be both
+SELECT bm25_field(1, 'a', ROW(2.0)::binary_io_boxed);
+ERROR:  cast from type binary_io_boxed to double precision is not immutable and parallel safe
+ALTER FUNCTION binary_io_unbox(binary_io_boxed) PARALLEL RESTRICTED;
+SELECT bm25_field(1, 'a', ROW(2.0)::binary_io_boxed);
+ERROR:  cast from type binary_io_boxed to double precision is not immutable and parallel safe
+ALTER FUNCTION binary_io_unbox(binary_io_boxed) PARALLEL SAFE;
+REVOKE EXECUTE ON FUNCTION binary_io_unbox(binary_io_boxed) FROM PUBLIC;
+CREATE ROLE binary_io_caster;
+SET ROLE binary_io_caster;
+SELECT (ROW(2.0)::binary_io_boxed)::float8;
+ERROR:  permission denied for function binary_io_unbox
+SELECT bm25_field(1, 'a', ROW(2.0)::binary_io_boxed);
+ERROR:  permission denied for function binary_io_unbox
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION binary_io_unbox(binary_io_boxed)
+    TO binary_io_caster;
+SET ROLE binary_io_caster;
+SELECT (ROW(2.0)::binary_io_boxed)::float8 AS cast_weight,
+       (bm25_field(1, 'a', ROW(2.0)::binary_io_boxed)).weight AS field_weight;
+ cast_weight | field_weight 
+-------------+--------------
+           2 |            2
+(1 row)
+
+RESET ROLE;
+DROP CAST (binary_io_boxed AS float8);
+DROP FUNCTION binary_io_unbox(binary_io_boxed);
+-- Likewise for a cast function taking a typmod.  It is not STRICT, so it
+-- maps NULL to a weight as the SQL cast does; a cast yielding NULL for a
+-- value is reported after the position and text checks.
+CREATE FUNCTION binary_io_unbox(binary_io_boxed, integer, boolean)
+    RETURNS float8 LANGUAGE sql IMMUTABLE PARALLEL SAFE
+    AS 'SELECT CASE WHEN $1 IS NULL THEN 0.5 ELSE nullif($1.v, 0) END';
+CREATE CAST (binary_io_boxed AS float8)
+    WITH FUNCTION binary_io_unbox(binary_io_boxed, integer, boolean);
+REVOKE EXECUTE ON FUNCTION binary_io_unbox(binary_io_boxed, integer, boolean)
+    FROM PUBLIC;
+SET ROLE binary_io_caster;
+SELECT (ROW(2.0)::binary_io_boxed)::float8;
+ERROR:  permission denied for function binary_io_unbox
+SELECT bm25_field(1, 'a', ROW(2.0)::binary_io_boxed);
+ERROR:  permission denied for function binary_io_unbox
+RESET ROLE;
+GRANT EXECUTE ON FUNCTION binary_io_unbox(binary_io_boxed, integer, boolean)
+    TO binary_io_caster;
+SET ROLE binary_io_caster;
+SELECT (NULL::binary_io_boxed)::float8 AS cast_weight,
+       (bm25_field(1, 'a', NULL::binary_io_boxed)).weight AS field_weight;
+ cast_weight | field_weight 
+-------------+--------------
+         0.5 |          0.5
+(1 row)
+
+SELECT bm25_field(NULL, 'a', ROW(0)::binary_io_boxed);
+ERROR:  bm25 field position must not be null
+SELECT bm25_field(1, NULL, ROW(0)::binary_io_boxed);
+ERROR:  bm25 field query text must not be null
+SELECT bm25_field(1, 'a', ROW(0)::binary_io_boxed);
+ERROR:  bm25 clause weight must not be null
+RESET ROLE;
+DROP CAST (binary_io_boxed AS float8);
+DROP FUNCTION binary_io_unbox(binary_io_boxed, integer, boolean);
+DROP TYPE binary_io_boxed;
+DROP ROLE binary_io_caster;
+-- A volatile or stable cast is refused, without running it; written as an
+-- explicit weight::double precision the planner sees it and evaluates it as
+-- its volatility says
+CREATE SEQUENCE binary_io_seq;
+CREATE TYPE binary_io_vbox AS (v float8);
+CREATE FUNCTION binary_io_vnext(binary_io_vbox) RETURNS float8
+    LANGUAGE plpgsql VOLATILE
+    AS 'BEGIN RETURN nextval(''binary_io_seq''); END';
+CREATE CAST (binary_io_vbox AS float8)
+    WITH FUNCTION binary_io_vnext(binary_io_vbox);
+CREATE TYPE binary_io_sbox AS (v float8);
+CREATE FUNCTION binary_io_setting(binary_io_sbox) RETURNS float8
+    LANGUAGE plpgsql STABLE PARALLEL SAFE
+    AS 'BEGIN RETURN current_setting(''binary_io.w'')::float8; END';
+CREATE CAST (binary_io_sbox AS float8)
+    WITH FUNCTION binary_io_setting(binary_io_sbox);
+SET binary_io.w = '1';
+\set VERBOSITY default
+SELECT bm25_field(1, 'a', ROW(0)::binary_io_vbox);
+ERROR:  cast from type binary_io_vbox to double precision is not immutable and parallel safe
+DETAIL:  bm25_field is immutable and parallel safe, so the casts it applies must be too.
+HINT:  Cast the weight explicitly, as weight::double precision.
+\set VERBOSITY terse
+SELECT g, (bm25_field(1, 'a', ROW(0)::binary_io_vbox)).weight
+FROM generate_series(1, 3) g;
+ERROR:  cast from type binary_io_vbox to double precision is not immutable and parallel safe
+SELECT bm25_field(1, 'a', ROW(0)::binary_io_sbox);
+ERROR:  cast from type binary_io_sbox to double precision is not immutable and parallel safe
+SELECT last_value, is_called FROM binary_io_seq;
+ last_value | is_called 
+------------+-----------
+          1 | f
+(1 row)
+
+SELECT g, (bm25_field(1, 'a', ROW(0)::binary_io_vbox::float8)).weight
+FROM generate_series(1, 3) g;
+ g | weight 
+---+--------
+ 1 |      1
+ 2 |      2
+ 3 |      3
+(3 rows)
+
+EXPLAIN (VERBOSE, COSTS OFF)
+SELECT (bm25_field(1, 'a', ROW(0)::binary_io_vbox::float8)).weight;
+                                       QUERY PLAN                                       
+----------------------------------------------------------------------------------------
+ Result
+   Output: (bm25_field(1, 'a'::text, ('(0)'::binary_io_vbox)::double precision)).weight
+(2 rows)
+
+SET debug_parallel_query = on;
+EXPLAIN (COSTS OFF)
+SELECT (bm25_field(1, 'a', ROW(0)::binary_io_vbox::float8)).weight;
+ QUERY PLAN 
+------------
+ Result
+(1 row)
+
+RESET debug_parallel_query;
+PREPARE binary_io_stable AS
+SELECT (bm25_field(1, 'a', ROW(0)::binary_io_sbox::float8)).weight;
+EXECUTE binary_io_stable;
+ weight 
+--------
+      1
+(1 row)
+
+SET binary_io.w = '5';
+EXECUTE binary_io_stable;
+ weight 
+--------
+      5
+(1 row)
+
+DEALLOCATE binary_io_stable;
+RESET binary_io.w;
+-- An I/O conversion cast is checked the same way: enum output is stable
+CREATE TYPE binary_io_ebox AS ENUM ('1.5');
+CREATE CAST (binary_io_ebox AS float8) WITH INOUT;
+SELECT bm25_field(1, 'a', '1.5'::binary_io_ebox);
+ERROR:  cast from type binary_io_ebox to double precision is not immutable and parallel safe
+SELECT (bm25_field(1, 'a', '1.5'::binary_io_ebox::float8)).weight;
+ weight 
+--------
+    1.5
+(1 row)
+
+DROP CAST (binary_io_ebox AS float8);
+DROP TYPE binary_io_ebox;
+DROP CAST (binary_io_vbox AS float8);
+DROP CAST (binary_io_sbox AS float8);
+DROP FUNCTION binary_io_vnext(binary_io_vbox);
+DROP FUNCTION binary_io_setting(binary_io_sbox);
+DROP TYPE binary_io_vbox;
+DROP TYPE binary_io_sbox;
+DROP SEQUENCE binary_io_seq;
+\set VERBOSITY default
+-- =============================================================================
+-- Unsupported bm25query binary format versions are rejected
+--
+-- tpquery_recv() reads a one-byte format version before anything else.
+-- v1 (0.0.6, index OID), v2 (0.5.0, adds the explicit-index flag), and
+-- v3 (typed clauses) are understood, and the bytes after the version mean
+-- something different in each. A value declaring any other version must be
+-- refused at the boundary rather than reinterpreted, otherwise it would
+-- silently resolve the wrong index or the wrong query text. The frames
+-- below are well-formed apart from that one byte, so a missing check
+-- would import them rather than fail for an unrelated reason.
+-- =============================================================================
+CREATE TABLE query_version_reject (id int, q bm25query);
+-- Should fail: version 0 is the retired pre-0.0.6 layout.
+\set VERBOSITY terse
+\copy query_version_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py version 0' WITH (FORMAT binary)
+ERROR:  unsupported bm25query binary format version 0
+\set VERBOSITY default
+-- Should fail: version 4 does not exist.
+\set VERBOSITY terse
+\copy query_version_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py version 4' WITH (FORMAT binary)
+ERROR:  unsupported bm25query binary format version 4
+\set VERBOSITY default
+-- Confirm nothing was imported.
+SELECT count(*) AS rows_after_version_rejection FROM query_version_reject;
+ rows_after_version_rejection 
+------------------------------
+                            0
+(1 row)
+
+-- =============================================================================
+-- Malformed v3 clause payloads are rejected
+-- =============================================================================
+CREATE TABLE query_clause_reject (id int, q bm25query);
+\set VERBOSITY terse
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py past_end' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py overlap' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py unterminated' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py invalid_field_id' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py nan_weight' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py negative_weight' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py trailing_bytes' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py interior_nul' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py invalid_encoding' WITH (FORMAT binary)
+ERROR:  invalid byte sequence for encoding "UTF8": 0xff
+-- Only the explicit-index flag is wire format; seed-hint (0x02) and
+-- field-input (0x04) are planner-owned, and other bits are undefined.
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py flags 5' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py flags 2' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py flags 128' WITH (FORMAT binary)
+ERROR:  invalid binary representation for bm25query
+\set VERBOSITY default
+SELECT count(*) AS rows_after_clause_rejection FROM query_clause_reject;
+ rows_after_clause_rejection 
+-----------------------------
+                           0
+(1 row)
+
+-- The same frame with only public flag bits is accepted and round-trips.
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py flags 1' WITH (FORMAT binary)
+\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py flags 0' WITH (FORMAT binary)
+SELECT q::text, q::text::bm25query = q AS text_roundtrip
+FROM query_clause_reject;
+                      q                       | text_roundtrip 
+----------------------------------------------+----------------
+ pg_textsearch.query.v3::{1:2:alpha;2:1:beta} | t
+ pg_textsearch.query.v3::{1:2:alpha;2:1:beta} | t
+(2 rows)
+
+TRUNCATE query_clause_reject;
+-- A represented clause need not begin at text-pool offset zero.
+CREATE TEMP TABLE query_offset (id int, q bm25query);
+\copy (SELECT 1, '\x0301'::bytea || int4send('binary_io_idx'::regclass::oid::int) || int2send(1::int2) || int2send(0::int2) || int4send(12) || int2send(1::int2) || float8send(1::float8) || int4send(6) || int4send(5) || '\x77726f6e6700616c70686100'::bytea) TO 'query_offset.bin' WITH (FORMAT binary)
+\copy query_offset FROM 'query_offset.bin' WITH (FORMAT binary)
+SELECT q = bm25_query('binary_io_idx',bm25_field(2,'alpha')) AS offset_equal,
+       q::text::bm25query = q AS offset_text_roundtrip
+FROM query_offset;
+ offset_equal | offset_text_roundtrip 
+--------------+-----------------------
+ t            | t
+(1 row)
+
+-- Deliberate standalone oracle: use the actual represented clause text.
+SELECT bool_and((d.body <@> q) =
+    (d.body <@> bm25_query('binary_io_idx',bm25_field(2,'alpha'))))
+    AS offset_standalone
+FROM binary_io_docs d CROSS JOIN query_offset;
+ offset_standalone 
+-------------------
+ t
+(1 row)
+
+CREATE FUNCTION binary_offset_query() RETURNS bm25query
+LANGUAGE sql IMMUTABLE AS 'SELECT q FROM query_offset';
+SET enable_seqscan = off;
+SELECT id, title <@> binary_offset_query() AS offset_score
+FROM binary_io_docs ORDER BY title <@> binary_offset_query() LIMIT 2;
+ id |    offset_score     
+----+---------------------
+  1 | -0.6931471824645996
+(1 row)
+
+RESET enable_seqscan;
+SELECT id, title <@> binary_offset_query() AS offset_fallback_score
+FROM binary_io_docs
+WHERE body @@ to_tsquery('english',substring(title,1,0) || 'alpha')
+ORDER BY title <@> binary_offset_query() LIMIT 2;
+ id | offset_fallback_score 
+----+-----------------------
+  1 |   -0.6931471824645996
+(1 row)
+
+DROP FUNCTION binary_offset_query();
+DROP TABLE query_offset;
+\! rm -f query_offset.bin
+-- A negative-zero weight is stored as zero on every input path, so index
+-- and heap plans print the same zero score.
+SELECT bm25_field(1, 'alpha', '-0'::float8) AS field_value,
+       replace(bm25_query('binary_io_idx', bm25_field(1, 'alpha', 0))::text,
+               ':0:', ':-0:')::bm25query::text AS text_input;
+ field_value |                       text_input                        
+-------------+---------------------------------------------------------
+ (1,alpha,0) | pg_textsearch.query.v3:public.binary_io_idx:{1:0:alpha}
+(1 row)
+
+CREATE TEMP TABLE query_negzero (id int, q bm25query);
+\copy (SELECT 1, '\x0301'::bytea || int4send('binary_io_idx'::regclass::oid::int) || int2send(1::int2) || int2send(0::int2) || int4send(6) || int2send(1::int2) || float8send('-0'::float8) || int4send(0) || int4send(5) || '\x616c70686100'::bytea) TO 'query_negzero.bin' WITH (FORMAT binary)
+\copy query_negzero FROM 'query_negzero.bin' WITH (FORMAT binary)
+\! rm -f query_negzero.bin
+SELECT q::text AS binary_input FROM query_negzero;
+                      binary_input                       
+---------------------------------------------------------
+ pg_textsearch.query.v3:public.binary_io_idx:{2:0:alpha}
+(1 row)
+
+DROP TABLE query_negzero;
+CREATE TEMP TABLE negzero_docs (id int, title text, body text);
+CREATE INDEX negzero_idx ON negzero_docs USING bm25(title, body)
+    WITH (text_config='simple');
+NOTICE:  BM25 index build started for relation negzero_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+INSERT INTO negzero_docs VALUES (1, 'x', 'alpha');
+SET enable_seqscan = off;
+SELECT id, title <@> bm25_query('negzero_idx',
+           bm25_field(2, 'alpha', '-0'::float8)) AS index_score
+FROM negzero_docs
+ORDER BY title <@> bm25_query('negzero_idx',
+             bm25_field(2, 'alpha', '-0'::float8)) LIMIT 1;
+ id | index_score 
+----+-------------
+  1 |           0
+(1 row)
+
+RESET enable_seqscan;
+SET enable_indexscan = off;
+SELECT id, title <@> bm25_query('negzero_idx',
+           bm25_field(2, 'alpha', '-0'::float8)) AS heap_score
+FROM negzero_docs
+ORDER BY title <@> bm25_query('negzero_idx',
+             bm25_field(2, 'alpha', '-0'::float8)) LIMIT 1;
+ id | heap_score 
+----+------------
+  1 |          0
+(1 row)
+
+RESET enable_indexscan;
+DROP TABLE negzero_docs;
+-- Preserve the base text/stored domain; the binary receiver's own cap stays.
+WITH large AS (
+    SELECT to_bm25query(repeat('x ',500001)) AS q
+)
+SELECT length(q::text) > 1000000 AS large_legacy_output,
+       q::text::bm25query = q AS large_legacy_roundtrip FROM large;
+ large_legacy_output | large_legacy_roundtrip 
+---------------------+------------------------
+ t                   | t
+(1 row)
+
+CREATE TEMP TABLE large_legacy (q bm25query);
+INSERT INTO large_legacy SELECT to_bm25query(repeat('x ',500001));
+\copy large_legacy TO 'large_legacy.txt'
+CREATE TEMP TABLE large_legacy_in (q bm25query);
+\copy large_legacy_in FROM 'large_legacy.txt'
+SELECT i.q = o.q AS large_legacy_text_copy
+FROM large_legacy o, large_legacy_in i;
+ large_legacy_text_copy 
+------------------------
+ t
+(1 row)
+
+DROP TABLE large_legacy, large_legacy_in;
+\! rm -f large_legacy.txt
+\set VERBOSITY terse
+SELECT id FROM binary_io_docs
+ORDER BY title <@> 'pg_textsearch.query.v3::{2:2:alpha;1:1:hello}'::bm25query
+LIMIT 1;
+ERROR:  typed bm25query requires an index name
+\set VERBOSITY default
 -- =============================================================================
 -- Test bm25vector binary I/O (exercises vector.c recv/send functions)
 -- =============================================================================
@@ -73,10 +982,10 @@ INSERT INTO vector_export (v) VALUES
     ('binary_io_idx:{hello:1,world:2}'::bm25vector),
     ('binary_io_idx:{database:3,search:1}'::bm25vector);
 -- Export via COPY BINARY (exercises bm25vector_send)
-\copy vector_export TO '/tmp/vector_export.bin' WITH (FORMAT binary)
+\copy vector_export TO 'vector_export.bin' WITH (FORMAT binary)
 -- Import via COPY BINARY (exercises bm25vector_recv)
 CREATE TABLE vector_import (id int, v bm25vector);
-\copy vector_import FROM '/tmp/vector_export.bin' WITH (FORMAT binary)
+\copy vector_import FROM 'vector_export.bin' WITH (FORMAT binary)
 -- Verify round-trip
 SELECT COUNT(*) AS vector_imported_count FROM vector_import;
  vector_imported_count 
@@ -93,15 +1002,15 @@ CREATE TABLE query_bad_oid (q bm25query);
 \copy query_bad_oid FROM '/tmp/query_btree_oid.bin' WITH (FORMAT binary)
 -- Deliberately exercise standalone scoring of an imported non-BM25 OID.
 \set VERBOSITY terse
-SELECT content <@> q FROM binary_io_docs, query_bad_oid LIMIT 1;
+SELECT title <@> q FROM binary_io_docs, query_bad_oid LIMIT 1;
 ERROR:  "binary_io_docs_pkey" is not a bm25 index
 \set VERBOSITY default
 -- Craft binary bm25query referencing a heap table OID (binary_io_docs)
 \copy (SELECT E'\\x0201'::bytea || int4send('binary_io_docs'::regclass::oid::integer) || int4send(5) || convert_to('hello', 'UTF8')) TO '/tmp/query_table_oid.bin' WITH (FORMAT binary)
 \copy query_bad_oid FROM '/tmp/query_table_oid.bin' WITH (FORMAT binary)
 \set VERBOSITY terse
-SELECT content <@> q FROM binary_io_docs, query_bad_oid
-WHERE q::text = 'binary_io_docs:hello' LIMIT 1;
+SELECT title <@> q FROM binary_io_docs, query_bad_oid
+WHERE q::text = 'pg_textsearch.query.v2:public.binary_io_docs:hello' LIMIT 1;
 ERROR:  "binary_io_docs" is not a bm25 index
 \set VERBOSITY default
 SELECT COUNT(*) AS bad_oid_imported_count FROM query_bad_oid;
@@ -113,21 +1022,23 @@ SELECT COUNT(*) AS bad_oid_imported_count FROM query_bad_oid;
 -- Queries must still round-trip after their index has been dropped.
 DROP INDEX binary_io_idx;
 TRUNCATE query_import;
-\copy query_export TO '/tmp/query_export.bin' WITH (FORMAT binary)
-\copy query_import FROM '/tmp/query_export.bin' WITH (FORMAT binary)
+\copy query_export TO 'query_export.bin' WITH (FORMAT binary)
+\copy query_import FROM 'query_export.bin' WITH (FORMAT binary)
 SELECT count(*) AS dropped_index_imported_count,
        bool_and(e.q = i.q) AS queries_match
 FROM query_export e JOIN query_import i USING (id);
  dropped_index_imported_count | queries_match 
 ------------------------------+---------------
-                            4 | t
+                            5 | t
 (1 row)
 
 -- Clean up
-\! rm -f /tmp/query_export.bin /tmp/vector_export.bin /tmp/query_btree_oid.bin /tmp/query_table_oid.bin
+\! rm -f query_export.bin vector_export.bin /tmp/query_btree_oid.bin /tmp/query_table_oid.bin
 DROP TABLE query_bad_oid;
 DROP TABLE query_export;
 DROP TABLE query_import;
+DROP TABLE query_version_reject;
+DROP TABLE query_clause_reject;
 DROP TABLE vector_export;
 DROP TABLE vector_import;
 DROP TABLE binary_io_docs CASCADE;

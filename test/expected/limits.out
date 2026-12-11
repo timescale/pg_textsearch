@@ -48,11 +48,11 @@ SELECT title, content, content <@> 'database' as score
 FROM limit_test
 ORDER BY content <@> 'database'
 LIMIT 5;
-                              QUERY PLAN                              
-----------------------------------------------------------------------
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using limit_test_idx on limit_test
-         Order By: (content <@> 'limit_test_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.limit_test_idx:database'::bm25query)
 (3 rows)
 
 SELECT title, content, ROUND((content <@> 'database')::numeric, 4) as score
@@ -127,11 +127,11 @@ FROM limit_test
 WHERE id > 5
 ORDER BY content <@> 'database system'
 LIMIT 7;
-                                 QUERY PLAN                                  
------------------------------------------------------------------------------
+                                                QUERY PLAN                                                 
+-----------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using limit_test_idx on limit_test
-         Order By: (content <@> 'limit_test_idx:database system'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.limit_test_idx:database system'::bm25query)
          Filter: (id > 5)
 (4 rows)
 
@@ -263,11 +263,11 @@ SELECT title, content <@> 'simple' as score
 FROM limit_test
 ORDER BY content <@> 'simple'
 LIMIT 3;
-                             QUERY PLAN                             
---------------------------------------------------------------------
+                                            QUERY PLAN                                            
+--------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using limit_test_idx on limit_test
-         Order By: (content <@> 'limit_test_idx:simple'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.limit_test_idx:simple'::bm25query)
 (3 rows)
 
 -- Case: Multiple ORDER BY clauses

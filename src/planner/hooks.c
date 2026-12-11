@@ -43,10 +43,13 @@
 #include <optimizer/plancat.h>
 #include <optimizer/planner.h>
 #include <parser/analyze.h>
+#include <parser/parse_coerce.h>
 #include <parser/parse_func.h>
 #include <parser/parse_oper.h>
+#include <parser/parse_relation.h>
 #include <parser/parsetree.h>
 #include <rewrite/rewriteManip.h>
+#include <utils/array.h>
 #include <utils/builtins.h>
 #include <utils/catcache.h>
 #include <utils/fmgroids.h>
@@ -59,6 +62,8 @@
 
 #include "compat.h"
 #include "index/limit.h"
+#include "index/resolve.h"
+#include "planner/cost.h"
 #include "planner/hooks.h"
 #include "scoring/bm25.h"
 #include "types/query.h"
@@ -84,12 +89,16 @@ typedef struct BM25OidCache
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
+	Oid bm25_query_func_oid;
+	Oid to_bm25query_func_oid;
 	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
 	Oid partition_score_func_oid;
 	Oid partition_array_score_func_oid;
+	Oid anchor_score_func_oid; /* also carries the scored column */
+	Oid anchor_array_score_func_oid;
 } BM25OidCache;
 
-/* Set while planning a query whose scores may need a row's partition. */
+/* Set while planning scores needing a row's partition or ranked field. */
 static BM25OidCache *partition_carry_oids = NULL;
 
 /*
@@ -251,6 +260,40 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
 
+	{
+		Oid bm25field_oid = GetSysCacheOid2(
+				TYPENAMENSP,
+				Anum_pg_type_oid,
+				CStringGetDatum("bm25field"),
+				ObjectIdGetDatum(schema_oid));
+
+		if (OidIsValid(bm25field_oid))
+		{
+			Oid		   args[]	= {TEXTOID, get_array_type(bm25field_oid)};
+			oidvector *argtypes = buildoidvector(args, lengthof(args));
+
+			cache->bm25_query_func_oid = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum("bm25_query"),
+					PointerGetDatum(argtypes),
+					ObjectIdGetDatum(schema_oid));
+			pfree(argtypes);
+		}
+	}
+	{
+		Oid		   args[]	= {TEXTOID, TEXTOID};
+		oidvector *argtypes = buildoidvector(args, lengthof(args));
+
+		cache->to_bm25query_func_oid = GetSysCacheOid3(
+				PROCNAMEARGSNSP,
+				Anum_pg_proc_oid,
+				CStringGetDatum("to_bm25query"),
+				PointerGetDatum(argtypes),
+				ObjectIdGetDatum(schema_oid));
+		pfree(argtypes);
+	}
+
 	/*
 	 * Resolve the scan-local score stub in the extension namespace by OID.
 	 * The planner injects this call into plans on the user's behalf, so it
@@ -283,25 +326,31 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 	}
 
 	{
-		Oid		   args[]	= {TEXTOID, cache->tpquery_type_oid, INTERNALOID};
-		oidvector *argtypes = buildoidvector(args, 3);
+		Oid *slots[] =
+				{&cache->partition_score_func_oid,
+				 &cache->partition_array_score_func_oid,
+				 &cache->anchor_score_func_oid,
+				 &cache->anchor_array_score_func_oid};
 
-		cache->partition_score_func_oid = GetSysCacheOid3(
-				PROCNAMEARGSNSP,
-				Anum_pg_proc_oid,
-				CStringGetDatum("bm25_text_bm25query_score"),
-				PointerGetDatum(argtypes),
-				ObjectIdGetDatum(schema_oid));
-		args[0] = TEXTARRAYOID;
-		pfree(argtypes);
-		argtypes							  = buildoidvector(args, 3);
-		cache->partition_array_score_func_oid = GetSysCacheOid3(
-				PROCNAMEARGSNSP,
-				Anum_pg_proc_oid,
-				CStringGetDatum("bm25_textarray_bm25query_score"),
-				PointerGetDatum(argtypes),
-				ObjectIdGetDatum(schema_oid));
-		pfree(argtypes);
+		for (int i = 0; i < 4; i++)
+		{
+			Oid args[] =
+					{i % 2 ? TEXTARRAYOID : TEXTOID,
+					 cache->tpquery_type_oid,
+					 INTERNALOID,
+					 ANYOID};
+			oidvector *argtypes = buildoidvector(args, i < 2 ? 3 : 4);
+
+			*slots[i] = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum(
+							i % 2 ? "bm25_textarray_bm25query_score"
+								  : "bm25_text_bm25query_score"),
+					PointerGetDatum(argtypes),
+					ObjectIdGetDatum(schema_oid));
+			pfree(argtypes);
+		}
 	}
 
 	return true;
@@ -376,59 +425,13 @@ tp_partition_scoring_available(void)
 		   OidIsValid(oids.partition_array_score_func_oid);
 }
 
-/*
- * Check if an index is on a specific column of a table.
- * The index may belong to a descendant partition of the queried table.
- */
-static bool
-index_is_on_column(Oid index_oid, Oid relid, AttrNumber attnum)
+/* A varchar column reaches a text operator through a binary relabel. */
+static Node *
+strip_relabels(Node *node)
 {
-	HeapTuple	  idx_tuple;
-	Form_pg_index idx_form;
-	bool		  matches_relation;
-	bool		  result = false;
-
-	idx_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
-	if (!HeapTupleIsValid(idx_tuple))
-		return false;
-
-	idx_form = (Form_pg_index)GETSTRUCT(idx_tuple);
-
-	matches_relation = idx_form->indrelid == relid;
-	if (!matches_relation && get_rel_relispartition(idx_form->indrelid))
-	{
-		List *ancestors = get_partition_ancestors(idx_form->indrelid);
-
-		matches_relation = list_member_oid(ancestors, relid);
-		list_free(ancestors);
-
-		if (matches_relation)
-		{
-			char *column_name = get_attname(relid, attnum, false);
-
-			/* Attached partitions can have different attribute numbers. */
-			attnum = get_attnum(idx_form->indrelid, column_name);
-			pfree(column_name);
-		}
-	}
-
-	/* Check if index is on the correct table */
-	if (matches_relation && attnum != InvalidAttrNumber)
-	{
-		/* Check if index is on the correct column */
-		int nkeys = idx_form->indnatts;
-		for (int i = 0; i < nkeys; i++)
-		{
-			if (idx_form->indkey.values[i] == attnum)
-			{
-				result = true;
-				break;
-			}
-		}
-	}
-
-	ReleaseSysCache(idx_tuple);
-	return result;
+	while (node != NULL && IsA(node, RelabelType))
+		node = (Node *)((RelabelType *)node)->arg;
+	return node;
 }
 
 /*
@@ -441,6 +444,7 @@ find_bm25_index_for_column(Oid relid, AttrNumber attnum, Oid bm25_am_oid)
 	SysScanDesc scan;
 	HeapTuple	indexTuple;
 	Oid			result			= InvalidOid;
+	Oid			later_key_index = InvalidOid;
 	int			index_count		= 0;
 	int			partial_skipped = 0;
 	ScanKeyData scanKey;
@@ -475,41 +479,32 @@ find_bm25_index_for_column(Oid relid, AttrNumber attnum, Oid bm25_am_oid)
 
 		if (classForm->relam == bm25_am_oid)
 		{
-			bool  predNull;
-			Datum predDatum;
-			int	  nkeys = indexForm->indnatts;
+			int keypos = 0;
 
-			/*
-			 * Skip partial indexes for implicit
-			 * resolution.  Users must name them
-			 * explicitly via to_bm25query.
-			 */
-			predDatum = SysCacheGetAttr(
-					INDEXRELID, indexTuple, Anum_pg_index_indpred, &predNull);
-			(void)predDatum;
-			if (!predNull)
-			{
-				for (int i = 0; i < nkeys; i++)
-				{
-					if (indexForm->indkey.values[i] == attnum)
-					{
-						partial_skipped++;
-						break;
-					}
-				}
-				ReleaseSysCache(classTuple);
-				continue;
-			}
-
-			for (int i = 0; i < nkeys; i++)
+			for (int i = 0; i < indexForm->indnatts; i++)
 			{
 				if (indexForm->indkey.values[i] == attnum)
 				{
-					index_count++;
-					if (result == InvalidOid)
-						result = indexOid;
+					keypos = i + 1;
 					break;
 				}
+			}
+
+			/*
+			 * An untyped query always scores the first key; skip partial
+			 * indexes, which users must name explicitly via to_bm25query.
+			 */
+			if (keypos > 1 && !OidIsValid(later_key_index))
+				later_key_index = indexOid;
+			else if (
+					keypos == 1 &&
+					!heap_attisnull(indexTuple, Anum_pg_index_indpred, NULL))
+				partial_skipped++;
+			else if (keypos == 1)
+			{
+				index_count++;
+				if (result == InvalidOid)
+					result = indexOid;
 			}
 		}
 		ReleaseSysCache(classTuple);
@@ -517,6 +512,10 @@ find_bm25_index_for_column(Oid relid, AttrNumber attnum, Oid bm25_am_oid)
 
 	systable_endscan(scan);
 	table_close(indexRelation, AccessShareLock);
+
+	if (index_count == 0 && partial_skipped == 0 &&
+		OidIsValid(later_key_index))
+		tp_report_first_key_error(later_key_index, attnum, false);
 
 	if (index_count > 1)
 		ereport(WARNING,
@@ -871,39 +870,31 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 	 */
 	if (OidIsValid(tpquery->index_oid))
 	{
-		if (IsA(left, Var))
+		Node *column = strip_relabels(left);
+
+		if (IsA(column, Var))
 		{
-			Var		  *var = (Var *)left;
+			Var		  *var = (Var *)column;
 			Oid		   relid;
 			AttrNumber attnum;
 
 			if (get_var_relation_and_attnum(
 						var, context->query, &relid, &attnum))
 			{
-				if (!index_is_on_column(tpquery->index_oid, relid, attnum))
-				{
-					char *index_name = get_rel_name(tpquery->index_oid);
-					char *col_name	 = get_attname(relid, attnum, false);
-					char *table_name = get_rel_name(relid);
+				int keypos = tp_anchor_key_position(
+						tpquery->index_oid, relid, attnum);
 
-					ereport(ERROR,
-							(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-							 errmsg("index \"%s\" is not on "
-									"column \"%s\"",
-									index_name ? index_name : "(unknown)",
-									col_name ? col_name : "(unknown)"),
-							 errdetail(
-									 "The explicitly specified "
-									 "index is not built on the "
-									 "column being searched."),
-							 errhint("Use an index that is built"
-									 " on column \"%s\" of table"
-									 " \"%s\", or omit the index"
-									 " name to use automatic "
-									 "index resolution.",
-									 col_name ? col_name : "(unknown)",
-									 table_name ? table_name : "(unknown)")));
-				}
+				/* An untyped query trusts a coerced column, as before. */
+				if (keypos <= 0 &&
+					(column == left || tpquery_is_multifield(tpquery)))
+					tp_report_not_on_column_error(
+							tpquery->index_oid, relid, attnum);
+				if (keypos > 1 && !tpquery_is_multifield(tpquery))
+					tp_report_first_key_error(
+							tpquery->index_oid,
+							tp_index_key_attno(
+									tpquery->index_oid, keypos, NULL),
+							false);
 			}
 		}
 
@@ -920,6 +911,11 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 	 * Implicit index resolution: find a BM25 index that
 	 * matches the left operand.
 	 */
+	if (tpquery_is_multifield(tpquery))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("typed bm25query requires an index name")));
+
 	if (IsA(left, Var))
 	{
 		index_oid = find_index_for_var((Var *)left, context);
@@ -1422,7 +1418,39 @@ score_source_for_expr(Plan *plan, Node *expr, BM25OidCache *oids)
 }
 
 /*
+ * Like plan_has_bm25_indexscan(), but also inspects the statement's SubPlan
+ * list.  InitPlan, SubPlan and materialized-CTE subquery trees are not reached
+ * through a Plan node's lefttree/righttree or the append/subquery child lists:
+ * core stores each such subplan once in PlannedStmt->subplans and the parent
+ * nodes reference it only by plan_id (see setrefs.c / SS_finalize_plan()).  A
+ * BM25 ordered scan can therefore live entirely inside a scalar subquery or a
+ * MATERIALIZED CTE while the top plan tree has none, so both must be checked.
+ */
+static bool
+plannedstmt_has_bm25_indexscan(PlannedStmt *stmt, BM25OidCache *oids)
+{
+	ListCell *lc;
+
+	if (plan_has_bm25_indexscan(stmt->planTree, oids))
+		return true;
+
+	foreach (lc, stmt->subplans)
+	{
+		if (plan_has_bm25_indexscan((Plan *)lfirst(lc), oids))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * Recursively walk the plan tree and replace BM25 score expressions.
+ *
+ * This descends only through a node's own child links (lefttree/righttree and
+ * the append/subquery/custom child lists).  It intentionally does NOT chase
+ * SubPlan/InitPlan references: those subplan trees are owned by
+ * PlannedStmt->subplans and are driven exactly once from tp_planner_hook(),
+ * which keeps every subplan visited a single time.
  */
 static void
 replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
@@ -1506,9 +1534,22 @@ typedef struct PartitionScoreContext
 	Plan		 *plan;
 	Query		 *query;
 	List		 *query_stack;
-	List		 *ordering_scores;
-	bool		  row_level;
+	Query		 *root; /* the query whose sort keys are followed */
+	/* (owning query, score) pairs, matched only within their owner */
+	List *ordering_scores;
+	List *ranked_scores; /* every score a sort clause ranks by */
+	bool  row_level;
+	bool  rows_preserved; /* the sorted query keeps scanned rows */
+	/* the followed input is a VALUES entry or function, not a scan */
+	bool  reject_field_input;
+	List *followed[2][2]; /* columns followed, by mode */
 } PartitionScoreContext;
+
+/*
+ * Marks a ranked score's OpExpr for the plan-level pass; planning copies
+ * locations and equal() ignores them.
+ */
+#define TP_RANKED_SCORE_LOCATION (-0x7b25)
 
 /*
  * A fixed leaf can be bound after planning without changing index pathkeys.
@@ -1601,6 +1642,63 @@ score_expression_table(
 	return result;
 }
 
+/*
+ * Resolve a plain Var score operand to the table column it reads, looking
+ * through join, subquery and Append outputs.  Expressions do not resolve.
+ */
+static bool
+score_anchor_column(
+		Plan *plan, Node *expr, List *rtable, Oid *relid, AttrNumber *attno)
+{
+	Var	 *var;
+	Plan *child = NULL;
+
+	expr = strip_relabels(expr);
+	var	 = (Var *)expr;
+	if (expr == NULL || !IsA(expr, Var))
+		return false;
+	if (var->varno == OUTER_VAR || var->varno == INNER_VAR)
+		child = var->varno == OUTER_VAR ? plan->lefttree : plan->righttree;
+	else if (
+			var->varno > 0 &&
+			(unsigned int)var->varno <= (unsigned int)list_length(rtable))
+	{
+		RangeTblEntry *rte = rt_fetch(var->varno, rtable);
+
+		if (rte->rtekind == RTE_RELATION)
+		{
+			*relid = rte->relid;
+			*attno = var->varattno;
+			return *attno > 0;
+		}
+		if (IsA(plan, SubqueryScan))
+			child = ((SubqueryScan *)plan)->subplan;
+	}
+	if (child != NULL)
+	{
+		TargetEntry *tle = get_tle_by_resno(child->targetlist, var->varattno);
+
+		if (tle != NULL &&
+			score_anchor_column(
+					child, (Node *)tle->expr, rtable, relid, attno))
+			return true;
+	}
+
+	/* An Append or aggregate can obscure the physical source. */
+	if (var->varnosyn > 0 && var->varnosyn <= (Index)list_length(rtable))
+	{
+		RangeTblEntry *syn = rt_fetch(var->varnosyn, rtable);
+
+		if (syn->rtekind == RTE_RELATION)
+		{
+			*relid = syn->relid;
+			*attno = var->varattnosyn;
+			return *attno > 0;
+		}
+	}
+	return false;
+}
+
 static Oid		get_index_table_oid(Oid index_oid);
 static TpQuery *extract_tpquery_from_expr(Node *node, BM25OidCache *oids);
 
@@ -1630,25 +1728,11 @@ score_needs_partition_context(OpExpr *op, BM25OidCache *oids)
 		relkind	  = get_rel_relkind(index_oid);
 		return relkind == RELKIND_PARTITIONED_INDEX ||
 			   (relkind == RELKIND_INDEX && tpquery_is_explicit_index(query) &&
-				IsA(linitial(op->args), Var) &&
+				IsA(strip_relabels(linitial(op->args)), Var) &&
 				get_rel_relispartition(get_index_table_oid(index_oid)));
 	}
 	/* A parameter or subquery may name a parent index at run time. */
 	return true;
-}
-
-static bool
-has_partition_score_walker(Node *node, void *arg)
-{
-	if (node == NULL)
-		return false;
-	if (IsA(node, OpExpr) &&
-		score_needs_partition_context((OpExpr *)node, arg))
-		return true;
-	if (IsA(node, Query))
-		return query_tree_walker(
-				(Query *)node, has_partition_score_walker, arg, 0);
-	return expression_tree_walker(node, has_partition_score_walker, arg);
 }
 
 typedef struct ScoreSourceContext
@@ -1734,7 +1818,7 @@ score_tableoid_var(Node *expr, List *query_stack)
 }
 
 static Expr *
-score_plan_tableoid(Node *expr, Plan *plan)
+score_plan_attribute(Node *expr, Plan *plan, List *rtable, AttrNumber attnum)
 {
 	List *vars = pull_var_clause(
 			expr,
@@ -1756,7 +1840,9 @@ score_plan_tableoid(Node *expr, Plan *plan)
 		source = var->varnosyn;
 	}
 	list_free(vars);
-	if (source == 0)
+	/* A subquery or join numbers its columns unlike the indexed table. */
+	if (source == 0 || source > (Index)list_length(rtable) ||
+		rt_fetch(source, rtable)->rtekind != RTE_RELATION)
 		return NULL;
 
 	foreach (lc, plan->targetlist)
@@ -1767,12 +1853,33 @@ score_plan_tableoid(Node *expr, Plan *plan)
 		{
 			Var *var = (Var *)tle->expr;
 
-			if (var->varnosyn == source &&
-				var->varattnosyn == TableOidAttributeNumber)
+			if (var->varnosyn == source && var->varattnosyn == attnum)
 				return copyObject(tle->expr);
 		}
 	}
 	return NULL;
+}
+
+static bool
+score_needs_field_input(OpExpr *op, BM25OidCache *oids)
+{
+	TpQuery *query = extract_tpquery_from_expr((Node *)op, oids);
+
+	return query != NULL && tpquery_is_multifield(query) &&
+		   tpquery_clause_count(query) == 1 &&
+		   tpquery_get_clause(query, 0).field_id != 0;
+}
+
+/* A sort key that cannot be followed must not hide an unbound field score. */
+static bool
+reject_unbound_score(Node *expr, void *oids)
+{
+	if (expr == NULL || IsA(expr, Aggref) || IsA(expr, WindowFunc) ||
+		IsA(expr, SubLink))
+		return false;
+	if (IsA(expr, OpExpr) && score_needs_field_input((OpExpr *)expr, oids))
+		tp_report_cannot_bind_error();
+	return expression_tree_walker(expr, reject_unbound_score, oids);
 }
 
 /*
@@ -1786,6 +1893,36 @@ query_preserves_score_rows(Query *query)
 		   query->groupingSets == NIL && !query->hasAggs &&
 		   query->havingQual == NULL && query->distinctClause == NIL &&
 		   query->setOperations == NULL;
+}
+
+static void collect_ordering_score(
+		Node *expr, List *query_stack, PartitionScoreContext *context);
+
+static bool
+collect_nested_score(Node *node, void *arg)
+{
+	PartitionScoreContext *context = arg;
+
+	if (node != NULL)
+		collect_ordering_score(node, context->query_stack, context);
+	return false;
+}
+
+/*
+ * A column's (or function's) lexical query stack is fixed, so following it
+ * again in the same mode collects nothing new; this also ends recursive
+ * self-references.
+ */
+static bool
+column_followed(PartitionScoreContext *context, void *column)
+{
+	List **followed = &context->followed[context->reject_field_input]
+										[context->rows_preserved];
+
+	if (list_member_ptr(*followed, column))
+		return true;
+	*followed = lappend(*followed, column);
+	return false;
 }
 
 /*
@@ -1802,35 +1939,142 @@ collect_ordering_score(
 	Query		  *subquery = NULL;
 	List		  *substack = NIL;
 	TargetEntry	  *tle;
+	bool		   preserved = context->rows_preserved;
+	bool		   reject	 = context->reject_field_input;
+	bool		   recursive = false;
 
-	if (IsA(expr, OpExpr))
+	CHECK_FOR_INTERRUPTS();
+	check_stack_depth();
+	if (is_bm25_score_opexpr(expr, context->oids))
 	{
 		Var *tableoid;
 
-		if (!score_needs_partition_context((OpExpr *)expr, context->oids))
+		if (reject)
+		{
+			if (score_needs_field_input((OpExpr *)expr, context->oids))
+				tp_report_cannot_bind_error();
+			return;
+		}
+		/* The query defining a score owns it, even through a Var. */
+		context->ranked_scores =
+				lappend(context->ranked_scores, list_make2(query, expr));
+		if (score_needs_field_input((OpExpr *)expr, context->oids))
+		{
+			context->ordering_scores =
+					lappend(context->ordering_scores, list_make2(query, expr));
+			return;
+		}
+		if (!context->rows_preserved ||
+			!score_needs_partition_context((OpExpr *)expr, context->oids))
 			return;
 		tableoid = score_tableoid_var(
 				linitial(((OpExpr *)expr)->args), query_stack);
 		if (tableoid != NULL && tableoid->varlevelsup == 0)
 			context->ordering_scores =
-					list_append_unique_ptr(context->ordering_scores, expr);
+					lappend(context->ordering_scores, list_make2(query, expr));
 		return;
 	}
 	if (!IsA(expr, Var))
+	{
+		List *saved = context->query_stack;
+
+		/* An expression of a score ranks by it; these score other rows. */
+		if (IsA(expr, Aggref) || IsA(expr, WindowFunc) || IsA(expr, SubLink))
+			return;
+		context->query_stack	= query_stack;
+		context->rows_preserved = false;
+		expression_tree_walker(expr, collect_nested_score, context);
+		context->query_stack	= saved;
+		context->rows_preserved = preserved;
 		return;
+	}
 	var = (Var *)expr;
-	if (var->varlevelsup != 0 || var->varattno <= 0 || var->varno <= 0 ||
+	if (var->varlevelsup != 0)
+	{
+		/* A followed subquery's outer column is the ranked query's own. */
+		List *outer = list_copy_tail(query_stack, var->varlevelsup);
+
+		if (list_member_ptr(outer, context->root))
+		{
+			Var column = *var;
+
+			column.varlevelsup = 0;
+			collect_ordering_score((Node *)&column, outer, context);
+		}
+		list_free(outer);
+		return;
+	}
+	if (var->varattno < 0 || var->varno <= 0 ||
 		var->varno > list_length(query->rtable))
 		return;
+	if (var->varattno == 0)
+	{
+		/* A whole-row key compares each column of its row. */
+		Var column	 = *var;
+		int ncolumns = list_length(
+				rt_fetch(var->varno, query->rtable)->eref->colnames);
+
+		while (column.varattno++ < ncolumns)
+			collect_ordering_score((Node *)&column, query_stack, context);
+		return;
+	}
+
+	if (query->setOperations != NULL)
+	{
+		/* The column's Var names the leftmost leaf; every leaf defines it. */
+		List *pending = list_make1(query->setOperations);
+
+		while (pending != NIL)
+		{
+			Node *node = linitial(pending);
+
+			pending = list_delete_first(pending);
+			if (IsA(node, SetOperationStmt))
+			{
+				SetOperationStmt *setop = (SetOperationStmt *)node;
+
+				pending = lappend(lappend(pending, setop->larg), setop->rarg);
+				continue;
+			}
+			rte = rt_fetch(
+					castNode(RangeTblRef, node)->rtindex, query->rtable);
+			subquery = rte->subquery;
+			tle		 = get_tle_by_resno(subquery->targetList, var->varattno);
+			if (tle == NULL || tle->resjunk)
+				continue;
+			/* Grouping hides a scanned row's partition, not its fields. */
+			context->rows_preserved = preserved &&
+									  (subquery->setOperations != NULL ||
+									   query_preserves_score_rows(subquery));
+			if (column_followed(context, tle))
+				continue;
+			substack = lcons(subquery, list_copy(query_stack));
+			collect_ordering_score((Node *)tle->expr, substack, context);
+			list_free(substack);
+		}
+		context->rows_preserved = preserved;
+		return;
+	}
 
 	rte = rt_fetch(var->varno, query->rtable);
+#if PG_VERSION_NUM >= 180000
+	/* A grouped target names its expression through the query's group RTE. */
+	if (rte->rtekind == RTE_GROUP)
+	{
+		collect_ordering_score(
+				list_nth(rte->groupexprs, var->varattno - 1),
+				query_stack,
+				context);
+		return;
+	}
+#endif
 	if (rte->rtekind == RTE_SUBQUERY)
 	{
 		subquery = rte->subquery;
 		substack = lcons(subquery, list_copy(query_stack));
 	}
 	else if (
-			rte->rtekind == RTE_CTE && !rte->self_reference &&
+			rte->rtekind == RTE_CTE &&
 			rte->ctelevelsup < (Index)list_length(query_stack))
 	{
 		Query	 *owner = list_nth(query_stack, rte->ctelevelsup);
@@ -1842,22 +2086,88 @@ collect_ordering_score(
 
 			if (strcmp(cte->ctename, rte->ctename) != 0)
 				continue;
-			if (!cte->cterecursive)
-			{
-				subquery = castNode(Query, cte->ctequery);
-				substack =
-						lcons(subquery,
-							  list_copy_tail(query_stack, rte->ctelevelsup));
-			}
+			subquery = castNode(Query, cte->ctequery);
+			substack =
+					lcons(subquery,
+						  list_copy_tail(query_stack, rte->ctelevelsup));
+			recursive = cte->cterecursive;
 			break;
 		}
 	}
-	if (subquery == NULL || !query_preserves_score_rows(subquery))
+	else if (rte->rtekind == RTE_JOIN)
+	{
+		/* A merged join column names its inputs' columns. */
+		Node *alias = list_nth(rte->joinaliasvars, var->varattno - 1);
+
+		if (alias != NULL)
+			collect_ordering_score(alias, query_stack, context);
+		return;
+	}
+	else if (rte->rtekind == RTE_VALUES)
+	{
+		ListCell *lc;
+
+		/* A VALUES entry or function input is not a scan column. */
+		context->reject_field_input = true;
+		foreach (lc, rte->values_lists)
+			collect_ordering_score(
+					list_nth(lfirst(lc), var->varattno - 1),
+					query_stack,
+					context);
+		context->reject_field_input = reject;
+		return;
+	}
+	else if (rte->rtekind == RTE_FUNCTION)
+	{
+		AttrNumber attno = var->varattno;
+		ListCell  *lc;
+
+		context->reject_field_input = true;
+		foreach (lc, rte->functions)
+		{
+			RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
+
+			if (attno <= rtfunc->funccolcount)
+			{
+				if (!column_followed(context, rtfunc))
+					collect_ordering_score(
+							rtfunc->funcexpr, query_stack, context);
+				break;
+			}
+			attno -= rtfunc->funccolcount;
+		}
+		context->reject_field_input = reject;
+		return;
+	}
+	else if (rte->rtekind == RTE_TABLEFUNC)
+	{
+		context->reject_field_input = true;
+		if (!column_followed(context, rte->tablefunc))
+			collect_ordering_score(
+					(Node *)rte->tablefunc, query_stack, context);
+		context->reject_field_input = reject;
+		return;
+	}
+	if (subquery == NULL)
 		return;
 
-	tle = get_tle_by_resno(subquery->targetList, var->varattno);
-	if (tle != NULL && !tle->resjunk)
+	tle = get_tle_by_resno(
+			subquery->commandType == CMD_SELECT ? subquery->targetList
+												: subquery->returningList,
+			var->varattno);
+	if (tle == NULL || tle->resjunk)
+		return;
+	/* RETURNING scores the modified row, whose fields are not carried. */
+	if (subquery->commandType != CMD_SELECT)
+		reject_unbound_score((Node *)tle->expr, context->oids);
+	/* A recursive CTE's rows come from its work table, not a scan. */
+	context->rows_preserved = preserved && !recursive &&
+							  (subquery->setOperations != NULL ||
+							   query_preserves_score_rows(subquery));
+	if (!column_followed(context, tle))
 		collect_ordering_score((Node *)tle->expr, substack, context);
+	list_free(substack);
+	context->rows_preserved = preserved;
 }
 
 static bool
@@ -1875,15 +2185,16 @@ collect_ordering_scores_walker(Node *node, void *arg)
 		bool	  result;
 
 		context->query_stack = lcons(query, list_copy(saved));
-		if (query_preserves_score_rows(query))
-		{
-			foreach (lc, query->sortClause)
-				collect_ordering_score(
-						(Node *)get_sortgroupclause_expr(
-								lfirst(lc), query->targetList),
-						context->query_stack,
-						context);
-		}
+		/* A grouped sort key still needs its clause field bound per row. */
+		context->rows_preserved = query_preserves_score_rows(query);
+		context->root			= query;
+		memset(context->followed, 0, sizeof(context->followed));
+		foreach (lc, query->sortClause)
+			collect_ordering_score(
+					(Node *)get_sortgroupclause_expr(
+							lfirst(lc), query->targetList),
+					context->query_stack,
+					context);
 		result = query_tree_walker(
 				query, collect_ordering_scores_walker, arg, 0);
 		context->query_stack = saved;
@@ -1896,7 +2207,129 @@ typedef struct RelScoreContext
 {
 	BM25OidCache *oids;
 	int			  relid;
+	PlannerInfo	 *root;
+	List		 *field_inputs;
 } RelScoreContext;
+
+/* Carry a ranked clause field column of the rel as a resjunk target. */
+static void
+carry_ranked_field(
+		RelScoreContext *context,
+		RangeTblEntry	*rte,
+		Var				*anchor,
+		AttrNumber		 attno,
+		bool			 selected)
+{
+	Oid	  type_oid;
+	int32 typmod;
+	Oid	  collation;
+	Var	 *var;
+
+	get_atttypetypmodcoll(rte->relid, attno, &type_oid, &typmod, &collation);
+	var = makeVar(context->relid, attno, type_oid, typmod, collation, 0);
+	var->varnullingrels	  = bms_copy(anchor->varnullingrels);
+	context->field_inputs = list_append_unique(context->field_inputs, var);
+	if (selected && rte->perminfoindex > 0)
+	{
+		RTEPermissionInfo *perms =
+				getRTEPermissionInfo(context->root->parse->rteperminfos, rte);
+
+		perms->selectedCols = bms_add_member(
+				perms->selectedCols,
+				attno - FirstLowInvalidHeapAttributeNumber);
+	}
+}
+
+/*
+ * Whether a grouped query's score reads its field from an arbitrary group
+ * member: neither the score nor the rel's field column is a grouping key.
+ */
+static bool
+score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
+{
+	Query	 *parse = context->root->parse;
+	ListCell *lc;
+
+	if (parse->groupClause == NIL && parse->groupingSets == NIL)
+		return false;
+	foreach (lc, parse->groupClause)
+	{
+		Var *key = (Var *)get_sortgroupclause_expr(
+				lfirst(lc), context->root->processed_tlist);
+
+		if (equal(key, op) ||
+			(IsA(key, Var) && key->varno == context->relid &&
+			 key->varattno == attno && key->varlevelsup == 0))
+			return false;
+	}
+	return true;
+}
+
+static bool
+rel_field_input_walker(Node *node, void *arg)
+{
+	RelScoreContext *context = arg;
+	OpExpr			*op		 = (OpExpr *)node;
+	TpQuery			*query;
+	Var				*anchor;
+	Oid				 table_oid;
+	AttrNumber		 first_attno;
+	AttrNumber		 field_attno;
+	RangeTblEntry	*rte;
+	bool			 ranked;
+
+	if (node == NULL)
+		return false;
+	if (!is_bm25_score_opexpr(node, context->oids))
+		return expression_tree_walker(node, rel_field_input_walker, arg);
+	anchor = (Var *)strip_relabels(linitial(op->args));
+	if (!IsA(anchor, Var) || anchor->varno != context->relid ||
+		anchor->varlevelsup != 0)
+		return false;
+	rte	   = planner_rt_fetch(context->relid, context->root);
+	ranked = op->location == TP_RANKED_SCORE_LOCATION;
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	query = extract_tpquery_from_expr(node, context->oids);
+	if (query == NULL)
+	{
+		/*
+		 * A run-time value may rank any clause field of an index led by the
+		 * anchor.  The scorer reads only the one its index names, which the
+		 * index's read privilege check covers.
+		 */
+		if (ranked && !IsA(lsecond(op->args), Const))
+		{
+			List *fields =
+					tp_anchor_field_attnos(rte->relid, anchor->varattno);
+			ListCell *lc;
+
+			foreach (lc, fields)
+				if (!score_field_ungrouped(context, node, lfirst_int(lc)))
+					carry_ranked_field(
+							context, rte, anchor, lfirst_int(lc), false);
+			list_free(fields);
+		}
+		return false;
+	}
+	if (!(query->flags & TPQUERY_FLAG_FIELD_INPUT) &&
+		!(ranked && score_needs_field_input(op, context->oids)))
+		return false;
+	first_attno = tp_index_key_attno(query->index_oid, 1, &table_oid);
+	if (rte->relid != table_oid)
+		return false;
+	if (anchor->varattno != first_attno)
+		tp_report_first_key_error(query->index_oid, anchor->varattno, true);
+	field_attno = tp_index_key_attno(
+			query->index_oid, tpquery_get_clause(query, 0).field_id + 1, NULL);
+	if (field_attno > 0)
+	{
+		if (score_field_ungrouped(context, node, field_attno))
+			tp_report_cannot_bind_error();
+		carry_ranked_field(context, rte, anchor, field_attno, true);
+	}
+	return false;
+}
 
 static bool
 rel_score_walker(Node *node, void *arg)
@@ -1924,6 +2357,7 @@ rel_score_walker(Node *node, void *arg)
  * projection evaluates it, the input must carry each row's tableoid.  Core
  * adds row-mark tableoid columns to processed_tlist the same way; this runs
  * before build_base_rel_tlists(), so the column reaches the rel's target.
+ * Carry ranked clause fields here too, without changing index pathkeys.
  */
 static void
 tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
@@ -1934,15 +2368,28 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 	Var			   *tableoid;
 
 	if (partition_carry_oids == NULL || rel->reloptkind != RELOPT_BASEREL ||
-		!query_preserves_score_rows(root->parse))
+		root->processed_tlist == NIL)
+		return;
+	memset(&context, 0, sizeof(context));
+	context.oids  = partition_carry_oids;
+	context.relid = (int)rel->relid;
+	context.root  = root;
+	rel_field_input_walker((Node *)root->processed_tlist, &context);
+	foreach (lc, context.field_inputs)
+		root->processed_tlist =
+				lappend(root->processed_tlist,
+						makeTargetEntry(
+								lfirst(lc),
+								list_length(root->processed_tlist) + 1,
+								pstrdup("bm25_ranked_field"),
+								true));
+	if (!query_preserves_score_rows(root->parse))
 		return;
 	rte = planner_rt_fetch(rel->relid, root);
 	if (rte->rtekind != RTE_RELATION ||
 		rte->relkind != RELKIND_PARTITIONED_TABLE || !rte->inh)
 		return;
 
-	context.oids  = partition_carry_oids;
-	context.relid = (int)rel->relid;
 	if (!rel_score_walker((Node *)root->processed_tlist, &context))
 		return;
 
@@ -1985,10 +2432,215 @@ tp_get_relation_info_hook(
 {
 	if (prev_get_relation_info_hook)
 		prev_get_relation_info_hook(root, relationObjectId, inhparent, rel);
-	if (inhparent)
-		tp_carry_partition_tableoid(root, rel);
+	tp_carry_partition_tableoid(root, rel);
 }
 #endif
+
+/*
+ * A clause field read from the row as the scored text: coerced to text or
+ * text[] (by its base type, so a domain over text[] is an array) and never
+ * NULL, like the empty field the index scores.  Returns NULL when the column
+ * has no implicit coercion.
+ */
+static CoalesceExpr *
+ranked_field_text(Expr *input)
+{
+	Oid input_type = getBaseType(exprType((Node *)input)) == TEXTARRAYOID
+						   ? TEXTARRAYOID
+						   : TEXTOID;
+	CoalesceExpr *nonnull;
+
+	input = (Expr *)coerce_to_target_type(
+			NULL,
+			(Node *)input,
+			exprType((Node *)input),
+			input_type,
+			-1,
+			COERCION_IMPLICIT,
+			COERCE_IMPLICIT_CAST,
+			-1);
+	if (input == NULL)
+		return NULL;
+	nonnull					= makeNode(CoalesceExpr);
+	nonnull->coalescetype	= input_type;
+	nonnull->coalescecollid = exprCollation((Node *)input);
+	nonnull->args			= list_make2(
+			  input,
+			  makeConst(
+					  input_type,
+					  -1,
+					  nonnull->coalescecollid,
+					  -1,
+					  input_type == TEXTOID
+									  ? CStringGetTextDatum("")
+									  : PointerGetDatum(construct_empty_array(TEXTOID)),
+					  false,
+					  false));
+	nonnull->location = -1;
+	return nonnull;
+}
+
+/*
+ * A ranked first-field clause reads a NULL row as the index's empty field,
+ * as bind_ranked_field_input() does for a later field.
+ */
+static void
+bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
+{
+	CoalesceExpr *nonnull;
+
+	if (!ranked || query == NULL || !tpquery_is_multifield(query) ||
+		tpquery_get_clause(query, 0).field_id != 0)
+		return;
+	nonnull = ranked_field_text(linitial(op->args));
+	if (nonnull != NULL)
+		linitial(op->args) = nonnull;
+}
+
+/*
+ * Append (attno, field text) pairs for the anchor table's columns that a
+ * BM25 index led by the anchor indexes after its first key; the scorer reads
+ * the one its clause field names.  A plan node supplies the columns it
+ * carries; in a Query they are columns of the anchor's own RTE.
+ */
+static List *
+append_ranked_fields(
+		List	  *args,
+		Oid		   relid,
+		AttrNumber anchor_attno,
+		Node	  *anchor,
+		Plan	  *plan,
+		List	  *rtable)
+{
+	List	 *fields = tp_anchor_field_attnos(relid, anchor_attno);
+	ListCell *lc;
+
+	foreach (lc, fields)
+	{
+		AttrNumber	  attno = lfirst_int(lc);
+		Expr		 *input;
+		CoalesceExpr *text;
+
+		if (plan != NULL)
+			input = score_plan_attribute(anchor, plan, rtable, attno);
+		else
+		{
+			Var	 *source = (Var *)strip_relabels(anchor);
+			Oid	  type_oid;
+			int32 typmod;
+			Oid	  collation;
+			Var	 *var;
+
+			get_atttypetypmodcoll(
+					relid, attno, &type_oid, &typmod, &collation);
+			var =
+					makeVar(source->varno,
+							attno,
+							type_oid,
+							typmod,
+							collation,
+							source->varlevelsup);
+			var->varnullingrels = bms_copy(source->varnullingrels);
+#if PG_VERSION_NUM >= 180000
+			var->varreturningtype = source->varreturningtype;
+#endif
+			input = (Expr *)var;
+		}
+		text = input == NULL ? NULL : ranked_field_text(input);
+		if (text == NULL)
+			continue;
+		args =
+				lappend(args,
+						makeConst(
+								INT2OID,
+								-1,
+								InvalidOid,
+								sizeof(int16),
+								Int16GetDatum(attno),
+								false,
+								true));
+		args = lappend(args, text);
+	}
+	list_free(fields);
+	return args;
+}
+
+/*
+ * Leave the first-key anchor visible to index path selection.  Only scores
+ * still evaluated as scalar expressions after planning need the actual
+ * clause field; index-backed projections have already become score stubs.
+ */
+static void
+bind_ranked_field_input(
+		OpExpr *op, TpQuery *query, PartitionScoreContext *context)
+{
+	Oid		   index_table;
+	AttrNumber attnum = tp_index_key_attno(
+			query->index_oid,
+			tpquery_get_clause(query, 0).field_id + 1,
+			&index_table);
+	Oid source_table = score_expression_table(
+			context->plan, linitial(op->args), context->rtable, true);
+	Expr		 *input = NULL;
+	CoalesceExpr *nonnull;
+	Const		 *right;
+	TpQuery		 *bound;
+	Oid			  anchor_relid;
+	AttrNumber	  anchor_attno;
+
+	/* An expression anchor has no indexed row to take the field from. */
+	if (OidIsValid(source_table) && attnum > 0 &&
+		score_anchor_column(
+				context->plan,
+				linitial(op->args),
+				context->rtable,
+				&anchor_relid,
+				&anchor_attno))
+	{
+		if (source_table != index_table)
+			attnum = get_attnum(
+					source_table, get_attname(index_table, attnum, false));
+		input = score_plan_attribute(
+				linitial(op->args), context->plan, context->rtable, attnum);
+	}
+	if (input == NULL)
+		tp_report_cannot_bind_error();
+	nonnull = ranked_field_text(input);
+	if (nonnull == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("ranked BM25 fallback requires text or text[]")));
+	linitial(op->args) = nonnull;
+	op->opno		   = nonnull->coalescetype == TEXTARRAYOID
+							   ? context->oids->textarray_tpquery_operator_oid
+							   : context->oids->text_tpquery_operator_oid;
+	op->opfuncid	   = get_opcode(op->opno);
+	op->inputcollid	   = nonnull->coalescecollid;
+	right			   = copyObject(lsecond_node(Const, op->args));
+	bound			   = (TpQuery *)PG_DETOAST_DATUM_COPY(right->constvalue);
+	bound->flags &= ~TPQUERY_FLAG_FIELD_INPUT;
+	right->constvalue = PointerGetDatum(bound);
+	lsecond(op->args) = right;
+}
+
+/*
+ * Whether node equals a score that query's own sort clauses collected.  An
+ * equal expression in another query level reads other rows.
+ */
+static bool
+score_listed(List *scores, Query *query, Node *node)
+{
+	ListCell *lc;
+
+	foreach (lc, scores)
+	{
+		List *entry = lfirst(lc);
+
+		if (linitial(entry) == query && equal(lsecond(entry), node))
+			return true;
+	}
+	return false;
+}
 
 static Node *
 bind_partition_score_mutator(Node *node, void *arg)
@@ -1998,7 +2650,15 @@ bind_partition_score_mutator(Node *node, void *arg)
 	Expr				  *table_expr = NULL;
 	Oid					   funcid;
 	bool				   ordering;
+	bool				   ranked;
+	bool				   anchored = false;
+	bool				   needs_context;
+	bool				   var_anchor;
 	TpQuery				  *query;
+	Oid					   anchor_relid = InvalidOid;
+	AttrNumber			   anchor_attno = InvalidAttrNumber;
+	Oid					   anchor_func;
+	Oid					   table_oid = InvalidOid;
 
 	if (node == NULL)
 		return NULL;
@@ -2020,7 +2680,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	 * carried by tp_carry_partition_tableoid() binds any that a Sort or
 	 * projection ultimately evaluates.
 	 */
-	ordering = list_member_ptr(context->ordering_scores, node);
+	ordering = score_listed(context->ordering_scores, context->query, node);
+	ranked	 = score_listed(context->ranked_scores, context->query, node);
 
 	if (context->query != NULL && !context->row_level &&
 		(IsA(node, Aggref) || node == (Node *)context->query->jointree))
@@ -2032,22 +2693,65 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 
 	node = expression_tree_mutator(node, bind_partition_score_mutator, arg);
+	if (ordering && IsA(node, OpExpr) &&
+		score_needs_field_input((OpExpr *)node, context->oids))
+	{
+		TpQuery *bound;
+
+		query = extract_tpquery_from_expr(node, context->oids);
+		bound = (TpQuery *)PG_DETOAST_DATUM_COPY(PointerGetDatum(query));
+		bound->flags |= TPQUERY_FLAG_FIELD_INPUT;
+		lsecond(((OpExpr *)node)->args) = makeConst(
+				context->oids->tpquery_type_oid,
+				-1,
+				InvalidOid,
+				-1,
+				PointerGetDatum(bound),
+				false,
+				false);
+	}
+	if (ranked && IsA(node, OpExpr))
+		((OpExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
 	if (ordering || !IsA(node, OpExpr))
 		return node;
-	op = (OpExpr *)node;
-	if (!score_needs_partition_context(op, context->oids))
+	op	  = (OpExpr *)node;
+	query = extract_tpquery_from_expr(node, context->oids);
+	if (context->plan != NULL)
+	{
+		ranked	 = op->location == TP_RANKED_SCORE_LOCATION;
+		anchored = score_anchor_column(
+				context->plan,
+				linitial(op->args),
+				context->rtable,
+				&anchor_relid,
+				&anchor_attno);
+		if (anchored && query != NULL &&
+			OidIsValid(get_tpquery_index_oid(query)))
+			/* A custom plan sees the constant the Query-level pass did not. */
+			tp_validate_anchor(
+					get_tpquery_index_oid(query),
+					anchor_relid,
+					anchor_attno,
+					tpquery_is_multifield(query),
+					ranked);
+	}
+	if (context->plan != NULL && query != NULL &&
+		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
+		 (ranked && score_needs_field_input(op, context->oids))))
+		bind_ranked_field_input(op, query, context);
+	needs_context = score_needs_partition_context(op, context->oids);
+	var_anchor	  = IsA(strip_relabels(linitial(op->args)), Var);
+	if (context->plan != NULL)
+		bind_empty_first_field(op, query, ranked);
+	if (!needs_context)
 		return node;
 	if (context->query != NULL && !context->row_level &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 
-	query = extract_tpquery_from_expr(node, context->oids);
-	if (query != NULL && tpquery_is_explicit_index(query) &&
-		IsA(linitial(op->args), Var) &&
+	if (query != NULL && tpquery_is_explicit_index(query) && var_anchor &&
 		get_rel_relkind(query->index_oid) == RELKIND_INDEX)
 	{
-		Oid table_oid;
-
 		/* Validate a named leaf only after partition pruning has run. */
 		if (context->query != NULL)
 			return node;
@@ -2055,8 +2759,11 @@ bind_partition_score_mutator(Node *node, void *arg)
 		table_oid = score_expression_table(
 				context->plan, linitial(op->args), context->rtable, true);
 
+		/* An unranked untyped score trusts a coerced column, as before. */
 		if (OidIsValid(table_oid) &&
-			table_oid != get_index_table_oid(query->index_oid))
+			table_oid != get_index_table_oid(query->index_oid) &&
+			(ranked || tpquery_is_multifield(query) ||
+			 IsA(linitial(op->args), Var)))
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 					 errmsg("index \"%s\" cannot score rows from table "
@@ -2071,37 +2778,71 @@ bind_partition_score_mutator(Node *node, void *arg)
 		return node;
 	}
 
-	funcid = op->opno == context->oids->textarray_tpquery_operator_oid
-				   ? context->oids->partition_array_score_func_oid
-				   : context->oids->partition_score_func_oid;
+	funcid		= op->opno == context->oids->textarray_tpquery_operator_oid
+						? context->oids->partition_array_score_func_oid
+						: context->oids->partition_score_func_oid;
+	anchor_func = op->opno == context->oids->textarray_tpquery_operator_oid
+						? context->oids->anchor_array_score_func_oid
+						: context->oids->anchor_score_func_oid;
 	/* An older extension SQL version has no partition-aware overload yet. */
 	if (!OidIsValid(funcid))
 		return node;
 
 	if (context->query != NULL)
+	{
+		Var *anchor = (Var *)strip_relabels(linitial(op->args));
+
 		table_expr = (Expr *)
 				score_tableoid_var(linitial(op->args), context->query_stack);
+		if (table_expr != NULL && IsA(anchor, Var) && anchor->varattno > 0)
+		{
+			Var	  *tableoid = (Var *)table_expr;
+			Query *owner =
+					list_nth(context->query_stack, tableoid->varlevelsup);
+
+			anchored	 = true;
+			anchor_relid = rt_fetch(tableoid->varno, owner->rtable)->relid;
+			anchor_attno = anchor->varattno;
+		}
+	}
 	else
 	{
-		Oid table_oid = score_expression_table(
+		table_oid = score_expression_table(
 				context->plan, linitial(op->args), context->rtable, false);
-
-		if (OidIsValid(table_oid))
-			table_expr = (Expr *)makeConst(
-					OIDOID,
-					-1,
-					InvalidOid,
-					sizeof(Oid),
-					ObjectIdGetDatum(table_oid),
-					false,
-					true);
-		else
-			table_expr =
-					score_plan_tableoid(linitial(op->args), context->plan);
+		if (!OidIsValid(table_oid))
+			table_expr = score_plan_attribute(
+					linitial(op->args),
+					context->plan,
+					context->rtable,
+					TableOidAttributeNumber);
 	}
 
+	/*
+	 * A run-time query value is checked against its anchor when it arrives.
+	 * A ranked anchor that is no table column gets an invalid relid, which
+	 * fails a later clause field the way a constant value fails it.
+	 */
+	if (!anchored && ranked)
+	{
+		anchored	 = true;
+		anchor_relid = InvalidOid;
+		anchor_attno = InvalidAttrNumber;
+	}
+	anchored = anchored && OidIsValid(anchor_func) &&
+			   !IsA(lsecond(op->args), Const);
 	if (table_expr == NULL)
-		return node;
+	{
+		if (!OidIsValid(table_oid) && !anchored)
+			return node;
+		table_expr = (Expr *)makeConst(
+				OIDOID,
+				-1,
+				InvalidOid,
+				sizeof(Oid),
+				ObjectIdGetDatum(table_oid),
+				false,
+				true);
+	}
 
 	/*
 	 * The overload takes internal so that SQL callers, which cannot construct
@@ -2109,14 +2850,59 @@ bind_partition_score_mutator(Node *node, void *arg)
 	 */
 	table_expr = (Expr *)makeRelabelType(
 			table_expr, INTERNALOID, -1, InvalidOid, COERCE_IMPLICIT_CAST);
+	op->args = lappend(op->args, table_expr);
+	if (anchored)
+	{
+		int64 desc = tp_anchor_desc_make(anchor_relid, anchor_attno, ranked);
+
+		op->args =
+				lappend(op->args,
+						makeConst(
+								INT8OID,
+								-1,
+								InvalidOid,
+								sizeof(int64),
+								Int64GetDatum(desc),
+								false,
+								get_typbyval(INT8OID)));
+		if (ranked && OidIsValid(anchor_relid))
+			op->args = append_ranked_fields(
+					op->args,
+					anchor_relid,
+					anchor_attno,
+					linitial(op->args),
+					context->plan,
+					context->rtable);
+		funcid = anchor_func;
+	}
+	/* The plan-level pass never revisits this call. */
+	if (context->query != NULL)
+		bind_empty_first_field(op, query, ranked);
 
 	return (Node *)makeFuncExpr(
 			funcid,
 			FLOAT8OID,
-			lappend(op->args, table_expr),
+			op->args,
 			op->opcollid,
 			op->inputcollid,
 			COERCE_EXPLICIT_CALL);
+}
+
+/* The executor projects returningLists, not the bound EXPLAIN copy. */
+static bool
+reject_returning_field_walker(Node *node, void *arg)
+{
+	TpQuery *query;
+
+	if (node == NULL)
+		return false;
+	query = IsA(node, OpExpr) ? extract_tpquery_from_expr(node, arg) : NULL;
+	if (query != NULL &&
+		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
+		 (((OpExpr *)node)->location == TP_RANKED_SCORE_LOCATION &&
+		  score_needs_field_input((OpExpr *)node, arg))))
+		tp_report_cannot_bind_error();
+	return expression_tree_walker(node, reject_returning_field_walker, arg);
 }
 
 static void
@@ -2130,6 +2916,9 @@ bind_partition_scores_in_plan(Plan *plan, List *rtable, BM25OidCache *oids)
 	if (plan == NULL)
 		return;
 
+	if (IsA(plan, ModifyTable))
+		reject_returning_field_walker(
+				(Node *)((ModifyTable *)plan)->returningLists, oids);
 	plan->targetlist = (List *)
 			bind_partition_score_mutator((Node *)plan->targetlist, &context);
 	plan->qual = (List *)
@@ -2214,6 +3003,58 @@ extract_tpquery_from_expr(Node *node, BM25OidCache *oids)
 }
 
 /*
+ * Resolve the literal index name of a parameterized text constructor.
+ */
+static Oid
+extract_named_index_oid(Node *node, BM25OidCache *oids)
+{
+	FuncExpr *func;
+	Const	 *name;
+	int		  name_arg;
+	char	 *index_name;
+	Oid		  index_oid;
+
+	node = strip_relabels(node);
+	if (!IsA(node, FuncExpr))
+		return InvalidOid;
+
+	func = (FuncExpr *)node;
+	if (func->funcid == oids->bm25_query_func_oid)
+		name_arg = 0;
+	else if (func->funcid == oids->to_bm25query_func_oid)
+		name_arg = 1;
+	else
+		return InvalidOid;
+
+	if (list_length(func->args) <= name_arg ||
+		!IsA(list_nth(func->args, name_arg), Const))
+		return InvalidOid;
+
+	name = (Const *)list_nth(func->args, name_arg);
+	if (name->constisnull || name->consttype != TEXTOID)
+		return InvalidOid;
+
+	index_name = TextDatumGetCString(name->constvalue);
+	index_oid  = tp_resolve_index_name_shared(index_name);
+	pfree(index_name);
+	return index_oid;
+}
+
+static Oid
+extract_tpquery_index_oid(Node *node, BM25OidCache *oids)
+{
+	TpQuery *query = extract_tpquery_from_expr(node, oids);
+
+	if (query != NULL)
+		return get_tpquery_index_oid(query);
+
+	if (IsA(node, OpExpr) && list_length(((OpExpr *)node)->args) == 2)
+		return extract_named_index_oid(lsecond(((OpExpr *)node)->args), oids);
+
+	return InvalidOid;
+}
+
+/*
  * Find a TpQuery in a list of expressions.
  * Returns NULL if no bm25query constant found.
  */
@@ -2268,18 +3109,13 @@ is_child_partition_index(Oid specified_index_oid, Oid scan_index_oid)
 	if (relkind == RELKIND_INDEX)
 	{
 		Oid specified_table = get_index_table_oid(specified_index_oid);
-		Oid scan_table		= get_index_table_oid(scan_index_oid);
-
-		if (!OidIsValid(specified_table) || !OidIsValid(scan_table))
-			return false;
 
 		/* Must be a different table (child), not the same table */
-		if (specified_table == scan_table)
+		if (!OidIsValid(specified_table) ||
+			specified_table == get_index_table_oid(scan_index_oid))
 			return false;
-
-		return list_member_oid(
-				find_all_inheritors(specified_table, NoLock, NULL),
-				scan_table);
+		return tp_indexes_match_by_attribute(
+				scan_index_oid, specified_index_oid);
 	}
 
 	/*
@@ -2393,8 +3229,8 @@ find_required_index_opt_info(RelOptInfo *rel, Oid required_index)
 	}
 
 	indexinfo = find_index_opt_info(rel, required_index);
-	if (indexinfo == NULL &&
-		get_rel_relkind(required_index) == RELKIND_PARTITIONED_INDEX)
+	/* A partition's or an inheritance child's index stands in for it. */
+	if (indexinfo == NULL)
 	{
 		foreach (lc, rel->indexlist)
 		{
@@ -2425,6 +3261,11 @@ find_required_index_opt_info(RelOptInfo *rel, Oid required_index)
 	return indexinfo;
 }
 
+/*
+ * Whether candidate can serve the path's ordering.  A BM25 scan orders only
+ * by its first key, so that key, its sort family and its collation must
+ * match; the key count and later keys do not matter.
+ */
 static bool
 index_matches_path_ordering(
 		IndexPath *path, IndexOptInfo *candidate, Oid bm25_am_oid)
@@ -2432,9 +3273,8 @@ index_matches_path_ordering(
 	OpExpr *orderby;
 
 	if (candidate->relam != bm25_am_oid || !candidate->amcanorderbyop ||
-		candidate->nkeycolumns != path->indexinfo->nkeycolumns ||
-		candidate->indexkeys[0] != path->indexinfo->indexkeys[0] ||
-		!equal(candidate->indexprs, path->indexinfo->indexprs))
+		!equal(linitial_node(TargetEntry, candidate->indextlist)->expr,
+			   linitial_node(TargetEntry, path->indexinfo->indextlist)->expr))
 		return false;
 
 	orderby = linitial_node(OpExpr, path->indexorderbys);
@@ -2451,26 +3291,69 @@ index_matches_path_ordering(
 }
 
 /*
- * Constrain paths using their folded ordering query.
- * Reject a mismatched path only if the named index is usable on this relation;
- * otherwise leave the path for the existing explicit-index validation.
+ * The explicit requirement matches a path on its first key only.  Every
+ * later key position the path's clauses or orderings use must index the
+ * same thing in the same way in `candidate`, or swapping the index would
+ * evaluate those clauses against a different key.
+ */
+static bool
+index_matches_path_later_keys(IndexPath *path, IndexOptInfo *candidate)
+{
+	IndexOptInfo *index = path->indexinfo;
+	Bitmapset	 *cols	= NULL;
+	ListCell	 *lc;
+	int			  col = 0;
+
+	foreach (lc, path->indexclauses)
+		cols = bms_add_member(cols, lfirst_node(IndexClause, lc)->indexcol);
+	foreach (lc, path->indexorderbycols)
+		cols = bms_add_member(cols, lfirst_int(lc));
+
+	while ((col = bms_next_member(cols, col)) >= 0)
+	{
+		if (col >= candidate->nkeycolumns ||
+			!equal(list_nth_node(TargetEntry, candidate->indextlist, col)
+						   ->expr,
+				   list_nth_node(TargetEntry, index->indextlist, col)->expr) ||
+			candidate->opfamily[col] != index->opfamily[col] ||
+			candidate->opcintype[col] != index->opcintype[col] ||
+			candidate->indexcollations[col] != index->indexcollations[col])
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Constrain paths using their folded ordering query.  A BM25 scan cannot
+ * order by a later key.  Reject a path on another index only if the index
+ * the query names, or implicitly resolved to, can serve the ordering on this
+ * relation; otherwise leave the path for the existing explicit-index
+ * validation.
  */
 bool
 tp_indexpath_requires_other_index(IndexPath *path)
 {
 	BM25OidCache  oids;
-	TpQuery		 *query;
 	Oid			  required_index;
 	IndexOptInfo *candidate;
+	ListCell	 *lc;
+
+	foreach (lc, path->indexorderbycols)
+	{
+		if (lfirst_int(lc) != 0)
+			return true;
+	}
 
 	if (!get_bm25_oids(&oids))
 		return false;
 
-	query = find_tpquery_in_list(path->indexorderbys, &oids);
-	if (query == NULL || !tpquery_is_explicit_index(query))
-		return false;
-
-	required_index = get_tpquery_index_oid(query);
+	required_index = InvalidOid;
+	foreach (lc, path->indexorderbys)
+	{
+		required_index = extract_tpquery_index_oid(lfirst(lc), &oids);
+		if (OidIsValid(required_index))
+			break;
+	}
 	if (!OidIsValid(required_index) ||
 		required_index == path->indexinfo->indexoid)
 		return false;
@@ -2551,8 +3434,9 @@ collect_explicit_indexes_walker(Node *node, void *context_arg)
 					 context->oid_cache->textarray_tpquery_operator_oid) &&
 			list_length(opexpr->args) == 2)
 		{
-			Node *left	= linitial(opexpr->args);
-			Node *right = lsecond(opexpr->args);
+			Node *left		= linitial(opexpr->args);
+			Node *right		= lsecond(opexpr->args);
+			Oid	  index_oid = InvalidOid;
 
 			/*
 			 * Try to fold FuncExpr (e.g., to_bm25query())
@@ -2577,49 +3461,50 @@ collect_explicit_indexes_walker(Node *node, void *context_arg)
 					 * (from to_bm25query with index name).
 					 */
 					if (tpquery_is_explicit_index(tpquery))
+						index_oid = get_tpquery_index_oid(tpquery);
+				}
+			}
+			else
+				index_oid = extract_named_index_oid(
+						lsecond(opexpr->args), context->oid_cache);
+
+			if (OidIsValid(index_oid))
+			{
+				Oid table_oid = get_index_table_oid(index_oid);
+
+				if (OidIsValid(table_oid))
+				{
+					ExplicitIndexRequirement *req;
+					Bitmapset				 *relids;
+					int						  rti;
+
+					relids = pull_varnos(context->root, left);
+					if (!bms_get_singleton_member(relids, &rti))
 					{
-						Oid index_oid = get_tpquery_index_oid(tpquery);
-
-						if (OidIsValid(index_oid))
-						{
-							Oid table_oid = get_index_table_oid(index_oid);
-
-							if (OidIsValid(table_oid))
-							{
-								ExplicitIndexRequirement *req;
-								Bitmapset				 *relids;
-								int						  rti;
-
-								relids = pull_varnos(context->root, left);
-								if (!bms_get_singleton_member(relids, &rti))
-								{
-									bms_free(relids);
-									return false;
-								}
-								bms_free(relids);
-
-								req = palloc(sizeof(ExplicitIndexRequirement));
-								req->relid				= table_oid;
-								req->rti				= rti;
-								req->required_index_oid = index_oid;
-
-								if (IsA(left, Var))
-								{
-									Var *var = (Var *)left;
-
-									req->attnum = var->varattno;
-									req->expr	= NULL;
-								}
-								else
-								{
-									req->attnum = 0;
-									req->expr	= left;
-								}
-								context->requirements =
-										lappend(context->requirements, req);
-							}
-						}
+						bms_free(relids);
+						return false;
 					}
+					bms_free(relids);
+
+					req		   = palloc(sizeof(ExplicitIndexRequirement));
+					req->relid = table_oid;
+					req->rti   = rti;
+					req->required_index_oid = index_oid;
+
+					if (IsA(strip_relabels(left), Var))
+					{
+						Var *var = (Var *)strip_relabels(left);
+
+						req->attnum = var->varattno;
+						req->expr	= NULL;
+					}
+					else
+					{
+						req->attnum = 0;
+						req->expr	= left;
+					}
+					context->requirements =
+							lappend(context->requirements, req);
 				}
 			}
 		}
@@ -2852,7 +3737,123 @@ fix_bm25_indexpaths(
 					indexpath, correct_indexinfo, bm25_am_oid))
 			continue;
 
+		if (!index_matches_path_later_keys(indexpath, correct_indexinfo))
+			continue;
+
+		if (indexpath->indexclauses != NIL &&
+			!tp_boolean_index_config_matches(
+					indexpath, correct_indexinfo->indexoid))
+			continue;
+
 		indexpath->indexinfo = correct_indexinfo;
+		/* ORDER BY still ranks by the original index. */
+		if (tp_indexpath_requires_other_index(indexpath))
+			indexpath->indexinfo = find_index_opt_info(rel, index_oid);
+	}
+}
+
+/*
+ * Index ordering reads postings without evaluating the indexed expressions.
+ * Register their column dependencies on core's permission record, retaining
+ * its checkAsUser (in particular, a view owner's identity). A query value
+ * unknown at plan time is checked when the scan receives it.  Only the named
+ * index, or its partition or inheritance stand-in, runs a typed query: costing
+ * disables or validation rejects a path on another index, so such a path
+ * neither raises an error nor requires its columns.
+ */
+static void
+authorize_bm25_ranked_fields(
+		PlannerInfo *root, IndexPath *path, BM25OidCache *oids)
+{
+	IndexOptInfo  *index  = path->indexinfo;
+	Bitmapset	  *fields = NULL;
+	Bitmapset	  *attrs  = NULL;
+	Index		   rti	  = index->rel->relid;
+	RangeTblEntry *rte;
+	ListCell	  *lc;
+	int			   att;
+
+	if (index->relam != oids->bm25_am_oid || path->indexorderbys == NIL)
+		return;
+	foreach (lc, path->indexorderbys)
+	{
+		OpExpr	*op = lfirst_node(OpExpr, lc);
+		TpQuery *query;
+
+		if (!is_bm25_score_opexpr((Node *)op, oids) ||
+			exprType(lsecond(op->args)) != oids->tpquery_type_oid)
+			continue;
+		query = extract_tpquery_from_expr((Node *)op, oids);
+		if (query != NULL && tpquery_is_multifield(query) &&
+			(get_tpquery_index_oid(query) == index->indexoid ||
+			 is_child_partition_index(
+					 get_tpquery_index_oid(query), index->indexoid)))
+		{
+			uint16 count = tpquery_clause_count(query);
+
+			for (uint16 i = 0; i < count; i++)
+			{
+				TpFieldId field =
+						tpquery_get_validated_clause(query, i).field_id;
+
+				if (field >= index->nkeycolumns)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("bm25query field position out of range "
+									"for index")));
+				fields = bms_add_member(fields, field);
+			}
+		}
+	}
+	att = -1;
+	while ((att = bms_next_member(fields, att)) >= 0)
+		pull_varattnos(
+				(Node *)list_nth_node(TargetEntry, index->indextlist, att)
+						->expr,
+				rti,
+				&attrs);
+	bms_free(fields);
+	rte = planner_rt_fetch(rti, root);
+	while (attrs != NULL && rte->perminfoindex == 0)
+	{
+		AppendRelInfo *app			= root->append_rel_array[rti];
+		Bitmapset	  *parent_attrs = NULL;
+
+		if (app == NULL || !OidIsValid(app->parent_reloid))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot bind BM25 ranked field permissions")));
+		att = -1;
+		while ((att = bms_next_member(attrs, att)) >= 0)
+		{
+			AttrNumber col = att + FirstLowInvalidHeapAttributeNumber;
+
+			if (col > 0)
+			{
+				if (col > app->num_child_cols ||
+					app->parent_colnos[col - 1] == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot bind inherited BM25 ranked field "
+									"permissions")));
+				col = app->parent_colnos[col - 1];
+			}
+			parent_attrs = bms_add_member(
+					parent_attrs, col - FirstLowInvalidHeapAttributeNumber);
+		}
+		bms_free(attrs);
+		attrs = parent_attrs;
+		rti	  = app->parent_relid;
+		rte	  = planner_rt_fetch(rti, root);
+	}
+	if (attrs != NULL)
+	{
+		RTEPermissionInfo *perms =
+				getRTEPermissionInfo(root->parse->rteperminfos, rte);
+
+		perms->requiredPerms |= ACL_SELECT;
+		perms->selectedCols = bms_add_members(perms->selectedCols, attrs);
+		bms_free(attrs);
 	}
 }
 
@@ -2883,7 +3884,8 @@ tp_set_rel_pathlist_hook(
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
 
 	/* Only process base relations */
-	if (rel->reloptkind != RELOPT_BASEREL)
+	if (rel->reloptkind != RELOPT_BASEREL &&
+		rel->reloptkind != RELOPT_OTHER_MEMBER_REL)
 		return;
 
 	/* Check if we have planning context */
@@ -2906,22 +3908,28 @@ tp_set_rel_pathlist_hook(
 		return;
 	requirements =
 			get_explicit_index_requirements(root, current_planning_context);
-	if (requirements == NIL)
-		return;
-	fix_bm25_indexpaths(
-			rel->pathlist,
-			rel,
-			rti,
-			rte->relid,
-			oids->bm25_am_oid,
-			requirements);
-	fix_bm25_indexpaths(
-			rel->partial_pathlist,
-			rel,
-			rti,
-			rte->relid,
-			oids->bm25_am_oid,
-			requirements);
+	if (rel->reloptkind == RELOPT_BASEREL && requirements != NIL)
+	{
+		fix_bm25_indexpaths(
+				rel->pathlist,
+				rel,
+				rti,
+				rte->relid,
+				oids->bm25_am_oid,
+				requirements);
+		fix_bm25_indexpaths(
+				rel->partial_pathlist,
+				rel,
+				rti,
+				rte->relid,
+				oids->bm25_am_oid,
+				requirements);
+	}
+	foreach (cell, list_concat_copy(rel->pathlist, rel->partial_pathlist))
+	{
+		if (IsA(lfirst(cell), IndexPath))
+			authorize_bm25_ranked_fields(root, lfirst(cell), oids);
+	}
 }
 
 /*
@@ -2939,6 +3947,7 @@ validate_indexscan_explicit_index(IndexScan *indexscan, BM25OidCache *oids)
 	Oid		  specified_index_oid;
 	HeapTuple classTuple;
 	Oid		  indexamid;
+	ListCell *lc;
 
 	/* First check this is a BM25 index scan */
 	classTuple = SearchSysCache1(RELOID, ObjectIdGetDatum(indexscan->indexid));
@@ -2966,6 +3975,33 @@ validate_indexscan_explicit_index(IndexScan *indexscan, BM25OidCache *oids)
 	if (!OidIsValid(specified_index_oid))
 		return; /* No index specified in query */
 
+	/*
+	 * A bm25query ranks relative to its index's first key: typed field
+	 * positions are defined from it and a legacy query always scores it.  In
+	 * indexorderby the column operand references the index (varno ==
+	 * INDEX_VAR) with varattno set to its 1-based key position, so reject the
+	 * first plain-column BM25 ordering whose varattno is not 1.
+	 */
+	foreach (lc, indexscan->indexorderby)
+	{
+		OpExpr *op = (OpExpr *)lfirst(lc);
+		Var	   *left;
+
+		if (!is_bm25_score_opexpr((Node *)op, oids) ||
+			list_length(op->args) != 2)
+			continue;
+		left = (Var *)strip_relabels(linitial(op->args));
+		if (!IsA(left, Var))
+			continue;
+		if (left->varattno != 1)
+			tp_report_first_key_error(
+					indexscan->indexid,
+					tp_index_key_attno(
+							indexscan->indexid, left->varattno, NULL),
+					tpquery_is_multifield(tpquery));
+		break;
+	}
+
 	/* Validate they match */
 	if (specified_index_oid != indexscan->indexid)
 	{
@@ -2987,6 +4023,9 @@ validate_indexscan_explicit_index(IndexScan *indexscan, BM25OidCache *oids)
 			char *specified_name = get_rel_name(specified_index_oid);
 			char *scan_name		 = get_rel_name(indexscan->indexid);
 
+			tp_report_incomplete_index_error(
+					specified_index_oid,
+					get_index_table_oid(indexscan->indexid));
 			ereport(ERROR,
 					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 					 errmsg("query specifies index \"%s\" but planner chose "
@@ -3229,7 +4268,6 @@ tp_planner_hook(
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
 	bool			 query_has_bm25_operators;
-	bool			 query_has_partition_scores;
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -3253,19 +4291,12 @@ tp_planner_hook(
 	 * the path hook from the PlannerInfo being processed. */
 	query_has_bm25_operators =
 			has_bm25_operator_walker((Node *)parse, &oid_cache);
-	query_has_partition_scores =
-			query_has_bm25_operators &&
-			has_partition_score_walker((Node *)parse, &oid_cache);
-	if (query_has_partition_scores)
+	if (query_has_bm25_operators)
 	{
 		PartitionScoreContext context = {.oids = &oid_cache};
 
 		collect_ordering_scores_walker((Node *)parse, &context);
 		parse = (Query *)bind_partition_score_mutator((Node *)parse, &context);
-	}
-
-	if (query_has_bm25_operators)
-	{
 		planning_cache = AllocSetContextCreate(
 				CurrentMemoryContext,
 				"BM25 planner requirements",
@@ -3280,7 +4311,7 @@ tp_planner_hook(
 
 	/* A nested planner call restores its caller's carry state. */
 	saved_carry_oids	 = partition_carry_oids;
-	partition_carry_oids = query_has_partition_scores ? &oid_cache : NULL;
+	partition_carry_oids = query_has_bm25_operators ? &oid_cache : NULL;
 
 	/* Call previous hook or standard planner */
 	PG_TRY();
@@ -3318,16 +4349,28 @@ tp_planner_hook(
 	 * syscache lookups in plan_has_bm25_indexscan() for non-BM25 queries.
 	 */
 	if (query_has_bm25_operators && result->planTree != NULL &&
-		plan_has_bm25_indexscan(result->planTree, &oid_cache))
+		plannedstmt_has_bm25_indexscan(result, &oid_cache))
 	{
+		ListCell *lc;
+
 		/*
 		 * Validate implicit index resolution - for explicit indexes, the
 		 * set_rel_pathlist_hook should have already forced the correct index.
 		 * This validation errors when an explicitly named index differs from
 		 * the one the planner scanned; implicit resolution mismatches are
 		 * allowed and emit no diagnostic.
+		 *
+		 * Each InitPlan/SubPlan/CTE subplan tree is stored once in
+		 * PlannedStmt->subplans and referenced by plan_id, so iterating that
+		 * list visits each subplan exactly once, as set_plan_refs() does.
+		 * Subplans hold their own ordered BM25 scans, so these checks and the
+		 * score replacement below must reach them too; otherwise one keeps
+		 * its raw "col <@> bm25query" ORDER BY, which the executor would
+		 * score standalone instead of reading the scan's cached score.
 		 */
 		validate_explicit_index_usage(result->planTree, &oid_cache);
+		foreach (lc, result->subplans)
+			validate_explicit_index_usage((Plan *)lfirst(lc), &oid_cache);
 
 		/*
 		 * EPQ rechecks use a separate executor tree and may project an
@@ -3338,10 +4381,14 @@ tp_planner_hook(
 		if ((result->commandType == CMD_SELECT ||
 			 result->commandType == CMD_INSERT) &&
 			result->rowMarks == NIL)
+		{
 			replace_scores_in_plan(result->planTree, &oid_cache);
+			foreach (lc, result->subplans)
+				replace_scores_in_plan((Plan *)lfirst(lc), &oid_cache);
+		}
 	}
 
-	if (query_has_partition_scores)
+	if (query_has_bm25_operators)
 	{
 		ListCell *lc;
 

@@ -197,5 +197,77 @@ LIMIT 1;
 (1 row)
 
 DROP TABLE vacuum_noop;
+-- ================================================================
+-- Test 5: Multi-field VACUUM statistics survive a rebuild
+-- ================================================================
+--
+-- VACUUM must leave a multi-field metapage in exactly the state a
+-- from-scratch rebuild of the same surviving rows produces.  The
+-- segment drop below removes the only document that populates either
+-- field in the second segment; if VACUUM shrinks only the scalar
+-- totals, the per-field rows printed before the rebuild disagree with
+-- the ones printed after it.
+SET pg_textsearch.segments_per_level = 64;
+-- Unaligned, tuples-only output keeps the per-field rows compact, as in
+-- the other multi-field regressions.
+\a
+\t
+CREATE TABLE vacuum_mf_rebuild (
+    id integer PRIMARY KEY,
+    title text,
+    body text
+);
+CREATE INDEX vacuum_mf_rebuild_idx ON vacuum_mf_rebuild USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body  text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'simple', compaction = 'off');
+NOTICE:  BM25 index build started for relation vacuum_mf_rebuild_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+INSERT INTO vacuum_mf_rebuild VALUES
+    (1, 'alpha one', 'beta one'),
+    (2, 'alpha two', NULL),
+    (3, NULL, 'beta three'),
+    (4, NULL, NULL);
+SELECT bm25_spill_index('vacuum_mf_rebuild_idx') > 0 AS mf_rebuild_l0_a;
+t
+INSERT INTO vacuum_mf_rebuild VALUES
+    (5, 'alpha five extra', 'beta five extra');
+SELECT bm25_spill_index('vacuum_mf_rebuild_idx') > 0 AS mf_rebuild_l0_b;
+t
+DELETE FROM vacuum_mf_rebuild WHERE id = 5;
+VACUUM vacuum_mf_rebuild;
+-- Dropping the second segment removes 1 document and 3 tokens from
+-- each field, leaving ids 1, 2 on field 0 and ids 1, 3 on field 1.
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_mf_rebuild_idx')
+ORDER BY field_id;
+0:2:4
+1:2:4
+-- VACUUM FULL rebuilds the index from the surviving heap rows, so its
+-- per-field statistics are computed from scratch.  They must match the
+-- rows above exactly.
+SET client_min_messages = warning;
+VACUUM FULL vacuum_mf_rebuild;
+RESET client_min_messages;
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_mf_rebuild_idx')
+ORDER BY field_id;
+0:2:4
+1:2:4
+-- Field-zero ranking still returns both surviving 'alpha' titles.
+SELECT COALESCE(array_agg(id ORDER BY id), ARRAY[]::integer[])
+           AS mf_rebuild_field_zero_ranked
+FROM (
+    SELECT id FROM vacuum_mf_rebuild
+    ORDER BY title <@> to_bm25query('alpha', 'vacuum_mf_rebuild_idx')
+    LIMIT 2
+) AS ranked;
+{1,2}
+\a
+\t
+RESET pg_textsearch.segments_per_level;
+DROP TABLE vacuum_mf_rebuild;
 RESET enable_seqscan;
 DROP EXTENSION pg_textsearch CASCADE;

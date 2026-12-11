@@ -6,10 +6,12 @@
  */
 #include <postgres.h>
 
+#include <access/attmap.h>
 #include <access/genam.h>
 #include <access/htup_details.h>
 #include <access/sysattr.h>
 #include <access/table.h>
+#include <catalog/index.h>
 #include <catalog/namespace.h>
 #include <catalog/objectaddress.h>
 #include <catalog/pg_am.h>
@@ -20,6 +22,8 @@
 #include <miscadmin.h>
 #include <nodes/bitmapset.h>
 #include <optimizer/optimizer.h>
+#include <rewrite/rewriteManip.h>
+#include <storage/bufmgr.h>
 #include <utils/acl.h>
 #include <utils/builtins.h>
 #include <utils/fmgroids.h>
@@ -28,6 +32,7 @@
 #include <utils/rel.h>
 #include <utils/syscache.h>
 
+#include "index/metapage.h"
 #include "index/resolve.h"
 
 /*
@@ -151,7 +156,91 @@ tp_resolve_index_name_shared(const char *index_name)
 }
 
 /*
- * Enforce that the current user may read the contents of the given BM25
+ * Heap columns, as pull_varattnos() offsets, that the index's key fields
+ * (every key when fields is NULL) and, if asked, its predicate read.  It uses
+ * the planned expressions, as the planner's own authorization does.
+ */
+Bitmapset *
+tp_index_field_attnos(
+		Relation index, const Bitmapset *fields, bool with_predicate)
+{
+	List	  *exprs  = RelationGetIndexExpressions(index);
+	ListCell  *expr	  = list_head(exprs);
+	Bitmapset *attnos = NULL;
+
+	for (int i = 0; i < index->rd_index->indnkeyatts; i++)
+	{
+		AttrNumber attno = index->rd_index->indkey.values[i];
+		Node	  *key	 = NULL;
+
+		if (attno == 0)
+		{
+			key	 = lfirst(expr);
+			expr = lnext(exprs, expr);
+		}
+		if (fields != NULL && !bms_is_member(i, fields))
+			continue;
+		if (key != NULL)
+			pull_varattnos(key, 1, &attnos);
+		else
+			attnos = bms_add_member(
+					attnos, attno - FirstLowInvalidHeapAttributeNumber);
+	}
+	if (with_predicate)
+		pull_varattnos((Node *)RelationGetIndexPredicate(index), 1, &attnos);
+	return attnos;
+}
+
+/*
+ * Require userid's SELECT on relid, or else on each column in attnos (offsets
+ * of heap_oid's attributes, mapped to relid by name).  A whole-row reference
+ * needs every column, as in core's ExecCheckOneRelPerms(); an empty set fails
+ * closed.
+ */
+void
+tp_check_heap_column_privileges(
+		Oid relid, Oid userid, Oid heap_oid, const Bitmapset *attnos)
+{
+	AclResult  result = pg_class_aclcheck(relid, userid, ACL_SELECT);
+	ObjectType objtype;
+	bool	   wholerow = false;
+	int		   i		= -1;
+
+	if (result == ACLCHECK_OK)
+		return;
+	objtype = get_relkind_objtype(get_rel_relkind(relid));
+	if (bms_is_empty(attnos))
+		aclcheck_error(result, objtype, get_rel_name(relid));
+	while ((i = bms_next_member(attnos, i)) >= 0)
+	{
+		AttrNumber attno = i + FirstLowInvalidHeapAttributeNumber;
+		char	  *name;
+
+		if (attno <= InvalidAttrNumber)
+		{
+			wholerow = true;
+			continue;
+		}
+		name   = get_attname(heap_oid, attno, false);
+		attno  = get_attnum(relid, name);
+		result = attno == InvalidAttrNumber
+					   ? ACLCHECK_NO_PRIV
+					   : pg_attribute_aclcheck(
+								 relid, attno, userid, ACL_SELECT);
+		if (result != ACLCHECK_OK)
+			aclcheck_error_col(result, objtype, get_rel_name(relid), name);
+	}
+	if (wholerow)
+	{
+		result = pg_attribute_aclcheck_all(
+				relid, userid, ACL_SELECT, ACLMASK_ALL);
+		if (result != ACLCHECK_OK)
+			aclcheck_error(result, objtype, get_rel_name(relid));
+	}
+}
+
+/*
+ * Enforce that the current user may read the scored fields of the given BM25
  * index before any index-derived data is returned.
  *
  * Standalone scoring (text <@> bm25query) and related helpers open a
@@ -164,31 +253,19 @@ tp_resolve_index_name_shared(const char *index_name)
  * The check mirrors PostgreSQL's index-scan authorization: the invoking
  * role must hold USAGE on the schema containing the indexed table, and
  * either SELECT on the table itself or SELECT on every heap column the
- * index reads (plain key columns plus any columns referenced by an
- * expression index or a partial-index predicate).
+ * requested fields read (a plain key column, or the columns of an
+ * expression key) plus any columns of a partial-index predicate.  Fields
+ * the query does not request are neither authorized nor read, as with an
+ * ordered index scan.
  */
 void
-tp_check_index_read_privilege(Oid index_oid)
+tp_check_index_read_privilege(Relation index, const Bitmapset *fields)
 {
-	HeapTuple	  indtup;
-	Form_pg_index indform;
-	Oid			  heap_oid;
-	Oid			  heap_nsp;
-	Oid			  userid = GetUserId();
-	AclResult	  aclresult;
-	Bitmapset	 *attnos   = NULL;
-	bool		  wholerow = false;
-	int			  i;
-	int			  nkeycols;
-	Datum		  datum;
-	bool		  isnull;
-
-	indtup = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
-	if (!HeapTupleIsValid(indtup))
-		return; /* not an index; nothing to check */
-
-	indform	 = (Form_pg_index)GETSTRUCT(indtup);
-	heap_oid = indform->indrelid;
+	Oid		   heap_oid = index->rd_index->indrelid;
+	Oid		   heap_nsp = get_rel_namespace(heap_oid);
+	Oid		   userid	= GetUserId();
+	AclResult  aclresult;
+	Bitmapset *attnos;
 
 	/*
 	 * Reading through the index requires USAGE on the schema containing the
@@ -196,114 +273,45 @@ tp_check_index_read_privilege(Oid index_oid)
 	 * any table- or column-level decision so a withheld schema cannot be
 	 * probed via scoring.
 	 */
-	heap_nsp = get_rel_namespace(heap_oid);
 	aclresult =
 			object_aclcheck(NamespaceRelationId, heap_nsp, userid, ACL_USAGE);
 	if (aclresult != ACLCHECK_OK)
-	{
-		ReleaseSysCache(indtup);
 		aclcheck_error(aclresult, OBJECT_SCHEMA, get_namespace_name(heap_nsp));
-	}
 
 	/* Table-level SELECT is sufficient. */
-	aclresult = pg_class_aclcheck(heap_oid, userid, ACL_SELECT);
-	if (aclresult == ACLCHECK_OK)
-	{
-		ReleaseSysCache(indtup);
+	if (pg_class_aclcheck(heap_oid, userid, ACL_SELECT) == ACLCHECK_OK)
 		return;
-	}
 
-	/*
-	 * No table-level SELECT: fall back to per-column checks. Collect every
-	 * heap attribute the index reads - plain key columns, plus any columns
-	 * referenced by an expression index or a partial-index predicate -
-	 * offsetting by FirstLowInvalidHeapAttributeNumber to match
-	 * pull_varattnos().
-	 */
-	nkeycols = indform->indnkeyatts;
-	for (i = 0; i < nkeycols; i++)
-	{
-		AttrNumber attno = indform->indkey.values[i];
-
-		if (attno != 0)
-			attnos = bms_add_member(
-					attnos, attno - FirstLowInvalidHeapAttributeNumber);
-	}
-
-	/* Expression-index columns, if any. */
-	datum = SysCacheGetAttr(
-			INDEXRELID, indtup, Anum_pg_index_indexprs, &isnull);
-	if (!isnull)
-	{
-		char *str  = TextDatumGetCString(datum);
-		Node *node = stringToNode(str);
-
-		pull_varattnos(node, 1, &attnos);
-		pfree(str);
-	}
-
-	/* Partial-index predicate columns, if any. */
-	datum = SysCacheGetAttr(
-			INDEXRELID, indtup, Anum_pg_index_indpred, &isnull);
-	if (!isnull)
-	{
-		char *str  = TextDatumGetCString(datum);
-		Node *node = stringToNode(str);
-
-		pull_varattnos(node, 1, &attnos);
-		pfree(str);
-	}
-
-	ReleaseSysCache(indtup);
-
-	/*
-	 * If we could not pin down any concrete column, fail closed using the
-	 * table-level result.
-	 */
-	if (bms_is_empty(attnos))
-		aclcheck_error(
-				aclresult,
-				get_relkind_objtype(get_rel_relkind(heap_oid)),
-				get_rel_name(heap_oid));
-
-	i = -1;
-	while ((i = bms_next_member(attnos, i)) >= 0)
-	{
-		AttrNumber attno = i + FirstLowInvalidHeapAttributeNumber;
-
-		/*
-		 * A whole-row (attno == 0) or system-column (attno < 0) reference
-		 * cannot be resolved to a single named column; defer it and require
-		 * SELECT on every column below, matching core's whole-row handling
-		 * in ExecCheckOneRelPerms().
-		 */
-		if (attno <= InvalidAttrNumber)
-		{
-			wholerow = true;
-			continue;
-		}
-
-		aclresult = pg_attribute_aclcheck(heap_oid, attno, userid, ACL_SELECT);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error_col(
-					aclresult,
-					get_relkind_objtype(get_rel_relkind(heap_oid)),
-					get_rel_name(heap_oid),
-					get_attname(heap_oid, attno, false));
-	}
-
-	if (wholerow)
-	{
-		aclresult = pg_attribute_aclcheck_all(
-				heap_oid, userid, ACL_SELECT, ACLMASK_ALL);
-		if (aclresult != ACLCHECK_OK)
-			aclcheck_error(
-					aclresult,
-					get_relkind_objtype(get_rel_relkind(heap_oid)),
-					get_rel_name(heap_oid));
-	}
-
+	attnos = tp_index_field_attnos(index, fields, true);
+	tp_check_heap_column_privileges(heap_oid, userid, heap_oid, attnos);
 	bms_free(attnos);
+}
+
+/* Return relid's first inheritance parent, or InvalidOid at the top. */
+static Oid
+first_parent_oid(Relation inhrel, Oid relid)
+{
+	SysScanDesc scan;
+	ScanKeyData key;
+	HeapTuple	tuple;
+	Oid			parent_oid = InvalidOid;
+
+	ScanKeyInit(
+			&key,
+			Anum_pg_inherits_inhrelid,
+			BTEqualStrategyNumber,
+			F_OIDEQ,
+			ObjectIdGetDatum(relid));
+
+	scan = systable_beginscan(
+			inhrel, InheritsRelidSeqnoIndexId, true, NULL, 1, &key);
+
+	tuple = systable_getnext(scan);
+	if (HeapTupleIsValid(tuple))
+		parent_oid = ((Form_pg_inherits)GETSTRUCT(tuple))->inhparent;
+
+	systable_endscan(scan);
+	return parent_oid;
 }
 
 /*
@@ -325,29 +333,7 @@ oid_inherits_from(Oid child_oid, Oid ancestor_oid)
 
 	while (depth-- > 0)
 	{
-		SysScanDesc scan;
-		ScanKeyData key;
-		HeapTuple	tuple;
-		Oid			parent_oid = InvalidOid;
-
-		ScanKeyInit(
-				&key,
-				Anum_pg_inherits_inhrelid,
-				BTEqualStrategyNumber,
-				F_OIDEQ,
-				ObjectIdGetDatum(current_oid));
-
-		scan = systable_beginscan(
-				inhrel, InheritsRelidSeqnoIndexId, true, NULL, 1, &key);
-
-		tuple = systable_getnext(scan);
-		if (HeapTupleIsValid(tuple))
-		{
-			Form_pg_inherits inhform = (Form_pg_inherits)GETSTRUCT(tuple);
-			parent_oid				 = inhform->inhparent;
-		}
-
-		systable_endscan(scan);
+		Oid parent_oid = first_parent_oid(inhrel, current_oid);
 
 		if (!OidIsValid(parent_oid))
 			break; /* Reached top of hierarchy */
@@ -367,141 +353,399 @@ oid_inherits_from(Oid child_oid, Oid ancestor_oid)
 }
 
 /*
+ * Return the attnos of relid holding the later key columns of every BM25
+ * index, on relid or an ancestor, whose first key is column attno of relid.
+ * Columns match by name, as inherited attribute numbers can differ.  These
+ * are the clause fields a run-time typed query anchored on attno can rank.
+ */
+List *
+tp_anchor_field_attnos(Oid relid, AttrNumber attno)
+{
+	char	*anchor = get_attname(relid, attno, true);
+	List	*result = NIL;
+	Relation inhrel;
+	Oid		 current = relid;
+	int		 depth	 = MAX_INHERITANCE_DEPTH;
+
+	if (anchor == NULL)
+		return NIL;
+	inhrel = table_open(InheritsRelationId, AccessShareLock);
+	while (OidIsValid(current) && depth-- > 0)
+	{
+		Relation  rel	  = table_open(current, AccessShareLock);
+		List	 *indexes = RelationGetIndexList(rel);
+		ListCell *lc;
+
+		foreach (lc, indexes)
+		{
+			HeapTuple	  tuple;
+			Form_pg_index form;
+			char		 *first;
+
+			if (!tp_is_bm25_index(lfirst_oid(lc)))
+				continue;
+			tuple = SearchSysCache1(INDEXRELID, lfirst_oid(lc));
+			if (!HeapTupleIsValid(tuple))
+				continue;
+			form  = (Form_pg_index)GETSTRUCT(tuple);
+			first = form->indkey.values[0] > 0
+						  ? get_attname(current, form->indkey.values[0], true)
+						  : NULL;
+			for (int i = 1; first != NULL && strcmp(first, anchor) == 0 &&
+							i < form->indnkeyatts;
+				 i++)
+			{
+				char	  *name	 = form->indkey.values[i] > 0
+										 ? get_attname(
+											   current,
+											   form->indkey.values[i],
+											   true)
+										 : NULL;
+				AttrNumber field = name ? get_attnum(relid, name)
+										: InvalidAttrNumber;
+
+				if (field > 0)
+					result = list_append_unique_int(result, field);
+			}
+			ReleaseSysCache(tuple);
+		}
+		list_free(indexes);
+		table_close(rel, AccessShareLock);
+		current = first_parent_oid(inhrel, current);
+	}
+	table_close(inhrel, AccessShareLock);
+	return result;
+}
+
+/*
  * Check if two BM25 indexes match by attribute (for hypertables).
  *
  * This handles cases where chunk indexes don't have pg_inherits relationships
  * to the parent index (e.g., TimescaleDB hypertables). Instead we check:
  * 1. Both indexes use the BM25 access method
  * 2. The scan index's table inherits from the query index's table
- * 3. Both indexes are on the same column attribute number
+ * 3. Every ordered key, expression and the predicate match after translating
+ *    inherited columns
+ * 4. Both are scored alike: the same persisted per-key analyzers, k1 and b.
+ *    A partitioned query index is compared through its leaf on the scan's
+ *    table.
  */
-static bool
-indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
+bool
+tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
 {
-	HeapTuple  scan_idx_tuple;
-	HeapTuple  query_idx_tuple;
-	HeapTuple  scan_class_tuple;
-	HeapTuple  query_class_tuple;
-	Oid		   scan_heap_oid;
-	Oid		   query_heap_oid;
-	Oid		   bm25_am_oid;
-	bool	   result = false;
-	AttrNumber scan_attnum;
-	AttrNumber query_attnum;
-	HeapTuple  am_tuple;
+	Relation scan_index;
+	Relation query_index;
+	Relation scan_heap;
+	Relation query_heap;
+	Relation leaf = NULL;
+	AttrMap *map;
+	bool	 result	   = true;
+	bool	 whole_row = false;
+	Node	*query_exprs;
+	int		 key_count;
 
-	/* Look up bm25 access method OID */
-	am_tuple = SearchSysCache1(AMNAME, CStringGetDatum("bm25"));
-	if (!HeapTupleIsValid(am_tuple))
+	if (!tp_is_bm25_index(scan_index_oid) ||
+		!tp_is_bm25_index(query_index_oid))
 		return false;
-	bm25_am_oid = ((Form_pg_am)GETSTRUCT(am_tuple))->oid;
-	ReleaseSysCache(am_tuple);
-
-	/* Get pg_index entries for both indexes */
-	scan_idx_tuple =
-			SearchSysCache1(INDEXRELID, ObjectIdGetDatum(scan_index_oid));
-	if (!HeapTupleIsValid(scan_idx_tuple))
-		return false;
-
-	query_idx_tuple =
-			SearchSysCache1(INDEXRELID, ObjectIdGetDatum(query_index_oid));
-	if (!HeapTupleIsValid(query_idx_tuple))
+	scan_index	= index_open(scan_index_oid, AccessShareLock);
+	query_index = index_open(query_index_oid, AccessShareLock);
+	key_count	= query_index->rd_index->indnkeyatts;
+	if (scan_index->rd_index->indnkeyatts != key_count ||
+		!oid_inherits_from(
+				scan_index->rd_index->indrelid,
+				query_index->rd_index->indrelid))
 	{
-		ReleaseSysCache(scan_idx_tuple);
+		index_close(query_index, AccessShareLock);
+		index_close(scan_index, AccessShareLock);
 		return false;
 	}
-
-	/* Get heap OIDs from pg_index */
-	scan_heap_oid  = ((Form_pg_index)GETSTRUCT(scan_idx_tuple))->indrelid;
-	query_heap_oid = ((Form_pg_index)GETSTRUCT(query_idx_tuple))->indrelid;
-
-	/* Get attribute numbers (assume single-column BM25 indexes) */
-	scan_attnum = ((Form_pg_index)GETSTRUCT(scan_idx_tuple))->indkey.values[0];
-	query_attnum =
-			((Form_pg_index)GETSTRUCT(query_idx_tuple))->indkey.values[0];
-
-	/* Check if both indexes use BM25 access method */
-	scan_class_tuple =
-			SearchSysCache1(RELOID, ObjectIdGetDatum(scan_index_oid));
-	query_class_tuple =
-			SearchSysCache1(RELOID, ObjectIdGetDatum(query_index_oid));
-
-	if (HeapTupleIsValid(scan_class_tuple) &&
-		HeapTupleIsValid(query_class_tuple))
+	scan_heap  = table_open(scan_index->rd_index->indrelid, AccessShareLock);
+	query_heap = table_open(query_index->rd_index->indrelid, AccessShareLock);
+	map		   = build_attrmap_by_name(
+			   RelationGetDescr(scan_heap), RelationGetDescr(query_heap), false);
+	for (int i = 0; i < key_count; i++)
 	{
-		Oid scan_am	 = ((Form_pg_class)GETSTRUCT(scan_class_tuple))->relam;
-		Oid query_am = ((Form_pg_class)GETSTRUCT(query_class_tuple))->relam;
+		AttrNumber query_att = query_index->rd_index->indkey.values[i];
+		AttrNumber scan_att	 = scan_index->rd_index->indkey.values[i];
 
-		if (scan_am == bm25_am_oid && query_am == bm25_am_oid &&
-			oid_inherits_from(scan_heap_oid, query_heap_oid))
+		if ((query_att > 0 ? map->attnums[query_att - 1] : query_att) !=
+					scan_att ||
+			query_index->rd_opfamily[i] != scan_index->rd_opfamily[i] ||
+			query_index->rd_opcintype[i] != scan_index->rd_opcintype[i] ||
+			query_index->rd_indcollation[i] != scan_index->rd_indcollation[i])
 		{
-			if (scan_attnum != 0 && query_attnum != 0)
-			{
-				/*
-				 * Plain column: compare by column name rather
-				 * than raw attnum.  Dropped columns can cause
-				 * parent and child tables to have different
-				 * physical attnums for the same logical column
-				 * (e.g., TimescaleDB hypertables or inheritance
-				 * after ALTER TABLE DROP COLUMN).
-				 */
-				char *scan_colname =
-						get_attname(scan_heap_oid, scan_attnum, true);
-				char *query_colname =
-						get_attname(query_heap_oid, query_attnum, true);
-
-				if (scan_colname && query_colname &&
-					strcmp(scan_colname, query_colname) == 0)
-				{
-					result = true;
-				}
-			}
-			else if (scan_attnum == 0 && query_attnum == 0)
-			{
-				/*
-				 * Expression indexes: compare stored
-				 * expression trees from pg_index.
-				 */
-				Datum scan_expr_d, query_expr_d;
-				bool  scan_null, query_null;
-
-				scan_expr_d = SysCacheGetAttr(
-						INDEXRELID,
-						scan_idx_tuple,
-						Anum_pg_index_indexprs,
-						&scan_null);
-				query_expr_d = SysCacheGetAttr(
-						INDEXRELID,
-						query_idx_tuple,
-						Anum_pg_index_indexprs,
-						&query_null);
-
-				if (!scan_null && !query_null)
-				{
-					char *scan_str	  = TextDatumGetCString(scan_expr_d);
-					char *query_str	  = TextDatumGetCString(query_expr_d);
-					List *scan_exprs  = (List *)stringToNode(scan_str);
-					List *query_exprs = (List *)stringToNode(query_str);
-
-					pfree(scan_str);
-					pfree(query_str);
-
-					if (equal(scan_exprs, query_exprs))
-						result = true;
-				}
-			}
+			result = false;
+			break;
 		}
 	}
+	query_exprs = map_variable_attnos(
+			(Node *)list_make2(
+					RelationGetIndexExpressions(query_index),
+					RelationGetIndexPredicate(query_index)),
+			1,
+			0,
+			map,
+			scan_heap->rd_rel->reltype,
+			&whole_row);
+	result = result && !whole_row &&
+			 equal(query_exprs,
+				   list_make2(
+						   RelationGetIndexExpressions(scan_index),
+						   RelationGetIndexPredicate(scan_index)));
+	if (query_index->rd_rel->relkind != RELKIND_PARTITIONED_INDEX)
+		leaf = query_index;
+	else if (result)
+	{
+		List	 *indexes = RelationGetIndexList(scan_heap);
+		ListCell *lc;
 
-	/* Cleanup */
-	if (HeapTupleIsValid(scan_class_tuple))
-		ReleaseSysCache(scan_class_tuple);
-	if (HeapTupleIsValid(query_class_tuple))
-		ReleaseSysCache(query_class_tuple);
-	ReleaseSysCache(scan_idx_tuple);
-	ReleaseSysCache(query_idx_tuple);
+		foreach (lc, indexes)
+		{
+			if (oid_inherits_from(lfirst_oid(lc), query_index_oid))
+			{
+				leaf = index_open(lfirst_oid(lc), AccessShareLock);
+				break;
+			}
+		}
+		list_free(indexes);
+	}
+	result = result && leaf != NULL &&
+			 leaf->rd_rel->relkind == RELKIND_INDEX &&
+			 scan_index->rd_rel->relkind == RELKIND_INDEX &&
+			 leaf->rd_index->indisvalid && scan_index->rd_index->indisvalid &&
+			 RelationGetNumberOfBlocks(leaf) > 0 &&
+			 RelationGetNumberOfBlocks(scan_index) > 0;
+	if (result)
+	{
+		TpIndexMetaPage qm = tp_get_metapage(leaf);
+		TpIndexMetaPage sm = tp_get_metapage(scan_index);
+
+		for (int i = 0; result && i < key_count; i++)
+			result = qm->fields[i].text_config_oid ==
+					 sm->fields[i].text_config_oid;
+		result = result && qm->k1 == sm->k1 && qm->b == sm->b;
+		pfree(qm);
+		pfree(sm);
+	}
+	if (leaf != NULL && leaf != query_index)
+		index_close(leaf, AccessShareLock);
+	free_attrmap(map);
+	table_close(query_heap, AccessShareLock);
+	table_close(scan_heap, AccessShareLock);
+	index_close(query_index, AccessShareLock);
+	index_close(scan_index, AccessShareLock);
 
 	return result;
+}
+
+/*
+ * Look up the table AttrNumber of the 1-based index key position keypos on
+ * index_oid, and (optionally) the index's table OID.  Returns
+ * InvalidAttrNumber if the position is out of range or the index is not found.
+ */
+AttrNumber
+tp_index_key_attno(Oid index_oid, int keypos, Oid *relid)
+{
+	HeapTuple	  idx_tuple;
+	Form_pg_index idx_form;
+	AttrNumber	  attno = InvalidAttrNumber;
+
+	if (relid)
+		*relid = InvalidOid;
+
+	idx_tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
+	if (!HeapTupleIsValid(idx_tuple))
+		return InvalidAttrNumber;
+
+	idx_form = (Form_pg_index)GETSTRUCT(idx_tuple);
+	if (relid)
+		*relid = idx_form->indrelid;
+	if (keypos >= 1 && keypos <= idx_form->indnatts)
+		attno = idx_form->indkey.values[keypos - 1];
+
+	ReleaseSysCache(idx_tuple);
+	return attno;
+}
+
+/*
+ * A bm25query ranks relative to its index's first key: a typed query's field
+ * positions are defined from it, and a legacy query always scores field zero.
+ * Report a query anchored on used_attno, another column of the index's table.
+ */
+void
+tp_report_first_key_error(Oid index_oid, AttrNumber used_attno, bool typed)
+{
+	Oid		   relid	   = InvalidOid;
+	AttrNumber first_attno = tp_index_key_attno(index_oid, 1, &relid);
+	char	  *index_name  = get_rel_name(index_oid);
+	char	  *first_col   = OidIsValid(relid) && first_attno > 0
+								   ? get_attname(relid, first_attno, true)
+								   : NULL;
+	char	  *used_col	   = OidIsValid(relid) && used_attno > 0
+								   ? get_attname(relid, used_attno, true)
+								   : NULL;
+
+	if (!typed)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("bm25query on index \"%s\" must reference its first "
+						"key column \"%s\"",
+						index_name ? index_name : "(unknown)",
+						first_col ? first_col : "(unknown)"),
+				 errdetail(
+						 "Column \"%s\" is a later key of the index, but an "
+						 "untyped bm25query always scores the first key.",
+						 used_col ? used_col : "(unknown)"),
+				 errhint("Use bm25_query() with bm25_field() to rank a later "
+						 "key column.")));
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("weighted bm25query on index \"%s\" must be ordered "
+					"by its first key column \"%s\"",
+					index_name ? index_name : "(unknown)",
+					first_col ? first_col : "(unknown)"),
+			 errdetail(
+					 "The ORDER BY is anchored on column \"%s\", but a "
+					 "typed bm25query's field positions are defined "
+					 "relative to the index's first key.",
+					 used_col ? used_col : "(unknown)"),
+			 errhint("Order by the first key column \"%s\" of index "
+					 "\"%s\".",
+					 first_col ? first_col : "(unknown)",
+					 index_name ? index_name : "(unknown)")));
+}
+
+/*
+ * Report a query whose explicitly named index does not cover the searched
+ * column attno of relid.
+ */
+void
+tp_report_not_on_column_error(Oid index_oid, Oid relid, AttrNumber attno)
+{
+	char *index_name = get_rel_name(index_oid);
+	char *col_name	 = get_attname(relid, attno, false);
+	char *table_name = get_rel_name(relid);
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("index \"%s\" is not on column \"%s\"",
+					index_name ? index_name : "(unknown)",
+					col_name ? col_name : "(unknown)"),
+			 errdetail(
+					 "The explicitly specified index is not built on the "
+					 "column being searched."),
+			 errhint("Use an index that is built on column \"%s\" of table "
+					 "\"%s\", or omit the index name to use automatic index "
+					 "resolution.",
+					 col_name ? col_name : "(unknown)",
+					 table_name ? table_name : "(unknown)")));
+}
+
+/*
+ * If index_oid is a partitioned index left invalid by CREATE INDEX ON ONLY
+ * and relid descends from its table, report the missing attachment rather
+ * than the caller's less specific error.
+ */
+void
+tp_report_incomplete_index_error(Oid index_oid, Oid relid)
+{
+	Oid table_oid;
+
+	if (get_rel_relkind(index_oid) != RELKIND_PARTITIONED_INDEX ||
+		get_index_isvalid(index_oid))
+		return;
+	table_oid = IndexGetRelation(index_oid, false);
+	if (!oid_inherits_from(relid, table_oid))
+		return;
+	ereport(ERROR,
+			(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+			 errmsg("BM25 index \"%s\" is not valid", get_rel_name(index_oid)),
+			 errdetail(
+					 "Not every partition of table \"%s\" has an index "
+					 "attached to it.",
+					 get_rel_name(table_oid)),
+			 errhint("Attach an index of each remaining partition with "
+					 "ALTER INDEX ... ATTACH PARTITION.")));
+}
+
+void
+tp_report_cannot_bind_error(void)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("ranked BM25 fallback cannot bind the requested field"),
+			 errhint("Rank in a query level that reads the indexed table "
+					 "itself, not a view or subquery that hides its "
+					 "columns.")));
+}
+
+/*
+ * Return the 1-based key position on index_oid of column attno of relid, 0
+ * when the index does not cover it, or -1 when relid is unrelated: neither
+ * the index's table, a descendant of it, nor, for an index on a partition,
+ * one of its ancestors.
+ */
+int
+tp_anchor_key_position(Oid index_oid, Oid relid, AttrNumber attno)
+{
+	Oid			  table_oid;
+	HeapTuple	  tuple;
+	Form_pg_index form;
+	int			  keypos = 0;
+
+	tp_index_key_attno(index_oid, 0, &table_oid);
+	if (!OidIsValid(table_oid) || !(oid_inherits_from(relid, table_oid) ||
+									(get_rel_relispartition(table_oid) &&
+									 oid_inherits_from(table_oid, relid))))
+		return -1;
+	if (relid != table_oid)
+	{
+		/* Inherited tables can have different attribute numbers. */
+		char *column = get_attname(relid, attno, true);
+
+		attno = column ? get_attnum(table_oid, column) : InvalidAttrNumber;
+	}
+	tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(index_oid));
+	if (!HeapTupleIsValid(tuple))
+		return 0;
+	form = (Form_pg_index)GETSTRUCT(tuple);
+	for (int i = 0; attno > 0 && keypos == 0 && i < form->indnkeyatts; i++)
+		if (form->indkey.values[i] == attno)
+			keypos = i + 1;
+	ReleaseSysCache(tuple);
+	return keypos;
+}
+
+/*
+ * Validate a score anchored on column attno of relid against the query's
+ * index the way an index scan does: an untyped query and a typed ordering
+ * must use the first key, and a typed value must name a column of the
+ * index's table.  A typed projection on a later key scores the supplied
+ * scalar.  An untyped projection on a column the index does not cover,
+ * including one of an unrelated table, keeps its single-column behavior:
+ * the first key's statistics score it.
+ */
+void
+tp_validate_anchor(
+		Oid index_oid, Oid relid, AttrNumber attno, bool typed, bool ordering)
+{
+	int keypos;
+
+	/*
+	 * An expression, a hidden subquery column or an INSTEAD OF trigger's row
+	 * has no table provenance to validate.
+	 */
+	if (!OidIsValid(relid) || get_rel_relkind(relid) == RELKIND_VIEW)
+		return;
+	keypos = tp_anchor_key_position(index_oid, relid, attno);
+	if (!ordering && !typed && keypos <= 0)
+		return;
+	if (keypos <= 0)
+		tp_report_not_on_column_error(index_oid, relid, attno);
+	if (keypos > 1 && (!typed || ordering))
+		tp_report_first_key_error(
+				index_oid, tp_index_key_attno(index_oid, keypos, NULL), typed);
 }
 
 /*
@@ -529,9 +773,11 @@ tp_validate_query_index(Oid query_index_oid, Relation indexRelation)
 	 * Attribute-based matching for TimescaleDB hypertables and other cases
 	 * where chunk indexes don't have pg_inherits relationships to the parent.
 	 */
-	if (indexes_match_by_attribute(scan_index_oid, query_index_oid))
+	if (tp_indexes_match_by_attribute(scan_index_oid, query_index_oid))
 		return;
 
+	tp_report_incomplete_index_error(
+			query_index_oid, indexRelation->rd_index->indrelid);
 	ereport(ERROR,
 			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 			 errmsg("tpquery index mismatch"),

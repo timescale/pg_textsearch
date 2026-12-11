@@ -72,13 +72,14 @@ update the index’s header without rebuilding its contents.
 versions each listed reader accepts. A Yes does not establish complete
 query results; the version notes explain the rebuild cases.
 
-| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.0 |
-|----------|---------------------|--------|-----------------|-----------------|
-| <=5 | v0.5.0 or earlier | No | No | No |
-| 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes |
-| 7 | v1.3.0 | Yes | Yes | Yes |
-| 8 | v1.3.1–v1.4.0 | No | Yes | Yes |
-| 9 | v1.5.0–v1.6.0 | No | No | Yes |
+| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.0 | v1.7.0-dev |
+|----------|---------------------|--------|-----------------|-----------------|------------|
+| <=5 | v0.5.0 or earlier | No | No | No | No |
+| 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes | Yes |
+| 7 | v1.3.0 | Yes | Yes | Yes | Yes |
+| 8 | v1.3.1–v1.4.0 | No | Yes | Yes | Yes |
+| 9 | v1.5.0–v1.6.0 | No | No | Yes | Yes |
+| 10 | v1.7.0-dev | No | No | No | Yes |
 
 The build column refers to the binary used for the last full build or
 rebuild. The header may have advanced since then. Extend this table as
@@ -157,3 +158,95 @@ and updating the extension SQL does not repair their contents.
 After restarting with the new library, run
 `ALTER EXTENSION pg_textsearch UPDATE TO '1.6.0';` in each database to install
 the partition-aware scoring functions for `text` and `text[]`.
+
+### v1.7.0 (in development)
+
+After restarting with the new library, run `ALTER EXTENSION pg_textsearch
+UPDATE;` in each database. It installs the `bm25field` type, `bm25_field()`,
+`bm25_query()`, the per-key `text_config` operator-class option and the scoring
+functions that ranked multi-field queries need; without it those queries are
+unavailable.
+
+**Storage formats:** new builds use metapage **v10** (per-field descriptors
+and statistics) and segment **V6** (field-aware dictionaries, postings and
+norms). The new reader accepts metapages v6-v9 and segments V3-V5 as legacy
+one-field data. Read-time normalization does not rewrite those pages;
+subsequent metapage mutations can upgrade the header to v10, and new
+segments written by builds, spills or merges use V6.
+
+No blanket index rebuild is required solely for these format additions.
+A one-key index retains its earlier scoring convention, including after
+`REINDEX`; only indexes with several keys use per-field length statistics.
+Earlier completeness/corruption rebuild requirements above still apply:
+neither header promotion nor `ALTER EXTENSION` repairs missing rows.
+To turn a one-key index into a title/body index, **create a new multi-key
+index**; `REINDEX` rebuilds the existing definition, it does not add keys.
+After migrating queries, drop the superseded one-key index if applications
+pass a prepared `$1::bm25query`: a generic plan cannot see that value's index
+name and may choose the old sibling. A sibling or inheritance-child index
+(including a TimescaleDB chunk index) serves a query that names another
+index only when it is scored with the same analyzers and BM25 parameters:
+identical keys, expressions, predicate, per-key `text_config`, `k1` and `b`
+as persisted at build time; otherwise the scan fails closed with
+`tpquery index mismatch`. Alternatively, use `plan_cache_mode =
+force_custom_plan` or pass the index name literally to `bm25_query()` or
+`to_bm25query()`.
+
+A generic (`$1`) plan that scans a same-key sibling differing only in `k1`,
+`b` or the partial-index predicate (`WHERE`) now fails with
+`tpquery index mismatch`; before 1.7.0 it returned the named index's scores.
+Name the scanned index, use a custom plan, or drop the sibling.
+
+After `ALTER INDEX ... SET (text_config | k1 | b)` on an inheritance parent
+or hypertable index, REINDEX the parent **and every child or chunk index**.
+A child index created after the ALTER, or a parent reindexed without its
+children, no longer stands in for the parent and fails closed.
+
+**Replicas and rollback:** older binaries cannot read the new v10/V6
+formats. Upgrade every server that reads these indexes before allowing
+the new binary to write or maintain them, not merely before
+`ALTER EXTENSION`. Switching back to an old binary does not reverse page
+format changes. Plan rollback with a compatible backup or an index
+recreation strategy under the old version.
+
+**Behavior change for ordered BM25 scores on uncovered columns:** an
+untyped query such as `to_bm25query('needle', 'docs_idx')` that orders
+results, directly in `ORDER BY` or through `GROUP BY` or `DISTINCT`, must now
+be anchored on the index's first key column. Ordering by a score on a column
+the index does not cover now raises `index "..." is not on column "..."` for
+every source of the query value and every plan. This includes a column of
+another table and a `varchar` column coerced to `text`. A run-time query value
+is checked when the first row is scored, so a query that reaches no row
+returns nothing instead of raising the error. Earlier releases
+already raised this error for a constant query on a plain `text` column.
+They instead scored a coerced column, a prepared-statement parameter
+(including generic plans), a `LATERAL` value, or a query stored in a table
+column against the named index's statistics. To keep a ranking, order by the
+indexed column or name an index on the column being ordered.
+
+Untyped scores that are not used for ordering, such as projections, `WHERE`
+thresholds and aggregates, are computed as before.
+
+**Behavior change for `bm25query` text output:** every `bm25query` value,
+legacy values included, now prints as a versioned envelope that
+schema-qualifies its index. `to_bm25query('hello world', 'docs_idx')`, which
+earlier releases printed as `docs_idx:hello world`, now prints as
+`pg_textsearch.query.v2:public.docs_idx:hello world`; an indexless value
+prints `pg_textsearch.query.v2::hello world` instead of the bare text; a
+typed `bm25_query()` value prints as `pg_textsearch.query.v3:...`; and a
+value whose index has been dropped names it as `[oid=N]`. The new form
+appears in `::text` casts, client results, `EXPLAIN`, text-format `COPY TO`
+and `pg_dump` output of stored values and literal `bm25query` constants.
+Input stays compatible: the earlier `index_name:query` and bare-text forms
+are still accepted, with the first colon separating the index name.
+
+The new text cannot be read by earlier releases, which treat
+`pg_textsearch.query.v2` as an index name and fail with
+`index "pg_textsearch.query.v2" does not exist`. A dump or text-format
+`COPY` taken from this release therefore does not load into an earlier one,
+and text-format logical replication of a `bm25query` column to an older
+subscriber fails. Binary output of untyped values keeps the v1/v2 layouts
+earlier releases receive, while typed values use a v3 layout they reject.
+A binary value names its index by OID, which is meaningful only in the
+database that produced it, so binary transfer is not a general downgrade
+path either.

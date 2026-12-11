@@ -56,7 +56,7 @@ tp_memtable_search(
 
 		MemoryContextReset(so->boolean_context);
 		oldcontext = MemoryContextSwitchTo(so->boolean_context);
-		filter	   = tp_boolean_filter_create(
+		filter	   = tp_ranked_boolean_filter_create(
 				so->boolean_query, &so->boolean_recheck);
 		MemoryContextSwitchTo(oldcontext);
 	}

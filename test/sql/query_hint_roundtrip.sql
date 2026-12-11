@@ -22,6 +22,37 @@ SELECT pg_textsearch_test_query_hint_roundtrip($q$
     ORDER BY body <@> to_bm25query('common', 'hint_copy_idx') LIMIT 20
 $q$, 20) AS explicit_query_roundtrip;
 
+-- Typed (V3) values carry the same trailing hint.
+SELECT pg_textsearch_test_query_hint_roundtrip($q$
+    SELECT id FROM hint_copy_docs WHERE id < 100
+    ORDER BY body <@> bm25_query('hint_copy_idx', bm25_field(1, 'common'))
+    LIMIT 20
+$q$, 20) AS v3_query_roundtrip;
+
+-- A value truncated inside its fixed or typed header is corrupt and must
+-- be rejected before the missing bytes are read (a guard page follows it),
+-- both when printed and when compared.
+DO $$
+DECLARE
+    query bm25query := bm25_query('hint_copy_idx', bm25_field(1, 'common'));
+BEGIN
+    FOR size IN 4..19 LOOP
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size);
+            RAISE EXCEPTION 'accepted a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size,
+                'bm25query_eq(bm25query, bm25query)'::regprocedure);
+            RAISE EXCEPTION 'compared a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+    END LOOP;
+END $$;
+
 -- Exercise a large query value, where redundant datum copies cost more.
 SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
     SELECT id FROM hint_copy_docs WHERE id < 100

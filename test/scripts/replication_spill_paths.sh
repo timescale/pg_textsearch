@@ -22,6 +22,15 @@
 # replicates segment data + metapage but not the memtable-clear
 # signal" — visible only as a memtable+segment doc-count
 # divergence on the standby.
+#
+#   6. Multi-field durable state replicates identically.
+#      A two-key index is driven through build, spill, force merge,
+#      DML and VACUUM on the primary; the standby must report the
+#      same v10 field descriptors and per-field statistics, the same
+#      field-scoped ranked results (identity, order and score), the
+#      same cross-field weighted ranking, and the same ordered index
+#      scan. Counts alone would not catch a field-major fieldnorm or
+#      field-qualified posting that replayed into the wrong field.
 
 set -e
 
@@ -34,8 +43,18 @@ STANDBY_DIR="${SCRIPT_DIR}/../tmp_repl_spill_paths_standby"
 
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
+# shellcheck source=mf_lib.sh
+source "${SCRIPT_DIR}/mf_lib.sh"
+MF_IDX=mf_repl_idx
+MF_TABLE=mf_repl_docs
+MF_COL=title
+MF_LABEL="Test 6:"
+MF_SIDE_A=primary
+MF_SIDE_B=standby
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 # ---------------------------------------------------------------
 # Test 1: bulk-load PRE_COMMIT spill replication
@@ -465,8 +484,10 @@ test_write_functions_rejected_on_standby() {
     wait_for_standby_catchup
 
     local spill_out force_out
-    spill_out=$(standby_sql "SELECT bm25_spill_index('sp5_idx');")
-    force_out=$(standby_sql "SELECT bm25_force_merge('sp5_idx');")
+    # These calls are EXPECTED to fail; capture their output without
+    # letting errexit abort the test.
+    spill_out=$(standby_sql "SELECT bm25_spill_index('sp5_idx');" || true)
+    force_out=$(standby_sql "SELECT bm25_force_merge('sp5_idx');" || true)
 
     log "  spill on standby: ${spill_out}"
     log "  force merge on standby: ${force_out}"
@@ -483,6 +504,133 @@ standby: ${force_out}"
     log "Test 5 PASSED: write-path functions refuse to run during recovery"
 }
 
+#
+# Test 6: multi-field durable state replicates identically
+#
+# Field metadata, field-qualified postings and field-major fieldnorms
+# reach the standby only through the same GenericXLog page mutations
+# and full-page segment writes as everything else. The assertions
+# compare the primary and the standby by value, not by row count: a
+# fieldnorm replayed at the wrong field-major offset, or a posting
+# attributed to the wrong key ordinal, changes scores and order while
+# leaving counts intact.
+#
+test_multi_field_standby_parity() {
+    log "Test 6: multi-field durable state replicates identically"
+
+    primary_sql "
+        DROP TABLE IF EXISTS mf_repl_docs CASCADE;
+        CREATE TABLE mf_repl_docs (
+            id serial PRIMARY KEY, title text, body text);
+        CREATE INDEX mf_repl_idx ON mf_repl_docs USING bm25 (
+            title text_bm25_ops (text_config = 'english'),
+            body  text_bm25_ops (text_config = 'simple')
+        ) WITH (text_config = 'english', compaction = 'manual');
+    " >/dev/null
+
+    # Each stage asserts its spill result and the resulting published
+    # topology, so a run that never left the memtable cannot reach
+    # the parity comparisons below.
+    local spill1 spill2
+    mf_sql "${PRIMARY_PORT}" "
+        INSERT INTO mf_repl_docs (title, body)
+            SELECT 'alpha title ' || g, 'bravo body ' || (g % 7)
+            FROM generate_series(1, 200) g;
+    " >/dev/null
+    spill1=$(mf_sql "${PRIMARY_PORT}" \
+        "SELECT bm25_spill_index('mf_repl_idx');")
+    mf_expect_spilled "first spill" "${spill1}"
+    mf_expect_levels "${PRIMARY_PORT}" "after first spill" \
+        "{1,0,0,0,0,0,0,0}"
+
+    # Field 1 left NULL, so the two keys keep different
+    # populated-document counts and different posting lists.
+    mf_sql "${PRIMARY_PORT}" "
+        INSERT INTO mf_repl_docs (title, body)
+            SELECT 'alpha edge ' || g, NULL
+            FROM generate_series(201, 320) g;
+    " >/dev/null
+    spill2=$(mf_sql "${PRIMARY_PORT}" \
+        "SELECT bm25_spill_index('mf_repl_idx');")
+    mf_expect_spilled "second spill" "${spill2}"
+    mf_expect_levels "${PRIMARY_PORT}" "after second spill" \
+        "{2,0,0,0,0,0,0,0}"
+
+    mf_sql "${PRIMARY_PORT}" \
+        "SELECT bm25_force_merge('mf_repl_idx');" >/dev/null
+    mf_expect_levels "${PRIMARY_PORT}" "after force merge" \
+        "{1,0,0,0,0,0,0,0}"
+
+    mf_sql "${PRIMARY_PORT}" "
+        INSERT INTO mf_repl_docs (title, body)
+            SELECT 'alpha fresh ' || g, 'bravo fresh ' || (g % 3)
+            FROM generate_series(321, 400) g;
+        UPDATE mf_repl_docs SET body = 'bravo rewritten ' || id
+            WHERE id BETWEEN 10 AND 29;
+        DELETE FROM mf_repl_docs WHERE id BETWEEN 100 AND 119;
+    " >/dev/null
+
+    mf_sql "${PRIMARY_PORT}" "VACUUM mf_repl_docs;" >/dev/null
+    mf_expect_levels "${PRIMARY_PORT}" "after VACUUM" \
+        "{2,0,0,0,0,0,0,0}"
+    # Lazy VACUUM takes no transaction ID, so PostgreSQL commits it
+    # asynchronously and the WAL its index cleanup wrote is not
+    # flushed yet. An XID-bearing insert forces that flush, so the
+    # standby can actually reach the state compared below.
+    mf_sql "${PRIMARY_PORT}" "
+        INSERT INTO mf_repl_docs (title, body)
+            VALUES ('alpha flush', 'bravo flush');
+    " >/dev/null
+    wait_for_standby_catchup 30
+
+    local p_fields s_fields p_f0 s_f0 p_f1 s_f1 p_mix s_mix
+    local p_scan s_scan p_levels s_levels
+    local mix="bm25_field(1, 'alpha', 2.0), bm25_field(2, 'bravo', 0.5)"
+    p_levels=$(mf_levels "${PRIMARY_PORT}")
+    s_levels=$(mf_levels "${STANDBY_PORT}")
+    p_fields=$(mf_fields "${PRIMARY_PORT}")
+    s_fields=$(mf_fields "${STANDBY_PORT}")
+    p_f0=$(mf_rank "${PRIMARY_PORT}" "bm25_field(1, 'alpha')")
+    s_f0=$(mf_rank "${STANDBY_PORT}" "bm25_field(1, 'alpha')")
+    p_f1=$(mf_rank "${PRIMARY_PORT}" "bm25_field(2, 'bravo')")
+    s_f1=$(mf_rank "${STANDBY_PORT}" "bm25_field(2, 'bravo')")
+    p_mix=$(mf_rank "${PRIMARY_PORT}" "${mix}")
+    s_mix=$(mf_rank "${STANDBY_PORT}" "${mix}")
+    p_scan=$(mf_scan "${PRIMARY_PORT}")
+    s_scan=$(mf_scan "${STANDBY_PORT}")
+
+    mf_expect_fields_differ "${p_f0}" "${p_f1}"
+
+    # The public weighted query must agree with the exhaustive scorer
+    # on both nodes, not merely agree with itself across them.
+    mf_expect_oracle_match "${PRIMARY_PORT}" "on the primary"
+    mf_expect_oracle_match "${STANDBY_PORT}" "on the standby"
+
+    mf_expect_same "published segment topology" \
+        "${p_levels}" "${s_levels}"
+    mf_expect_same "field descriptors and per-field statistics" \
+        "${p_fields}" "${s_fields}"
+    mf_expect_same "field 1 ranking" "${p_f0}" "${s_f0}"
+    mf_expect_same "field 2 ranking" "${p_f1}" "${s_f1}"
+    mf_expect_same "weighted two-field ranking" "${p_mix}" "${s_mix}"
+    mf_expect_same "ordered index scan" "${p_scan}" "${s_scan}"
+
+    # The standby's diagnostic view of the same state must agree too.
+    local s_summary
+    s_summary=$(node_sql_quiet "${STANDBY_PORT}" \
+        "SELECT bm25_summarize_index('mf_repl_idx');")
+    if ! grep -q "count: 2" <<<"${s_summary}" ||
+       ! grep -q "statistics: per_field" <<<"${s_summary}" ||
+       ! grep -q "field 1: type=text analyzer=simple" \
+            <<<"${s_summary}"; then
+        error "Test 6: the standby lost the per-key field metadata:
+${s_summary}"
+    fi
+
+    log "Test 6 PASSED: multi-field durable state is identical on the \
+standby"
+}
+
 main() {
     log "Starting spill-paths replication test..."
     check_required_tools
@@ -494,22 +642,19 @@ main() {
     # Run each subtest in a subshell so a failure in one doesn't
     # short-circuit the others. Useful for the verify-coverage
     # workflow (deliberate bug-reverts) — every test should still
-    # report independently. Track failures and exit non-zero at
-    # the end if any failed.
-    local failures=""
-    ( test_bulk_load_spill_replication ) || \
-        failures="${failures} test_bulk_load_spill_replication"
-    ( test_vacuum_spill_replication ) || \
-        failures="${failures} test_vacuum_spill_replication"
-    ( test_cold_start_corpus_stats ) || \
-        failures="${failures} test_cold_start_corpus_stats"
-    ( test_long_lived_read_after_segment_merge ) || \
-        failures="${failures} test_long_lived_read_after_segment_merge"
-    ( test_write_functions_rejected_on_standby ) || \
-        failures="${failures} test_write_functions_rejected_on_standby"
+    # report independently. run_reported_test keeps errexit live
+    # inside that subshell; track failures and exit non-zero at the
+    # end if any failed.
+    FAILURES=""
+    run_reported_test test_bulk_load_spill_replication
+    run_reported_test test_vacuum_spill_replication
+    run_reported_test test_cold_start_corpus_stats
+    run_reported_test test_long_lived_read_after_segment_merge
+    run_reported_test test_write_functions_rejected_on_standby
+    run_reported_test test_multi_field_standby_parity
 
-    if [ -n "${failures}" ]; then
-        error "Spill-paths failures:${failures}"
+    if [ -n "${FAILURES}" ]; then
+        error "Spill-paths failures:${FAILURES}"
     fi
     log "All spill-paths replication tests passed!"
     exit 0

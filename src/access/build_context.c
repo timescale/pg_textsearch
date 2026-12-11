@@ -55,7 +55,7 @@ build_context_initialize(TpBuildContext *ctx)
 	ctx->arena = tp_arena_create();
 
 	memset(&info, 0, sizeof(info));
-	info.keysize   = sizeof(char *);
+	info.keysize   = sizeof(TpTermKey);
 	info.entrysize = sizeof(TpBuildTermEntry);
 	info.hash	   = build_term_hash;
 	info.match	   = build_term_match;
@@ -66,11 +66,13 @@ build_context_initialize(TpBuildContext *ctx)
 			 &info,
 			 HASH_ELEM | HASH_FUNCTION | HASH_COMPARE | HASH_CONTEXT);
 
-	ctx->docs_capacity	= TP_BUILD_INITIAL_DOCS;
-	ctx->fieldnorms		= palloc(ctx->docs_capacity * sizeof(uint8));
-	ctx->ctids			= palloc(ctx->docs_capacity * sizeof(ItemPointerData));
-	ctx->num_docs		= 0;
-	ctx->num_terms		= 0;
+	ctx->docs_capacity = TP_BUILD_INITIAL_DOCS;
+	ctx->fieldnorms	   = palloc0(
+			   tp_docmap_matrix_size(ctx->field_count, ctx->docs_capacity));
+	ctx->field_stats = palloc0(ctx->field_count * sizeof(*ctx->field_stats));
+	ctx->ctids		 = palloc(ctx->docs_capacity * sizeof(ItemPointerData));
+	ctx->num_docs	 = 0;
+	ctx->num_terms	 = 0;
 	ctx->posting_blocks = 0;
 	ctx->total_len		= 0;
 }
@@ -79,13 +81,19 @@ build_context_initialize(TpBuildContext *ctx)
  * Create a new build context.
  */
 TpBuildContext *
-tp_build_context_create(Size budget)
+tp_build_context_create(Size budget, uint16 field_count)
 {
 	TpBuildContext *ctx;
 	MemoryContext	oldctx;
 
+	if (field_count == 0 || field_count > INDEX_MAX_KEYS)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid bm25 field count %u", field_count)));
+
 	ctx					= palloc0(sizeof(TpBuildContext));
 	ctx->budget			= budget;
+	ctx->field_count	= field_count;
 	ctx->memory_context = AllocSetContextCreate(
 			CurrentMemoryContext, "build batch", ALLOCSET_DEFAULT_SIZES);
 
@@ -113,10 +121,13 @@ tp_build_context_create(Size budget)
 static uint32
 build_term_hash(const void *key, Size keysize)
 {
-	const char *term = *(const char *const *)key;
+	const TpTermKey *term_key = (const TpTermKey *)key;
+	uint32			 hash;
 
 	(void)keysize;
-	return DatumGetUInt32(hash_any((const unsigned char *)term, strlen(term)));
+	hash = DatumGetUInt32(hash_any(
+			(const unsigned char *)term_key->lexeme, term_key->lexeme_len));
+	return hash ^ (((uint32)term_key->field_id << 16) | term_key->field_id);
 }
 
 /*
@@ -125,11 +136,11 @@ build_term_hash(const void *key, Size keysize)
 static int
 build_term_match(const void *key1, const void *key2, Size keysize)
 {
-	const char *t1 = *(const char *const *)key1;
-	const char *t2 = *(const char *const *)key2;
+	const TpTermKey *t1 = (const TpTermKey *)key1;
+	const TpTermKey *t2 = (const TpTermKey *)key2;
 
 	(void)keysize;
-	return strcmp(t1, t2);
+	return tp_term_key_compare(t1, t2);
 }
 
 /*
@@ -138,13 +149,14 @@ build_term_match(const void *key1, const void *key2, Size keysize)
 static void
 build_context_grow_docs(TpBuildContext *ctx)
 {
-	uint32 new_capacity;
-
-	new_capacity = tp_grow_capacity(
+	uint32 new_capacity = tp_grow_capacity(
 			ctx->docs_capacity, TP_BUILD_INITIAL_DOCS, "documents");
 
-	ctx->fieldnorms = repalloc_huge(
-			ctx->fieldnorms, mul_size((Size)new_capacity, sizeof(uint8)));
+	ctx->fieldnorms = tp_docmap_matrix_grow(
+			ctx->fieldnorms,
+			ctx->field_count,
+			ctx->docs_capacity,
+			new_capacity);
 	ctx->ctids = repalloc_huge(
 			ctx->ctids, mul_size((Size)new_capacity, sizeof(ItemPointerData)));
 	ctx->docs_capacity = new_capacity;
@@ -155,20 +167,18 @@ build_context_grow_docs(TpBuildContext *ctx)
  */
 uint32
 tp_build_context_add_document(
-		TpBuildContext *ctx,
-		char		  **terms,
-		int32		   *frequencies,
-		int				term_count,
-		int32			doc_length,
-		ItemPointer		ctid)
+		TpBuildContext		  *ctx,
+		ItemPointer			   ctid,
+		const TpAnalyzedField *fields,
+		uint16				   field_count)
 {
 	uint32		  doc_id;
-	uint8		  norm;
-	int			  i;
+	TpFieldId	  field_id;
 	MemoryContext oldctx;
 
 	Assert(ctx != NULL);
 	Assert(ctid != NULL);
+	Assert(fields != NULL);
 
 	oldctx = MemoryContextSwitchTo(ctx->memory_context);
 	PG_TRY();
@@ -183,58 +193,78 @@ tp_build_context_add_document(
 		if (ctx->num_docs >= ctx->docs_capacity)
 			build_context_grow_docs(ctx);
 
+		if (field_count != ctx->field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 analyzed field count %u does not match "
+							"build "
+							"context field count %u",
+							field_count,
+							ctx->field_count)));
+
 		doc_id = ctx->num_docs;
-		norm   = encode_fieldnorm(doc_length);
 
-		/* Store fieldnorm and CTID */
-		ctx->fieldnorms[doc_id] = norm;
-		ctx->ctids[doc_id]		= *ctid;
+		ctx->ctids[doc_id] = *ctid;
 		ctx->num_docs++;
-		ctx->total_len += doc_length;
 
-		/* Add each term to the hash table and EXPULL */
-		for (i = 0; i < term_count; i++)
+		for (field_id = 0; field_id < field_count; field_id++)
 		{
-			TpBuildTermEntry *entry;
-			bool			  found;
-			char			 *term_key;
+			const TpAnalyzedField *field = &fields[field_id];
+			uint8				   norm = encode_fieldnorm(field->token_count);
+			uint32				   i;
 
-			/*
-			 * Look up or create the term entry. The hash table key
-			 * is a char* pointer. For new entries, we copy the term
-			 * string into the arena so it persists.
-			 */
-			term_key = terms[i];
-			entry = hash_search(ctx->terms_ht, &term_key, HASH_ENTER, &found);
+			if (field->field_id != field_id)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("bm25 analyzed field ID %u does not match "
+								"ordinal "
+								"%u",
+								field->field_id,
+								field_id)));
 
-			if (!found)
+			ctx->fieldnorms[tp_field_major_offset(
+					field_id, doc_id, ctx->docs_capacity)] = norm;
+			if (field->token_count > 0)
+				ctx->field_stats[field_id].populated_docs++;
+			ctx->field_stats[field_id].total_tokens += field->token_count;
+			ctx->total_len += field->token_count;
+
+			for (i = 0; i < field->term_count; i++)
 			{
-				ArenaAddr str_addr;
-				char	 *arena_str;
-				uint32	  len = strlen(terms[i]);
+				TpBuildTermEntry *entry;
+				bool			  found;
+				TpTermKey		  term_key;
 
-				/* Copy term string into arena */
-				str_addr  = tp_arena_alloc(ctx->arena, len + 1);
-				arena_str = tp_arena_get_ptr(ctx->arena, str_addr);
-				memcpy(arena_str, terms[i], len + 1);
+				term_key = tp_term_key_make(
+						field_id, field->terms[i], strlen(field->terms[i]));
+				entry = hash_search(
+						ctx->terms_ht, &term_key, HASH_ENTER, &found);
 
-				/* Update entry to point to arena copy */
-				entry->term		= arena_str;
-				entry->term_len = len;
-				tp_expull_init(&entry->expull);
-				ctx->num_terms++;
+				if (!found)
+				{
+					ArenaAddr str_addr;
+					char	 *arena_str;
+					uint32	  len = term_key.lexeme_len;
+
+					str_addr  = tp_arena_alloc(ctx->arena, len + 1);
+					arena_str = tp_arena_get_ptr(ctx->arena, str_addr);
+					memcpy(arena_str, field->terms[i], len + 1);
+
+					entry->key = tp_term_key_make(field_id, arena_str, len);
+					tp_expull_init(&entry->expull);
+					ctx->num_terms++;
+				}
+
+				if (entry->expull.num_entries % TP_BLOCK_SIZE == 0)
+					ctx->posting_blocks++;
+
+				tp_expull_append(
+						ctx->arena,
+						&entry->expull,
+						doc_id,
+						(uint16)field->frequencies[i],
+						norm);
 			}
-
-			if (entry->expull.num_entries % TP_BLOCK_SIZE == 0)
-				ctx->posting_blocks++;
-
-			/* Append posting to this term's EXPULL list */
-			tp_expull_append(
-					ctx->arena,
-					&entry->expull,
-					doc_id,
-					(uint16)frequencies[i],
-					norm);
 		}
 	}
 	PG_CATCH();
@@ -320,9 +350,9 @@ tp_build_context_should_flush(TpBuildContext *ctx)
 
 	if (!ctx->account_full_allocation)
 	{
-		docs_usage = mul_size(
-				ctx->docs_capacity,
-				add_size(sizeof(*ctx->fieldnorms), sizeof(*ctx->ctids)));
+		docs_usage = add_size(
+				tp_docmap_matrix_size(ctx->field_count, ctx->docs_capacity),
+				mul_size(ctx->docs_capacity, sizeof(*ctx->ctids)));
 		required_bytes = add_size(tp_arena_mem_usage(ctx->arena), docs_usage);
 		return required_bytes >= ctx->budget;
 	}
@@ -350,7 +380,7 @@ tp_build_context_minimum_budget(TpBuildContext *ctx)
 }
 
 /*
- * Comparison function for sorting TpBuildTermInfo by term string.
+ * Comparison function for sorting TpBuildTermInfo by term key.
  */
 static int
 build_term_info_cmp(const void *a, const void *b)
@@ -358,7 +388,7 @@ build_term_info_cmp(const void *a, const void *b)
 	const TpBuildTermInfo *ta = (const TpBuildTermInfo *)a;
 	const TpBuildTermInfo *tb = (const TpBuildTermInfo *)b;
 
-	return strcmp(ta->term, tb->term);
+	return tp_term_key_compare(&ta->key, &tb->key);
 }
 
 /*
@@ -387,8 +417,7 @@ tp_build_context_get_sorted_terms(TpBuildContext *ctx, uint32 *num_terms)
 	while ((entry = hash_seq_search(&status)) != NULL)
 	{
 		Assert(i < count);
-		terms[i].term	  = entry->term;
-		terms[i].term_len = entry->term_len;
+		terms[i].key	  = entry->key;
 		terms[i].expull	  = &entry->expull;
 		terms[i].doc_freq = entry->expull.num_entries;
 		i++;
@@ -418,7 +447,7 @@ validate_build_terms(TpBuildTermInfo *terms, uint32 num_terms)
 
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
+		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 		uint64 blocks	  = tp_posting_block_count(terms[i].doc_freq);
 
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
@@ -485,15 +514,18 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 
 	/* Initialize header */
 	memset(&header, 0, sizeof(TpSegmentHeader));
-	header.magic		= TP_SEGMENT_MAGIC;
-	header.version		= TP_SEGMENT_FORMAT_VERSION;
-	header.created_at	= GetCurrentTimestamp();
-	header.num_pages	= 0;
-	header.num_terms	= num_terms;
-	header.level		= 0;
-	header.next_segment = InvalidBlockNumber;
-	header.num_docs		= ctx->num_docs;
-	header.total_tokens = ctx->total_len;
+	header.magic			  = TP_SEGMENT_MAGIC;
+	header.version			  = TP_SEGMENT_FORMAT_VERSION;
+	header.created_at		  = GetCurrentTimestamp();
+	header.num_pages		  = 0;
+	header.num_terms		  = num_terms;
+	header.level			  = 0;
+	header.next_segment		  = InvalidBlockNumber;
+	header.num_docs			  = ctx->num_docs;
+	header.total_tokens		  = ctx->total_len;
+	header.field_count		  = ctx->field_count;
+	header._field_padding	  = 0;
+	header.field_stats_offset = 0;
 
 	/* Dictionary immediately follows header */
 	header.dictionary_offset = sizeof(TpSegmentHeader);
@@ -512,7 +544,7 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	string_pos = 0;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
+		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
@@ -534,11 +566,15 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	header.strings_offset = writer.current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint32 length	   = terms[i].term_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		TpFieldId field_id	  = terms[i].key.field_id;
+		uint16	  padding	  = 0;
+		uint32	  length	  = terms[i].key.lexeme_len;
+		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
+		tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
+		tp_segment_writer_write(&writer, &padding, sizeof(padding));
 		tp_segment_writer_write(&writer, &length, sizeof(uint32));
-		tp_segment_writer_write(&writer, terms[i].term, length);
+		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
 		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
 	}
 
@@ -681,11 +717,24 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 				all_skip_entries,
 				skip_entries_count * sizeof(TpSkipEntry));
 
+	/* Write per-field statistics */
+	header.field_stats_offset = writer.current_offset;
+	tp_segment_writer_write(
+			&writer,
+			ctx->field_stats,
+			ctx->field_count * sizeof(TpSegmentFieldStats));
+
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
 	if (ctx->num_docs > 0)
-		tp_segment_writer_write(
-				&writer, ctx->fieldnorms, ctx->num_docs * sizeof(uint8));
+	{
+		for (uint16 field_id = 0; field_id < ctx->field_count; field_id++)
+			tp_segment_writer_write(
+					&writer,
+					ctx->fieldnorms + tp_field_major_offset(
+											  field_id, 0, ctx->docs_capacity),
+					ctx->num_docs);
+	}
 
 	/* Write CTID pages array (BlockNumber per doc) */
 	header.ctid_pages_offset = writer.current_offset;
@@ -878,11 +927,14 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 			hdr->entries_offset		 = header.entries_offset;
 			hdr->postings_offset	 = header.postings_offset;
 			hdr->skip_index_offset	 = header.skip_index_offset;
+			hdr->field_stats_offset	 = header.field_stats_offset;
 			hdr->fieldnorm_offset	 = header.fieldnorm_offset;
 			hdr->ctid_pages_offset	 = header.ctid_pages_offset;
 			hdr->ctid_offsets_offset = header.ctid_offsets_offset;
 			hdr->alive_bitset_offset = header.alive_bitset_offset;
 			hdr->alive_count		 = header.alive_count;
+			hdr->field_count		 = header.field_count;
+			hdr->_field_padding		 = 0;
 			hdr->num_docs			 = header.num_docs;
 			hdr->data_size			 = header.data_size;
 			hdr->num_pages			 = header.num_pages;
@@ -958,16 +1010,19 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 
 	/* Initialize header */
 	memset(&header, 0, sizeof(TpSegmentHeader));
-	header.magic		= TP_SEGMENT_MAGIC;
-	header.version		= TP_SEGMENT_FORMAT_VERSION;
-	header.created_at	= GetCurrentTimestamp();
-	header.num_pages	= 0; /* No pages in flat format */
-	header.num_terms	= num_terms;
-	header.level		= 0;
-	header.next_segment = InvalidBlockNumber;
-	header.num_docs		= ctx->num_docs;
-	header.total_tokens = ctx->total_len;
-	header.page_index	= InvalidBlockNumber;
+	header.magic			  = TP_SEGMENT_MAGIC;
+	header.version			  = TP_SEGMENT_FORMAT_VERSION;
+	header.created_at		  = GetCurrentTimestamp();
+	header.num_pages		  = 0; /* No pages in flat format */
+	header.num_terms		  = num_terms;
+	header.level			  = 0;
+	header.next_segment		  = InvalidBlockNumber;
+	header.num_docs			  = ctx->num_docs;
+	header.total_tokens		  = ctx->total_len;
+	header.page_index		  = InvalidBlockNumber;
+	header.field_count		  = ctx->field_count;
+	header._field_padding	  = 0;
+	header.field_stats_offset = 0;
 
 	/* Dictionary immediately follows header */
 	header.dictionary_offset = sizeof(TpSegmentHeader);
@@ -987,7 +1042,7 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	string_pos = 0;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
+		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
@@ -1009,13 +1064,18 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	header.strings_offset = current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		uint32 length	   = terms[i].term_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		TpFieldId field_id	  = terms[i].key.field_id;
+		uint16	  padding	  = 0;
+		uint32	  length	  = terms[i].key.lexeme_len;
+		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
+		BufFileWrite(file, &field_id, sizeof(field_id));
+		BufFileWrite(file, &padding, sizeof(padding));
 		BufFileWrite(file, &length, sizeof(uint32));
-		BufFileWrite(file, terms[i].term, length);
+		BufFileWrite(file, terms[i].key.lexeme, length);
 		BufFileWrite(file, &dict_offset, sizeof(uint32));
-		current_offset += sizeof(uint32) + length + sizeof(uint32);
+		current_offset += sizeof(TpFieldId) + sizeof(uint16) + sizeof(uint32) +
+						  length + sizeof(uint32);
 	}
 
 	/* Record entries offset */
@@ -1150,12 +1210,27 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 		current_offset += skip_entries_count * sizeof(TpSkipEntry);
 	}
 
+	/* Write per-field statistics */
+	header.field_stats_offset = current_offset;
+	BufFileWrite(
+			file,
+			ctx->field_stats,
+			ctx->field_count * sizeof(TpSegmentFieldStats));
+	current_offset += ctx->field_count * sizeof(TpSegmentFieldStats);
+
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = current_offset;
 	if (ctx->num_docs > 0)
 	{
-		BufFileWrite(file, ctx->fieldnorms, ctx->num_docs * sizeof(uint8));
-		current_offset += ctx->num_docs * sizeof(uint8);
+		for (uint16 field_id = 0; field_id < ctx->field_count; field_id++)
+		{
+			BufFileWrite(
+					file,
+					ctx->fieldnorms + tp_field_major_offset(
+											  field_id, 0, ctx->docs_capacity),
+					ctx->num_docs);
+			current_offset += ctx->num_docs;
+		}
 	}
 
 	/* Write CTID pages array */
@@ -1182,6 +1257,19 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 		BufFileWrite(file, ctid_offsets, ctx->num_docs * sizeof(uint16));
 		current_offset += ctx->num_docs * sizeof(uint16);
 		pfree(ctid_offsets);
+	}
+
+	header.alive_bitset_offset = current_offset;
+	header.alive_count		   = ctx->num_docs;
+	if (ctx->num_docs > 0)
+	{
+		uint32 bitset_size = tp_alive_bitset_size(ctx->num_docs);
+		uint8 *bitset_data = palloc(bitset_size);
+
+		tp_alive_bitset_init_data(bitset_data, ctx->num_docs);
+		BufFileWrite(file, bitset_data, bitset_size);
+		current_offset += bitset_size;
+		pfree(bitset_data);
 	}
 
 	/* Final data_size */

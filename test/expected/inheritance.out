@@ -307,4 +307,106 @@ LIMIT 3;
 -- Cleanup
 DROP TABLE drift2_child CASCADE;
 DROP TABLE drift2_parent CASCADE;
+-- A child index scored differently cannot stand in for the parent index.
+CREATE TABLE ip(id int, title text);
+INSERT INTO ip VALUES (1, 'running shoes'), (2, 'run fast');
+CREATE TABLE ic() INHERITS (ip);
+INSERT INTO ic VALUES (3, 'runs daily'), (4, 'walking only'), (5, 'run run');
+CREATE INDEX ip_idx ON ip USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation ip_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+CREATE INDEX ic_simple ON ic USING bm25 (title)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation ic_simple
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+SET enable_seqscan = off;
+-- Before the fix, this scored ic with ic_simple.
+\set VERBOSITY terse
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+ERROR:  query specifies index "ip_idx" but planner chose index "ic_simple"
+\set VERBOSITY default
+CREATE INDEX ic_en ON ic USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation ic_en
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=1.67
+EXPLAIN (COSTS OFF)
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+                                                 QUERY PLAN                                                  
+-------------------------------------------------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((5)::internal)), ip.id
+               Presorted Key: (bm25_get_current_score((5)::internal))
+               ->  Result
+                     ->  Merge Append
+                           Sort Key: (bm25_get_current_score((5)::internal))
+                           ->  Index Scan using ip_idx on ip ip_1
+                                 Order By: (title <@> 'pg_textsearch.query.v2:public.ip_idx:run'::bm25query)
+                           ->  Index Scan using ic_en on ic ip_2
+                                 Order By: (title <@> 'pg_textsearch.query.v2:public.ip_idx:run'::bm25query)
+(12 rows)
+
+SELECT id, round((title <@> to_bm25query('run', 'ip_idx'))::numeric, 4) s
+FROM ip ORDER BY title <@> to_bm25query('run', 'ip_idx'), id LIMIT 10;
+ id |    s    
+----+---------
+  5 | -0.6118
+  3 | -0.4345
+  1 | -0.1823
+  2 | -0.1823
+(4 rows)
+
+RESET enable_seqscan;
+-- Standalone scoring of an empty parent uses a matching child index.
+CREATE TABLE ep(id int, title text);
+CREATE TABLE ec() INHERITS (ep);
+INSERT INTO ec VALUES (3, 'runs daily'), (4, 'walking only'), (5, 'run run');
+CREATE INDEX ep_idx ON ep USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation ep_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+CREATE INDEX ec_simple ON ec USING bm25 (title)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation ec_simple
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+-- Before the fix, this scored ec with ec_simple.
+\set VERBOSITY terse
+SELECT id, round((title <@> to_bm25query('run', 'ep_idx'))::numeric, 4) s
+FROM ep ORDER BY id;
+ERROR:  BM25 index "ec_simple" on inheritance child "ec" does not match the keys or scoring options of index "ep_idx"
+\set VERBOSITY default
+CREATE INDEX ec_en ON ec USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation ec_en
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=1.67
+-- Before the fix, this still scored ec with ec_simple.
+SELECT id, round((title <@> to_bm25query('run', 'ep_idx'))::numeric, 4) s
+FROM ep ORDER BY id;
+ id |    s    
+----+---------
+  3 | -0.4345
+  4 |  0.0000
+  5 | -0.6118
+(3 rows)
+
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+DROP TABLE ip, ep CASCADE;
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to table ec
+drop cascades to table ic
 DROP EXTENSION pg_textsearch CASCADE;

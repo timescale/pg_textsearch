@@ -9,13 +9,20 @@
 #include <access/genam.h>
 #include <access/relscan.h>
 #include <access/sdir.h>
+#include <access/sysattr.h>
 #include <access/table.h>
 #include <catalog/namespace.h>
+#include <executor/executor.h>
 #include <fmgr.h>
+#include <miscadmin.h>
 #include <nodes/execnodes.h>
 #include <nodes/nodeFuncs.h>
+#include <nodes/pathnodes.h>
+#include <optimizer/optimizer.h>
+#include <parser/parse_relation.h>
 #include <pgstat.h>
 #include <storage/bufmgr.h>
+#include <utils/acl.h>
 #include <utils/builtins.h>
 #include <utils/hsearch.h>
 #include <utils/lsyscache.h>
@@ -31,13 +38,16 @@
 #include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/scan.h"
+#include "scoring/bmw.h"
 #include "scoring/snapshot.h"
 #include "types/query.h"
 #include "types/vector.h"
 
+/* Find the index scan by its scan descriptor if `desc` is set, else by id. */
 typedef struct TpScoreScanLookup
 {
 	int				plan_node_id;
+	IndexScanDesc	desc;
 	IndexScanState *scan;
 } TpScoreScanLookup;
 
@@ -48,7 +58,16 @@ tp_find_score_scan(PlanState *state, void *arg)
 
 	if (state == NULL)
 		return false;
-	if (state->plan->plan_node_id == lookup->plan_node_id)
+	if (lookup->desc != NULL)
+	{
+		if (IsA(state, IndexScanState) &&
+			((IndexScanState *)state)->iss_ScanDesc == lookup->desc)
+		{
+			lookup->scan = (IndexScanState *)state;
+			return true;
+		}
+	}
+	else if (state->plan->plan_node_id == lookup->plan_node_id)
 	{
 		if (!IsA(state, IndexScanState))
 			elog(ERROR, "BM25 score source is not an index scan");
@@ -177,11 +196,186 @@ tp_rescan_cleanup_results(TpScanOpaque so)
 		MemoryContextSwitchTo(oldcontext);
 	}
 
+	if (so->multifield_result_scores)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(so->scan_context);
+		pfree(so->multifield_result_scores);
+		so->multifield_result_scores = NULL;
+		MemoryContextSwitchTo(oldcontext);
+	}
+
 	if (so->boolean_results)
 	{
 		BufFileClose(so->boolean_results);
 		so->boolean_results = NULL;
 	}
+}
+
+/* Release decoded clauses, term strings, filters and tokenizer scratch. */
+static void
+tp_rescan_cleanup_multifield_query(TpScanOpaque so)
+{
+	MemoryContextReset(so->multifield_context);
+	memset(&so->multifield_query, 0, sizeof(so->multifield_query));
+	so->is_multifield_query = false;
+}
+
+/* Point a typed query's filter at the scan's current Boolean key, if any. */
+static void
+tp_bind_multifield_filter(TpScanOpaque so)
+{
+	so->multifield_query.filter_count = 0;
+	if (so->boolean_query == NULL)
+		return;
+	if (so->multifield_query.filters == NULL)
+		so->multifield_query.filters = MemoryContextAlloc(
+				so->multifield_context, sizeof(TpBooleanFieldClause));
+	so->multifield_query.filters[0].field_id = so->boolean_field_id;
+	so->multifield_query.filters[0].query	 = so->boolean_query;
+	so->multifield_query.filter_count		 = 1;
+}
+
+/*
+ * Decode a typed query once while its index metapage is available.  Terms and
+ * frequencies survive limit-doubling executions, but not a new scan key.
+ */
+static void
+tp_build_multifield_scoring_query(
+		TpScanOpaque so, TpQuery *query, TpIndexMetaPage metap, Oid index_oid)
+{
+	TpScoringQuery *ranking = &so->multifield_query.ranking;
+	uint16			clause_count;
+	MemoryContext	oldcontext;
+
+	Assert(metap != NULL);
+
+	clause_count = tpquery_clause_count(query);
+	oldcontext	 = MemoryContextSwitchTo(so->multifield_context);
+
+	ranking->index_oid	  = index_oid;
+	ranking->clauses	  = palloc0_array(TpScoringClause, clause_count);
+	ranking->clause_count = clause_count;
+
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		TpQueryClause	 clause = tpquery_get_validated_clause(query, i);
+		TpScoringClause *scoring_clause = &ranking->clauses[i];
+
+		if (clause.field_id >= metap->field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 field position %u exceeds index field count "
+							"%u",
+							(unsigned int)clause.field_id + 1,
+							(unsigned int)metap->field_count)));
+
+		scoring_clause->field_id = clause.field_id;
+		scoring_clause->weight	 = clause.weight;
+		(void)tpquery_analyze_clause(
+				query,
+				clause,
+				metap->fields[clause.field_id].text_config_oid,
+				&scoring_clause->terms,
+				&scoring_clause->query_frequencies,
+				&scoring_clause->term_count);
+	}
+
+	so->is_multifield_query = true;
+	MemoryContextSwitchTo(oldcontext);
+}
+
+/* The RT index of rti's inheritance or partitioning parent, or 0. */
+static Index
+tp_append_parent(EState *estate, Index rti)
+{
+	ListCell *lc;
+
+	if (estate->es_plannedstmt == NULL)
+		return 0;
+	foreach (lc, estate->es_plannedstmt->appendRelations)
+	{
+		AppendRelInfo *app = lfirst_node(AppendRelInfo, lc);
+
+		if (app->child_relid == rti)
+			return app->parent_relid;
+	}
+	return 0;
+}
+
+/*
+ * Index ordering reads every clause's postings without evaluating the
+ * indexed expressions, so the scored fields' columns must be readable.  The
+ * planner records them for a constant query; this covers values supplied at
+ * execution (parameters, lateral references), as the identity core checks
+ * the scanned relation with (a view owner's, for instance).  A scan checks a
+ * field set once per user rather than on every rescan, and frees its scratch.
+ */
+static void
+tp_check_ranked_field_privileges(IndexScanDesc scan, TpQuery *query)
+{
+	TpScanOpaque	  so		= (TpScanOpaque)scan->opaque;
+	Relation		  index		= scan->indexRelation;
+	Oid				  heap_oid	= index->rd_index->indrelid;
+	Oid				  userid	= GetUserId();
+	Oid				  relid		= heap_oid;
+	Oid				  checkuser = userid;
+	Bitmapset		 *fields	= NULL;
+	Bitmapset		 *attnos;
+	TpScoreScanLookup lookup = {.desc = scan};
+	MemoryContext	  scratch;
+	MemoryContext	  old;
+
+	for (uint16 i = 0; i < tpquery_clause_count(query); i++)
+		fields = bms_add_member(
+				fields, tpquery_get_validated_clause(query, i).field_id);
+	if (so->authorized_user == userid &&
+		bms_is_subset(fields, so->authorized_fields))
+	{
+		bms_free(fields);
+		return;
+	}
+
+	scratch = AllocSetContextCreate(
+			CurrentMemoryContext,
+			"BM25 ranked field privileges",
+			ALLOCSET_SMALL_SIZES);
+	old	   = MemoryContextSwitchTo(scratch);
+	attnos = tp_index_field_attnos(index, fields, false);
+	if (attnos != NULL && tp_find_score_scan(tp_scoring_planstate(), &lookup))
+	{
+		EState		  *estate = lookup.scan->ss.ps.state;
+		Index		   rti	  = ((Scan *)lookup.scan->ss.ps.plan)->scanrelid;
+		RangeTblEntry *rte	  = exec_rt_fetch(rti, estate);
+
+		/* An inheritance child is authorized through its parent's record. */
+		while (rte->perminfoindex == 0 &&
+			   (rti = tp_append_parent(estate, rti)) != 0)
+			rte = exec_rt_fetch(rti, estate);
+		if (rte->perminfoindex != 0)
+		{
+			RTEPermissionInfo *perms =
+					getRTEPermissionInfo(estate->es_rteperminfos, rte);
+
+			relid = perms->relid;
+			if (OidIsValid(perms->checkAsUser))
+				checkuser = perms->checkAsUser;
+		}
+	}
+	if (attnos != NULL)
+		tp_check_heap_column_privileges(relid, checkuser, heap_oid, attnos);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(scratch);
+
+	if (so->authorized_user != userid)
+	{
+		bms_free(so->authorized_fields);
+		so->authorized_fields = NULL;
+		so->authorized_user	  = userid;
+	}
+	old					  = MemoryContextSwitchTo(so->scan_context);
+	so->authorized_fields = bms_add_members(so->authorized_fields, fields);
+	MemoryContextSwitchTo(old);
+	bms_free(fields);
 }
 
 /*
@@ -212,6 +406,7 @@ tp_rescan_process_orderby(
 			Oid	   query_index_oid = InvalidOid;
 			int64  hint_k;
 			double hint_selectivity;
+			bool   is_multifield_query = false;
 
 			/*
 			 * Reject a NULL query before dereferencing the scan-key argument.
@@ -221,6 +416,17 @@ tp_rescan_process_orderby(
 				ereport(ERROR,
 						(errmsg("NULL ORDER BY clause with BM25 operator")));
 			}
+
+			/* Prepared or non-constant queries reach the anchor only here. */
+			if (orderby->sk_attno != 1)
+				tp_report_first_key_error(
+						RelationGetRelid(scan->indexRelation),
+						scan->indexRelation->rd_index->indkey
+								.values[orderby->sk_attno - 1],
+						orderby->sk_subtype != TEXTOID &&
+								tpquery_is_multifield(
+										(TpQuery *)DatumGetPointer(
+												query_datum)));
 
 			/*
 			 * Use sk_subtype to determine the argument type.
@@ -238,17 +444,34 @@ tp_rescan_process_orderby(
 				/* bm25query - extract query text and index OID */
 				TpQuery *query = (TpQuery *)DatumGetPointer(query_datum);
 
-				query_cstr		= pstrdup(get_tpquery_text(query));
-				query_index_oid = get_tpquery_index_oid(query);
+				query_cstr			= pstrdup(get_tpquery_text(query));
+				query_index_oid		= get_tpquery_index_oid(query);
+				is_multifield_query = tpquery_is_multifield(query);
 				if (tpquery_get_seed_hint(query, &hint_k, &hint_selectivity))
 					so->limit = tp_seed_limit_for_filter(
 							(int)hint_k, hint_selectivity);
+
+				if (is_multifield_query && !tpquery_has_index(query))
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("typed bm25query requires an index "
+									"name")));
 
 				/* Validate index OID if provided in query */
 				if (tpquery_has_index(query))
 				{
 					tp_validate_query_index(
 							query_index_oid, scan->indexRelation);
+				}
+
+				if (is_multifield_query)
+				{
+					tp_check_ranked_field_privileges(scan, query);
+					tp_build_multifield_scoring_query(
+							so,
+							query,
+							metap,
+							RelationGetRelid(scan->indexRelation));
 				}
 			}
 
@@ -316,6 +539,10 @@ tp_beginscan(Relation index, int nkeys, int norderbys)
 			so->scan_context,
 			"Tapir Boolean Scan Context",
 			ALLOCSET_DEFAULT_SIZES);
+	so->multifield_context = AllocSetContextCreate(
+			so->scan_context,
+			"Tapir Typed Query Context",
+			ALLOCSET_DEFAULT_SIZES);
 	so->limit			 = -1; /* Initialize limit to -1 (no limit) */
 	so->max_results_used = 0;
 	scan->opaque		 = so;
@@ -373,6 +600,12 @@ tp_rescan(
 		so->result_count = 0;
 		so->eof_reached	 = false;
 		so->query_vector = NULL;
+		/*
+		 * NULL orderbys restart the scan with its previous ORDER BY keys, so
+		 * keep their decoded typed query; only replacements discard it.
+		 */
+		if (orderbys != NULL)
+			tp_rescan_cleanup_multifield_query(so);
 
 		/*
 		 * NULL keys restart the scan with its previous keys.  Only discard
@@ -385,8 +618,9 @@ tp_rescan(
 				pfree(so->boolean_query);
 				so->boolean_query = NULL;
 			}
-			so->is_boolean_scan = false;
-			so->boolean_recheck = false;
+			so->is_boolean_scan	 = false;
+			so->boolean_recheck	 = false;
+			so->boolean_field_id = 0;
 		}
 	}
 
@@ -478,6 +712,11 @@ tp_execute_scoring_query(IndexScanDesc scan)
 			pfree(so->result_scores);
 			so->result_scores = NULL;
 		}
+		if (so->multifield_result_scores)
+		{
+			pfree(so->multifield_result_scores);
+			so->multifield_result_scores = NULL;
+		}
 
 		MemoryContextSwitchTo(oldcontext);
 	}
@@ -499,6 +738,33 @@ tp_execute_scoring_query(IndexScanDesc scan)
 
 	/* Keep the memtable and segment-root snapshot in one index state. */
 	tp_acquire_index_lock(index_state, LW_SHARED);
+
+	if (so->is_multifield_query)
+	{
+		int			  max_results;
+		MemoryContext oldcontext;
+
+		max_results		 = so->limit > 0 ? so->limit : tp_default_limit;
+		oldcontext		 = MemoryContextSwitchTo(so->scan_context);
+		so->result_ctids = palloc(max_results * sizeof(ItemPointerData));
+		so->multifield_result_scores = palloc(max_results * sizeof(float8));
+		MemoryContextSwitchTo(oldcontext);
+
+		tp_bind_multifield_filter(so);
+		so->result_count = tp_score_filtered_bmw(
+				index_state,
+				scan->indexRelation,
+				&so->multifield_query,
+				max_results,
+				so->result_ctids,
+				so->multifield_result_scores);
+
+		so->current_pos		 = 0;
+		so->max_results_used = max_results;
+		success				 = so->result_count > 0;
+		tp_release_index_lock(index_state);
+		return success;
+	}
 
 	/* Use the original query vector or create one from text */
 	query_vector = so->query_vector;
@@ -551,7 +817,7 @@ bool
 tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 {
 	TpScanOpaque so = (TpScanOpaque)scan->opaque;
-	float4		 bm25_score;
+	float8		 bm25_score;
 	BlockNumber	 blknum;
 
 	(void)dir; /* BM25 index only supports forward scan */
@@ -694,15 +960,18 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 	/* Set ORDER BY distance value */
 	if (scan->numberOfOrderBys > 0)
 	{
-		float4 raw_score;
+		float8 raw_score;
 
 		Assert(scan->numberOfOrderBys == 1);
 		Assert(scan->xs_orderbyvals != NULL);
 		Assert(scan->xs_orderbynulls != NULL);
-		Assert(so->result_scores != NULL);
+		Assert(so->is_multifield_query ? so->multifield_result_scores != NULL
+									   : so->result_scores != NULL);
 
 		/* Convert BM25 score to Datum (ensure negative for ASC sort) */
-		raw_score				 = so->result_scores[so->current_pos];
+		raw_score				 = so->is_multifield_query
+										 ? so->multifield_result_scores[so->current_pos]
+										 : (float8)so->result_scores[so->current_pos];
 		bm25_score				 = (raw_score > 0) ? -raw_score : raw_score;
 		scan->xs_orderbyvals[0]	 = Float8GetDatum((float8)bm25_score);
 		scan->xs_orderbynulls[0] = false;

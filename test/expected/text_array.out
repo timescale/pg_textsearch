@@ -168,9 +168,43 @@ LIMIT 5;
   2 |  0.0000
 (2 rows)
 
+-- Multi-field serial build with text + text[]
+CREATE TABLE docs_array_multi (
+    id SERIAL PRIMARY KEY,
+    title text,
+    tags text[]
+);
+INSERT INTO docs_array_multi (title, tags) VALUES
+    ('alpha', ARRAY['beta', 'gamma']),
+    (NULL, ARRAY['delta epsilon']),
+    ('zeta eta', NULL),
+    (NULL, ARRAY[]::text[]);
+CREATE INDEX docs_array_multi_idx ON docs_array_multi
+    USING bm25 (
+        title text_bm25_ops (text_config='simple'),
+        tags  text_array_bm25_ops
+    ) WITH (text_config='simple', compaction='off');
+NOTICE:  BM25 index build started for relation docs_array_multi_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+\a
+\t
+SELECT bm25_dump_index('docs_array_multi_idx') ~ E'total_docs: 4\\y'
+       AS array_multi_build_one_doc_per_row;
+t
+SELECT * FROM bm25_test_metapage_fields('docs_array_multi_idx');
+10|2|f|0|text|simple|2|3
+10|2|f|1|text[]|simple|2|4
+SELECT bm25_dump_index('docs_array_multi_idx') LIKE
+       '%field=1 ''gamma%' AS array_field_terms_are_flattened;
+t
+\a
+\t
 -- Clean up
 DROP TABLE docs_domain;
 DROP DOMAIN text_array_domain;
 DROP TABLE docs_array CASCADE;
 DROP TABLE docs_scalar CASCADE;
+DROP TABLE docs_array_multi CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

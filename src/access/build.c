@@ -13,6 +13,7 @@
 #include <catalog/namespace.h>
 #include <catalog/storage.h>
 #include <commands/progress.h>
+#include <common/int.h>
 #include <executor/spi.h>
 #include <math.h>
 #include <mb/pg_wchar.h>
@@ -308,6 +309,8 @@ tp_publish_prepared_spill(
 				spill->root,
 				spill->docs_delta,
 				spill->len_delta,
+				spill->source->field_count,
+				spill->source->field_stats,
 				segment_capacity,
 				&spill->published);
 
@@ -712,29 +715,29 @@ tp_auto_spill_if_needed(TpLocalIndexState *index_state, Relation index_rel)
 static void
 tp_build_flush_and_link(TpBuildContext *ctx, Relation index)
 {
-	BlockNumber segment_root;
+	BlockNumber segment_root = tp_write_segment_from_build_ctx(ctx, index);
 
-	segment_root = tp_write_segment_from_build_ctx(ctx, index);
-	if (segment_root == InvalidBlockNumber)
-		return;
-
-	tp_link_l0_chain_head(index, segment_root);
+	if (segment_root != InvalidBlockNumber)
+		tp_link_l0_chain_head(index, segment_root, ctx);
 }
 
 /*
  * Link a newly-written segment as the L0 chain head.
  *
  * Reads the metapage, points the new segment's next_segment at the
- * current L0 head, then updates the metapage head and count.
+ * current L0 head, then updates the metapage head and count.  A build
+ * context, when given, also folds its corpus and field totals in.
  */
 void
-tp_link_l0_chain_head(Relation index, BlockNumber segment_root)
+tp_link_l0_chain_head(
+		Relation index, BlockNumber segment_root, const TpBuildContext *ctx)
 {
 	Buffer			  metabuf;
 	Buffer			  seg_buf = InvalidBuffer;
 	GenericXLogState *state;
 	Page			  metapage;
 	TpIndexMetaPage	  metap;
+	TpFieldId		  field_id;
 
 	metabuf = ReadBuffer(index, TP_METAPAGE_BLKNO);
 	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
@@ -744,6 +747,13 @@ tp_link_l0_chain_head(Relation index, BlockNumber segment_root)
 	metap	 = (TpIndexMetaPage)PageGetContents(metapage);
 
 	tp_check_level_count_increment(metap, 0);
+	if (ctx != NULL && ctx->field_count != metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("build context field count %u does not match "
+						"metapage field count %u",
+						ctx->field_count,
+						metap->field_count)));
 
 	if (metap->level_heads[0] != InvalidBlockNumber)
 	{
@@ -757,6 +767,31 @@ tp_link_l0_chain_head(Relation index, BlockNumber segment_root)
 		((PageHeader)seg_page)->pd_lower = BLCKSZ;
 		seg_header = (TpSegmentHeader *)PageGetContents(seg_page);
 		seg_header->next_segment = metap->level_heads[0];
+	}
+
+	if (ctx != NULL)
+	{
+		if (pg_add_u64_overflow(
+					metap->total_docs,
+					(uint64)ctx->num_docs,
+					&metap->total_docs) ||
+			pg_add_u64_overflow(
+					metap->total_len, ctx->total_len, &metap->total_len))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("bm25 metapage totals overflow during build")));
+
+		for (field_id = 0; field_id < ctx->field_count; field_id++)
+		{
+			if (!tp_field_stats_add(
+						&metap->field_stats[field_id],
+						ctx->field_stats[field_id].populated_docs,
+						ctx->field_stats[field_id].total_tokens))
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("bm25 field statistics overflow during "
+								"build")));
+		}
 	}
 
 	metap->level_heads[0] = segment_root;
@@ -1014,16 +1049,14 @@ tp_force_merge(PG_FUNCTION_ARGS)
  */
 static void
 tp_build_extract_options(
-		Relation index,
-		char   **text_config_name,
-		Oid		*text_config_oid,
-		double	*k1,
-		double	*b)
+		Relation index, char **text_config_name, double *k1, double *b)
 {
 	TpOptions *options;
+	Oid		   text_config_oid = InvalidOid;
 
 	*text_config_name = NULL;
-	*text_config_oid  = InvalidOid;
+	*k1				  = TP_DEFAULT_K1;
+	*b				  = TP_DEFAULT_B;
 
 	/* Extract options from index */
 	options = (TpOptions *)index->rd_options;
@@ -1038,33 +1071,19 @@ tp_build_extract_options(
 				List *names =
 						stringToQualifiedNameList(*text_config_name, NULL);
 
-				*text_config_oid = get_ts_config_oid(names, false);
+				text_config_oid = get_ts_config_oid(names, false);
 				list_free(names);
 			}
 		}
-		else
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("text_config parameter is required for bm25 "
-							"indexes"),
-					 errhint("Specify text_config when creating the index: "
-							 "CREATE INDEX ... USING "
-							 "bm25(column) WITH (text_config='english')")));
-		}
-
 		*k1 = options->k1;
 		*b	= options->b;
 	}
-	else
+
+	if (!OidIsValid(text_config_oid))
 	{
-		/* No options provided - require text_config */
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("text_config parameter is required for bm25 indexes"),
-				 errhint("Specify text_config when creating the index: "
-						 "CREATE INDEX ... USING "
-						 "bm25(column) WITH (text_config='english')")));
+		text_config_oid	  = tp_index_field_text_config(index, 1);
+		*text_config_name = DatumGetCString(DirectFunctionCall1(
+				regconfigout, ObjectIdGetDatum(text_config_oid)));
 	}
 }
 
@@ -1072,8 +1091,7 @@ tp_build_extract_options(
  * Helper: Initialize metapage for new index
  */
 static void
-tp_build_init_metapage(
-		Relation index, Oid text_config_oid, double k1, double b)
+tp_build_init_metapage(Relation index, double k1, double b)
 {
 	Buffer			  metabuf;
 	GenericXLogState *state;
@@ -1089,7 +1107,7 @@ tp_build_init_metapage(
 	metapage =
 			GenericXLogRegisterBuffer(state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-	tp_init_metapage(metapage, text_config_oid);
+	tp_init_metapage(index, metapage);
 	metap	  = (TpIndexMetaPage)PageGetContents(metapage);
 	metap->k1 = k1;
 	metap->b  = b;
@@ -1429,6 +1447,39 @@ tp_tokenize_text(
 	return doc_length;
 }
 
+void
+tp_analyze_fields(
+		const TpFieldDescriptor *descriptors,
+		uint16					 field_count,
+		const Datum				*values,
+		const bool				*isnull,
+		TpAnalyzedField			*fields)
+{
+	for (TpFieldId field_id = 0; field_id < field_count; field_id++)
+	{
+		text *document_text;
+		int	  term_count = 0;
+
+		memset(&fields[field_id], 0, sizeof(fields[field_id]));
+		fields[field_id].field_id = field_id;
+		if (isnull[field_id])
+			continue;
+
+		if (tp_is_text_array_type(descriptors[field_id].input_type))
+			document_text = tp_flatten_text_array(values[field_id]);
+		else
+			document_text = DatumGetTextPP(values[field_id]);
+
+		fields[field_id].token_count = (uint32)tp_tokenize_text(
+				document_text,
+				descriptors[field_id].text_config_oid,
+				&fields[field_id].terms,
+				&fields[field_id].frequencies,
+				&term_count);
+		fields[field_id].term_count = (uint32)term_count;
+	}
+}
+
 /*
  * Core document processing: convert text to terms and add to posting lists.
  * This is shared between CREATE INDEX build (heap scan) and DML inserts
@@ -1526,9 +1577,9 @@ typedef struct TpBuildCallbackState
 	TpBuildContext	  *build_ctx;
 	TpLocalIndexState *index_state;
 	Relation		   index;
-	Oid				   text_config_oid;
+	uint16			   field_count;
+	TpFieldDescriptor  field_descriptors[INDEX_MAX_KEYS];
 	MemoryContext	   per_doc_ctx;
-	bool			   is_text_array;
 	uint64			   total_docs;
 	uint64			   total_len;
 	uint64			   tuples_done;
@@ -1550,21 +1601,17 @@ tp_build_callback(
 		void	   *state)
 {
 	TpBuildCallbackState *bs = (TpBuildCallbackState *)state;
-	text				 *document_text;
-	char				**terms;
-	int32				 *frequencies;
-	int					  term_count;
-	int					  doc_length;
+	TpAnalyzedField		  fields[INDEX_MAX_KEYS];
 	MemoryContext		  oldctx;
 
 	/* Suppress unused parameter warnings for callback signature */
 	(void)index;
 	(void)tupleIsAlive;
 
-	if (isnull[0])
-		return;
-
 	if (!ItemPointerIsValid(ctid))
+		return;
+	/* Match parallel build and INSERT's single-field NULL corpus policy. */
+	if (bs->field_count == 1 && isnull[0])
 		return;
 
 	/*
@@ -1575,22 +1622,13 @@ tp_build_callback(
 	 */
 	oldctx = MemoryContextSwitchTo(bs->per_doc_ctx);
 
-	if (bs->is_text_array)
-		document_text = tp_flatten_text_array(values[0]);
-	else
-		document_text = DatumGetTextPP(values[0]);
-
-	doc_length = tp_tokenize_text(
-			document_text,
-			bs->text_config_oid,
-			&terms,
-			&frequencies,
-			&term_count);
+	tp_analyze_fields(
+			bs->field_descriptors, bs->field_count, values, isnull, fields);
 
 	MemoryContextSwitchTo(oldctx);
 
 	tp_build_context_add_document(
-			bs->build_ctx, terms, frequencies, term_count, doc_length, ctid);
+			bs->build_ctx, ctid, fields, bs->field_count);
 
 	/* Reset per-doc context (frees tsvector, terms) */
 	MemoryContextReset(bs->per_doc_ctx);
@@ -1629,7 +1667,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 {
 	IndexBuildResult  *result;
 	char			  *text_config_name = NULL;
-	Oid				   text_config_oid	= InvalidOid;
 	double			   k1, b;
 	uint64			   total_docs = 0;
 	uint64			   total_len  = 0;
@@ -1637,7 +1674,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 	TpBuildProgress	  *progress;
 	TpLocalIndexState *build_state;
 	SubTransactionId   index_create_subid;
-	bool			   is_text_array;
 
 	tp_check_bm25_build_allowed(heap);
 	tp_rls_note_bm25_build();
@@ -1649,21 +1685,13 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 			 "BM25 index build started for relation %s",
 			 RelationGetRelationName(index));
 
-	/*
-	 * Determine if the index key yields a text array type.
-	 * If so, we flatten array elements into a single text value
-	 * before tokenization.
-	 */
-	is_text_array = tp_index_key_is_text_array(index);
-
 	/* Report initialization phase */
 	pgstat_progress_update_param(
 			PROGRESS_CREATEIDX_SUBPHASE,
 			PROGRESS_CREATEIDX_SUBPHASE_INITIALIZE);
 
 	/* Extract options from index */
-	tp_build_extract_options(
-			index, &text_config_name, &text_config_oid, &k1, &b);
+	tp_build_extract_options(index, &text_config_name, &k1, &b);
 
 	/* Log configuration (only for first partition when active) */
 	if (progress == NULL || progress->partition_count == 0)
@@ -1680,7 +1708,7 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 			   index->rd_id, heap->rd_id, index_create_subid);
 
 	/* Initialize metapage */
-	tp_build_init_metapage(index, text_config_oid, k1, b);
+	tp_build_init_metapage(index, k1, b);
 
 	/*
 	 * Check if parallel build is possible and beneficial.
@@ -1747,15 +1775,8 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 					 nworkers);
 			}
 
-			par_result = tp_build_parallel(
-					heap,
-					index,
-					indexInfo,
-					text_config_oid,
-					k1,
-					b,
-					is_text_array,
-					nworkers);
+			par_result =
+					tp_build_parallel(heap, index, indexInfo, k1, b, nworkers);
 
 			/*
 			 * Parallel workers kept all build data in DSM/BufFiles.
@@ -1827,16 +1848,17 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		 * maintenance_work_mem still spills instead of overrunning
 		 * the 4 GiB arena (issue #433).
 		 */
-		budget	  = tp_arena_clamp_budget(budget);
-		build_ctx = tp_build_context_create(budget);
+		budget = tp_arena_clamp_budget(budget);
+		build_ctx =
+				tp_build_context_create(budget, indexInfo->ii_NumIndexAttrs);
+		tp_index_load_fields(index, bs.field_descriptors);
 
 		/* Initialize callback state */
-		bs.build_ctx	   = build_ctx;
-		bs.index_state	   = index_state;
-		bs.index		   = index;
-		bs.text_config_oid = text_config_oid;
-		bs.is_text_array   = is_text_array;
-		bs.per_doc_ctx	   = AllocSetContextCreate(
+		bs.build_ctx   = build_ctx;
+		bs.index_state = index_state;
+		bs.index	   = index;
+		bs.field_count = indexInfo->ii_NumIndexAttrs;
+		bs.per_doc_ctx = AllocSetContextCreate(
 				CurrentMemoryContext,
 				"build per-doc temp",
 				ALLOCSET_DEFAULT_SIZES);
@@ -1890,27 +1912,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 			}
 		}
 
-		/* Update metapage with corpus statistics */
-		{
-			Buffer			  metabuf;
-			GenericXLogState *state;
-			Page			  metapage;
-			TpIndexMetaPage	  metap;
-
-			metabuf = ReadBuffer(index, TP_METAPAGE_BLKNO);
-			LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
-
-			state	 = GenericXLogStart(index);
-			metapage = GenericXLogRegisterBuffer(state, metabuf, 0);
-			metap	 = (TpIndexMetaPage)PageGetContents(metapage);
-
-			metap->total_docs = total_docs;
-			metap->total_len  = total_len;
-
-			GenericXLogFinish(state);
-			UnlockReleaseBuffer(metabuf);
-		}
-
 		/* Create index build result */
 		result = (IndexBuildResult *)palloc(sizeof(IndexBuildResult));
 		result->heap_tuples	 = reltuples;
@@ -1945,50 +1946,16 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 void
 tp_buildempty(Relation index)
 {
-	TpOptions	   *options;
 	Buffer			metabuf;
 	Page			metapage;
 	TpIndexMetaPage metap;
 	char		   *text_config_name = NULL;
-	Oid				text_config_oid	 = InvalidOid;
+	double			k1;
+	double			b;
 
-	/* Extract options from index */
-	options = (TpOptions *)index->rd_options;
-	if (options)
-	{
-		if (options->text_config_offset > 0)
-		{
-			text_config_name = pstrdup(
-					(char *)options + options->text_config_offset);
-			{
-				List *names =
-						stringToQualifiedNameList(text_config_name, NULL);
-
-				text_config_oid = get_ts_config_oid(names, false);
-				list_free(names);
-			}
-		}
-		else
-		{
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("text_config parameter is required for bm25 "
-							"indexes"),
-					 errhint("Specify text_config when creating the index: "
-							 "CREATE INDEX ... USING "
-							 "bm25(column) WITH (text_config='english')")));
-		}
-	}
-	else
-	{
-		/* No options provided - require text_config */
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("text_config parameter is required for bm25 indexes"),
-				 errhint("Specify text_config when creating the index: "
-						 "CREATE INDEX ... USING "
-						 "bm25(column) WITH (text_config='english')")));
-	}
+	tp_build_extract_options(index, &text_config_name, &k1, &b);
+	if (text_config_name != NULL)
+		pfree(text_config_name);
 
 	/* Create and initialize the metapage */
 	metabuf = ReadBufferExtended(index, INIT_FORKNUM, P_NEW, RBM_NORMAL, NULL);
@@ -2002,12 +1969,12 @@ tp_buildempty(Relation index)
 		metapage = GenericXLogRegisterBuffer(
 				state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-		tp_init_metapage(metapage, text_config_oid);
+		tp_init_metapage(index, metapage);
 
 		/* Set additional parameters after init */
 		metap	  = (TpIndexMetaPage)PageGetContents(metapage);
-		metap->k1 = TP_DEFAULT_K1;
-		metap->b  = TP_DEFAULT_B;
+		metap->k1 = k1;
+		metap->b  = b;
 
 		GenericXLogFinish(state);
 	}
@@ -2035,73 +2002,62 @@ tp_insert(
 		bool			 indexUnchanged,
 		IndexInfo		*indexInfo)
 {
-	text			  *document_text;
-	Datum			   vector_datum;
-	TpVector		  *tpvec;
-	TpVectorEntry	  *vector_entry;
-	int32			  *frequencies = NULL;
-	int				   term_count;
-	int				   doc_length = 0;
-	int				   i;
+	TpAnalyzedField	   fields[INDEX_MAX_KEYS];
+	TpFieldDescriptor  descriptors[INDEX_MAX_KEYS];
+	TpIndexMetaPage	   metap;
 	TpLocalIndexState *index_state;
-	char			 **terms = NULL;
+	TpVector		  *legacy_vector = NULL;
+	MemoryContext	   per_doc_ctx;
+	MemoryContext	   oldctx;
+	uint16			   field_count;
 
 	(void)checkUnique;	  /* unused */
 	(void)indexUnchanged; /* unused */
-	(void)heapRel;		  /* unused */
-	(void)indexInfo;	  /* unused */
+	(void)heapRel;
 
-	/* Skip NULL documents */
-	if (isnull[0])
+	field_count = indexInfo->ii_NumIndexAttrs;
+	if (field_count == 0 || field_count > INDEX_MAX_KEYS)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid bm25 index field count %u", field_count)));
+
+	/* Catalog analyzer changes take effect only when REINDEX rebuilds it. */
+	metap = tp_get_metapage(index);
+	if (field_count != metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("bm25 index field count does not match metapage")));
+	memcpy(descriptors, metap->fields, sizeof(descriptors));
+	pfree(metap);
+
+	/* Preserve the legacy single-field NULL behavior and record format. */
+	if (field_count == 1 && isnull[0])
 		return true;
 
 	/* --- Phase 1: Tokenize (no lock held) --- */
-	if (tp_index_key_is_text_array(index))
-		document_text = tp_flatten_text_array(values[0]);
-	else
-		document_text = DatumGetTextPP(values[0]);
+	per_doc_ctx = AllocSetContextCreate(
+			CurrentMemoryContext,
+			"pg_textsearch insert fields",
+			ALLOCSET_DEFAULT_SIZES);
+	oldctx = MemoryContextSwitchTo(per_doc_ctx);
+	tp_analyze_fields(descriptors, field_count, values, isnull, fields);
+	MemoryContextSwitchTo(oldctx);
+
+	if (field_count == 1)
 	{
 		char *index_name;
 		char *schema_name;
-		Oid	  namespace_oid = RelationGetNamespace(index);
 
-		schema_name = get_namespace_name(namespace_oid);
+		schema_name = get_namespace_name(RelationGetNamespace(index));
 		index_name	= quote_qualified_identifier(
 				 schema_name, RelationGetRelationName(index));
-
-		vector_datum = DirectFunctionCall2(
-				to_tpvector,
-				PointerGetDatum(document_text),
-				CStringGetTextDatum(index_name));
-
+		legacy_vector = create_tpvector_from_strings(
+				index_name,
+				(int)fields[0].term_count,
+				(const char **)fields[0].terms,
+				fields[0].frequencies);
 		pfree(index_name);
 		pfree(schema_name);
-	}
-	tpvec = (TpVector *)DatumGetPointer(vector_datum);
-
-	/* Extract terms and frequencies */
-	term_count = tpvec->entry_count;
-	if (term_count > 0)
-	{
-		terms		= palloc(term_count * sizeof(char *));
-		frequencies = palloc(term_count * sizeof(int32));
-
-		vector_entry = TPVECTOR_ENTRIES_PTR(tpvec);
-		for (i = 0; i < term_count; i++)
-		{
-			TpVectorEntryView v;
-			char			 *lexeme;
-
-			vector_entry = tpvector_entry_decode_advance(vector_entry, &v);
-
-			lexeme = palloc(v.lexeme_len + 1);
-			memcpy(lexeme, v.lexeme, v.lexeme_len);
-			lexeme[v.lexeme_len] = '\0';
-
-			terms[i]	   = lexeme;
-			frequencies[i] = (int32)v.frequency;
-			doc_length += v.frequency;
-		}
 	}
 
 	/* --- Phase 2: Shared-memory + chain-page work (under lock) --- */
@@ -2125,14 +2081,18 @@ tp_insert(
 			elog(WARNING, "Invalid TID in tp_insert, skipping");
 		else
 		{
-			tp_add_document_terms(
-					index_state,
-					index,
-					ht_ctid,
-					(const char *)tpvec,
-					(uint32)VARSIZE(tpvec),
-					term_count,
-					doc_length);
+			if (field_count == 1)
+				tp_add_document_terms(
+						index_state,
+						index,
+						ht_ctid,
+						(const char *)legacy_vector,
+						(uint32)VARSIZE(legacy_vector),
+						(int)fields[0].term_count,
+						(int32)fields[0].token_count);
+			else
+				tp_add_document_fields(
+						index_state, index, ht_ctid, fields, field_count);
 		}
 
 		/* Release lock before spill check */
@@ -2158,14 +2118,9 @@ tp_insert(
 		 */
 	}
 
-	/* Free the terms array and individual lexemes */
-	if (terms)
-	{
-		for (i = 0; i < term_count; i++)
-			pfree(terms[i]);
-		pfree(terms);
-		pfree(frequencies);
-	}
+	MemoryContextDelete(per_doc_ctx);
+	if (legacy_vector != NULL)
+		pfree(legacy_vector);
 
 	return true;
 }

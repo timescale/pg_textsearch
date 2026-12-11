@@ -98,11 +98,11 @@ FROM multi_index_test
 WHERE category_id = 1
 ORDER BY score
 LIMIT 10;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_idx_french on multi_index_test
-         Order By: (content <@> 'content_idx_french:ressources'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.content_idx_french:ressources'::bm25query)
          Filter: (category_id = 1)
 (4 rows)
 
@@ -116,11 +116,11 @@ ORDER BY score
 LIMIT 3;
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_prepared('ressource', 'content_idx_french');
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_idx_french on multi_index_test
-         Order By: (content <@> 'content_idx_french:ressource'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.content_idx_french:ressource'::bm25query)
 (3 rows)
 
 EXECUTE explicit_prepared('ressource', 'content_idx_french');
@@ -133,11 +133,11 @@ EXECUTE explicit_prepared('ressource', 'content_idx_french');
 
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_prepared('ressource', 'content_idx_simple');
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_idx_simple on multi_index_test
-         Order By: (content <@> 'content_idx_simple:ressource'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.content_idx_simple:ressource'::bm25query)
 (3 rows)
 
 EXECUTE explicit_prepared('ressource', 'content_idx_simple');
@@ -202,11 +202,11 @@ ORDER BY score
 LIMIT 3;
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_expression('ressource', 'content_lower_french');
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_lower_french on multi_index_test
-         Order By: (lower(content) <@> 'content_lower_french:ressource'::bm25query)
+         Order By: (lower(content) <@> 'pg_textsearch.query.v2:public.content_lower_french:ressource'::bm25query)
 (3 rows)
 
 EXECUTE explicit_expression('ressource', 'content_lower_french');
@@ -219,11 +219,11 @@ EXECUTE explicit_expression('ressource', 'content_lower_french');
 
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_expression('ressource', 'content_lower_simple');
-                                     QUERY PLAN                                     
-------------------------------------------------------------------------------------
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_lower_simple on multi_index_test
-         Order By: (lower(content) <@> 'content_lower_simple:ressource'::bm25query)
+         Order By: (lower(content) <@> 'pg_textsearch.query.v2:public.content_lower_simple:ressource'::bm25query)
 (3 rows)
 
 EXECUTE explicit_expression('ressource', 'content_lower_simple');
@@ -261,11 +261,11 @@ FROM multi_index_test
 WHERE category_id = 1
 ORDER BY score
 LIMIT 10;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using content_idx_french on multi_index_test
-         Order By: (content <@> 'content_idx_french:ressources'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.content_idx_french:ressources'::bm25query)
          Filter: (category_id = 1)
 (4 rows)
 
@@ -303,17 +303,17 @@ SELECT count(*) FROM (
 ) matches;
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_partition('request', 'multi_part_english');
-                                                    QUERY PLAN                                                    
-------------------------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
                      Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
-                           Order By: (content <@> 'multi_part_english:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_english:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2
-                           Order By: (content <@> 'multi_part_english:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_english:request'::bm25query)
 (9 rows)
 
 EXECUTE explicit_partition('request', 'multi_part_english');
@@ -324,17 +324,17 @@ EXECUTE explicit_partition('request', 'multi_part_english');
 
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_partition('request', 'multi_part_simple');
-                                                    QUERY PLAN                                                     
--------------------------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                       
+------------------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
                      Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx1 on multi_index_part_a multi_index_part_1
-                           Order By: (content <@> 'multi_part_simple:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_simple:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx1 on multi_index_part_b multi_index_part_2
-                           Order By: (content <@> 'multi_part_simple:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_simple:request'::bm25query)
 (9 rows)
 
 EXECUTE explicit_partition('request', 'multi_part_simple');
@@ -373,17 +373,17 @@ SELECT pg_stat_get_xact_numscans('pg_inherits_relid_seqno_index'::regclass)
     AS explicit_index_scans_before \gset
 EXPLAIN (COSTS OFF)
 EXECUTE explicit_partition('request', 'multi_part_english');
-                                                    QUERY PLAN                                                    
-------------------------------------------------------------------------------------------------------------------
+                                                       QUERY PLAN                                                        
+-------------------------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
                      Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
-                           Order By: (content <@> 'multi_part_english:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_english:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2
-                           Order By: (content <@> 'multi_part_english:request'::bm25query)
+                           Order By: (content <@> 'pg_textsearch.query.v2:public.multi_part_english:request'::bm25query)
 (9 rows)
 
 SELECT pg_stat_get_xact_numscans('pg_inherits_relid_seqno_index'::regclass)
@@ -403,4 +403,194 @@ ERROR:  42809
 DEALLOCATE explicit_partition;
 RESET plan_cache_mode;
 DROP TABLE multi_index_part;
+-- A same-key sibling stands in for the named index only when it is scored
+-- alike.  On a cost tie the generic plan scans the newest index.
+CREATE TABLE sib(id int, title text);
+INSERT INTO sib VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (4, 'walking only');
+CREATE INDEX sib_en ON sib USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation sib_en
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+CREATE INDEX sib_simple ON sib USING bm25 (title)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation sib_simple
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=2.00
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE sib_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM sib ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using sib_simple on sib
+                     Order By: (title <@> $1)
+(7 rows)
+
+-- Before the fix, this returned only row 2, scored by sib_simple.
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+ERROR:  22023
+\set VERBOSITY default
+DROP INDEX sib_en;
+CREATE INDEX sib_en ON sib USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation sib_en
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_simple'));
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using sib_en on sib
+                     Order By: (title <@> $1)
+(7 rows)
+
+-- Before the fix, this returned rows 1-3, scored by sib_en.
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_simple'));
+ERROR:  22023
+\set VERBOSITY default
+-- An identical sibling serves the named index.
+DROP INDEX sib_simple;
+CREATE INDEX sib_en2 ON sib USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation sib_en2
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using sib_en2 on sib
+                     Order By: (title <@> $1)
+(7 rows)
+
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+ id |    s    
+----+---------
+  1 | -0.3370
+  2 | -0.3370
+  3 | -0.3370
+(3 rows)
+
+-- Before the fix, this returned sib_k1's scores; before 1.7.0, sib_en's.
+DROP INDEX sib_en2;
+CREATE INDEX sib_k1 ON sib USING bm25 (title)
+    WITH (text_config = 'english', k1 = 2.0);
+NOTICE:  BM25 index build started for relation sib_k1
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=2.00, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using sib_k1 on sib
+                     Order By: (title <@> $1)
+(7 rows)
+
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+ERROR:  22023
+\set VERBOSITY default
+DEALLOCATE sib_q;
+-- Before the fix, this returned pr_part's scores; before 1.7.0, pr_full's.
+CREATE TABLE pr(id int, title text);
+INSERT INTO pr SELECT id, title FROM sib;
+CREATE INDEX pr_full ON pr USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation pr_full
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+CREATE INDEX pr_part ON pr USING bm25 (title)
+    WITH (text_config = 'english') WHERE id < 3;
+NOTICE:  BM25 index build started for relation pr_part
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+PREPARE pr_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM pr WHERE id < 3 ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE pr_q(to_bm25query('run', 'pr_full'));
+                              QUERY PLAN                              
+----------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using pr_part on pr
+                     Order By: (title <@> $1)
+(7 rows)
+
+\set VERBOSITY sqlstate
+EXECUTE pr_q(to_bm25query('run', 'pr_full'));
+ERROR:  22023
+\set VERBOSITY default
+DEALLOCATE pr_q;
+RESET plan_cache_mode;
+-- An implicit ORDER BY keeps its index when SELECT names another.
+-- Before the fix, this scanned sw_s and returned only row 2.
+CREATE TABLE sw(id int, title text);
+INSERT INTO sw SELECT id, title FROM sib;
+CREATE INDEX sw_a ON sw USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation sw_a
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+CREATE INDEX sw_s ON sw USING bm25 (title) WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation sw_s
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=2.00
+SET client_min_messages = error;
+EXPLAIN (COSTS OFF)
+SELECT id, round((title <@> to_bm25query('run', 'sw_s'))::numeric, 4) AS s
+FROM sw ORDER BY title <@> 'run', id LIMIT 10;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((3)::internal)), id
+               Presorted Key: (bm25_get_current_score((3)::internal))
+               ->  Index Scan using sw_a on sw
+                     Order By: (title <@> 'pg_textsearch.query.v2:public.sw_a:run'::bm25query)
+(7 rows)
+
+SELECT id, round((title <@> to_bm25query('run', 'sw_s'))::numeric, 4) AS s
+FROM sw ORDER BY title <@> 'run', id LIMIT 10;
+ id |    s    
+----+---------
+  1 |  0.0000
+  2 | -1.2040
+  3 |  0.0000
+(3 rows)
+
+RESET client_min_messages;
+RESET enable_seqscan;
+DROP TABLE sw, pr, sib;
 DROP EXTENSION pg_textsearch CASCADE;

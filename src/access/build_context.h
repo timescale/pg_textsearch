@@ -23,6 +23,8 @@
 
 #include "memtable/arena.h"
 #include "memtable/expull.h"
+#include "segment/dictionary.h"
+#include "segment/docmap.h"
 #include "segment/segment.h"
 
 /*
@@ -32,9 +34,8 @@
  */
 typedef struct TpBuildTermEntry
 {
-	char	*term; /* Key: pointer to arena-stored null-terminated string */
-	uint32	 term_len;
-	TpExpull expull; /* Inline EXPULL posting list header */
+	TpTermKey key;	  /* Field-qualified term key */
+	TpExpull  expull; /* Inline EXPULL posting list header */
 } TpBuildTermEntry;
 
 /*
@@ -60,10 +61,13 @@ typedef struct TpBuildContext
 	/* Local hash table: term string -> TpBuildTermEntry */
 	HTAB *terms_ht;
 
+	uint16 field_count;
+
 	/* Flat arrays indexed by doc_id (sequential assignment) */
-	uint8			*fieldnorms; /* Encoded fieldnorm per doc */
-	ItemPointerData *ctids;		 /* Heap CTID per doc */
-	uint32			 num_docs;	 /* Documents in current batch */
+	uint8			*fieldnorms;  /* Field-major encoded norm matrix */
+	TpFieldStats	*field_stats; /* Per-field populated_docs/total_tokens */
+	ItemPointerData *ctids;		  /* Heap CTID per doc */
+	uint32			 num_docs;	  /* Documents in current batch */
 	uint32			 docs_capacity;
 	uint32			 num_terms;		 /* Vocabulary in current batch */
 	uint64			 posting_blocks; /* Serialized posting-block count */
@@ -81,11 +85,21 @@ typedef struct TpBuildContext
 	bool account_full_allocation;
 } TpBuildContext;
 
+typedef struct TpAnalyzedField
+{
+	TpFieldId field_id;
+	char	**terms;
+	int32	 *frequencies;
+	uint32	  term_count;
+	uint32	  token_count;
+} TpAnalyzedField;
+
 /*
  * Create a new build context.
  * budget: max tracked bytes before caller should flush (0 = no limit).
  */
-extern TpBuildContext *tp_build_context_create(Size budget);
+extern TpBuildContext *
+tp_build_context_create(Size budget, uint16 field_count);
 
 /*
  * Add a single document's terms to the build context.
@@ -100,12 +114,10 @@ extern TpBuildContext *tp_build_context_create(Size budget);
  * Returns the assigned doc_id.
  */
 extern uint32 tp_build_context_add_document(
-		TpBuildContext *ctx,
-		char		  **terms,
-		int32		   *frequencies,
-		int				term_count,
-		int32			doc_length,
-		ItemPointer		ctid);
+		TpBuildContext		  *ctx,
+		ItemPointer			   ctid,
+		const TpAnalyzedField *fields,
+		uint16				   field_count);
 
 /*
  * Check if the build context should be flushed (budget exceeded).
@@ -124,14 +136,13 @@ extern Size tp_build_context_minimum_budget(TpBuildContext *ctx);
  * Caller must pfree the returned array.
  *
  * The returned TpBuildTermInfo entries have:
- *   - term, term_len: from the hash table entry
+ *   - key: from the hash table entry
  *   - expull: pointer to the TpExpull in the hash table entry
  *   - doc_freq: number of distinct documents for the term
  */
 typedef struct TpBuildTermInfo
 {
-	char	 *term;
-	uint32	  term_len;
+	TpTermKey key;
 	TpExpull *expull;	/* Points into HTAB entry */
 	uint32	  doc_freq; /* Number of documents for this term */
 } TpBuildTermInfo;

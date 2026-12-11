@@ -328,6 +328,236 @@ SELECT 'SUMMARY' AS section,
        COUNT(*) AS total_documents
 FROM integrity_test;
 
+\set VERBOSITY terse
+CREATE FUNCTION bm25_test_segment_format(index_name text, case_name text)
+RETURNS text
+AS '$libdir/pg_textsearch', 'bm25_test_segment_format'
+LANGUAGE C STRICT;
+\set VERBOSITY default
+
+\a
+\t
+
+SELECT bm25_test_segment_format('legacy_dense_idx', 'legacy_v3_v5_normalization');
+
+\a
+\t
+
+DROP FUNCTION bm25_test_segment_format(text, text);
+
+\set VERBOSITY terse
+CREATE FUNCTION bm25_test_compaction(case_name text)
+RETURNS text
+AS '$libdir/pg_textsearch', 'bm25_test_compaction'
+LANGUAGE C STRICT;
+\set VERBOSITY default
+
+\a
+\t
+
+SELECT bm25_test_compaction('legacy_v3_v5_string_overhead');
+
+\a
+\t
+
+DROP FUNCTION bm25_test_compaction(text);
+
+--------------------------------------------------------------------------------
+-- Test 5: Legacy dense v9 normalization
+--------------------------------------------------------------------------------
+
+CREATE TABLE legacy_dense_docs (
+    id SERIAL PRIMARY KEY,
+    content TEXT
+);
+
+INSERT INTO legacy_dense_docs (content)
+VALUES ('alpha beta beta');
+
+CREATE INDEX legacy_dense_idx ON legacy_dense_docs USING bm25(content)
+  WITH (text_config='english');
+
+\a
+\t
+
+SELECT bm25_test_force_legacy_dense_v9('legacy_dense_idx') AS forced_version;
+
+SELECT * FROM bm25_test_metapage_fields('legacy_dense_idx');
+
+-- Diagnostics report the normalized synthetic field zero and say which
+-- statistics mode produced it, instead of claiming a configured field.
+SELECT bm25_summarize_index('legacy_dense_idx') ~
+           'statistics: legacy_dense \(synthetic field 0\)'
+       AS legacy_dense_mode_labeled;
+
+SELECT bm25_summarize_index('legacy_dense_idx') ~
+           'field 0: type=text analyzer=english populated_docs=1 total_tokens=3'
+       AS legacy_dense_field_zero_mirrors_scalars;
+
+INSERT INTO legacy_dense_docs (content)
+VALUES ('gamma delta');
+
+SELECT * FROM bm25_test_metapage_fields('legacy_dense_idx');
+
+-- A v9 page resolves its analyzer from the persisted OID, so renaming the
+-- configuration the reloption names does not break reads or writes.
+CREATE TEXT SEARCH CONFIGURATION legacy_dense_cfg (COPY = english);
+CREATE TABLE legacy_rename_docs (id int, content text);
+INSERT INTO legacy_rename_docs VALUES (1, 'running dogs');
+CREATE INDEX legacy_rename_idx ON legacy_rename_docs USING bm25(content)
+  WITH (text_config='public.legacy_dense_cfg');
+SELECT bm25_test_force_legacy_dense_v9('legacy_rename_idx') AS forced_version;
+ALTER TEXT SEARCH CONFIGURATION legacy_dense_cfg RENAME TO legacy_dense_cfg2;
+INSERT INTO legacy_rename_docs VALUES (2, 'running cats');
+SELECT 'renamed-v9 ' || string_agg(id::text, ',' ORDER BY id)
+FROM (SELECT id FROM legacy_rename_docs
+      ORDER BY content <@> to_bm25query('run', 'legacy_rename_idx')
+      LIMIT 5) s;
+DROP TABLE legacy_rename_docs;
+DROP TEXT SEARCH CONFIGURATION legacy_dense_cfg2;
+
+\a
+\t
+
+DROP TABLE legacy_dense_docs CASCADE;
+
+--------------------------------------------------------------------------------
+-- Test 6: v10 metapage field metadata fails closed
+--
+-- field_count indexes the fixed-size descriptor/statistics arrays on the
+-- metapage, and pd_lower is what GenericXLog replays, so a page whose
+-- used area stops short of the v10 struct has a truncated tail.  Both
+-- must be rejected by the read path instead of being walked.
+--------------------------------------------------------------------------------
+
+CREATE TABLE metapage_corrupt_docs (
+    id SERIAL PRIMARY KEY,
+    content TEXT
+);
+
+INSERT INTO metapage_corrupt_docs (content)
+VALUES ('alpha beta'), ('gamma delta');
+
+CREATE INDEX metapage_corrupt_idx
+ON metapage_corrupt_docs USING bm25(content)
+  WITH (text_config='english');
+
+\set VERBOSITY terse
+CREATE FUNCTION bm25_test_metapage_corruption(index_name text, case_name text)
+RETURNS text
+AS '$libdir/pg_textsearch', 'bm25_test_metapage_corruption'
+LANGUAGE C STRICT;
+\set VERBOSITY default
+
+\a
+\t
+
+-- Baseline reachability before any corruption is written.
+SELECT count(*) FROM (
+    SELECT id FROM metapage_corrupt_docs
+    ORDER BY content <@> to_bm25query('alpha', 'metapage_corrupt_idx')
+) t;
+
+SELECT bm25_test_metapage_corruption(
+    'metapage_corrupt_idx', 'field_count_zero');
+SELECT bm25_test_metapage_corruption(
+    'metapage_corrupt_idx', 'field_count_overflow');
+SELECT bm25_test_metapage_corruption(
+    'metapage_corrupt_idx', 'truncated_fields');
+
+-- The fixture restores the page, so the index still answers queries
+-- exactly as it did above and keeps its field metadata.
+SELECT count(*) FROM (
+    SELECT id FROM metapage_corrupt_docs
+    ORDER BY content <@> to_bm25query('alpha', 'metapage_corrupt_idx')
+) t;
+
+SELECT field_id || '|' || populated_docs || '|' || total_tokens
+FROM bm25_test_metapage_fields('metapage_corrupt_idx');
+
+\a
+\t
+
+DROP FUNCTION bm25_test_metapage_corruption(text, text);
+DROP TABLE metapage_corrupt_docs CASCADE;
+
+--------------------------------------------------------------------------------
+-- Test 7: legacy v9 normalization preserves scores, sign and ordering
+--
+-- A v9 metapage carries no field metadata; the read path synthesizes a
+-- field zero whose counters mirror the scalar corpus totals.  That
+-- normalization must not move any score an existing index already
+-- produced, must keep the operator's negated-BM25 convention (so
+-- PostgreSQL's ascending order is best-first), and must leave the index
+-- scan order untouched.
+--
+-- The standalone (sequential-scan) operator is a deliberate test target
+-- here, per the documented exception: it is the code path the field
+-- zero statistics feed.
+--------------------------------------------------------------------------------
+
+CREATE TABLE legacy_score_docs (id integer PRIMARY KEY, content text);
+
+INSERT INTO legacy_score_docs VALUES
+    (1, 'alpha beta gamma'),
+    (2, 'alpha alpha delta'),
+    (3, 'beta gamma delta epsilon'),
+    (4, 'alpha beta');
+
+CREATE INDEX legacy_score_idx ON legacy_score_docs USING bm25(content)
+  WITH (text_config='english');
+
+CREATE TEMP TABLE legacy_score_before AS
+SELECT id,
+       content <@> to_bm25query('alpha beta', 'legacy_score_idx') AS score
+FROM legacy_score_docs;
+
+CREATE TEMP TABLE legacy_order_before AS
+SELECT id,
+       row_number() OVER (
+           ORDER BY content <@> to_bm25query('alpha beta',
+                                             'legacy_score_idx')) AS rnk
+FROM legacy_score_docs;
+
+\a
+\t
+
+SELECT bm25_test_force_legacy_dense_v9('legacy_score_idx') AS forced_version;
+
+-- Standalone scores are bit-identical after normalization.
+SELECT 'legacy-scores-unchanged ' || bool_and(b.score = a.score)::text
+FROM legacy_score_before b
+JOIN (SELECT id,
+             content <@> to_bm25query('alpha beta',
+                                      'legacy_score_idx') AS score
+      FROM legacy_score_docs) a USING (id);
+
+-- Matching documents keep a negative score, non-matching ones zero.
+SELECT 'legacy-scores-non-positive ' || bool_and(score <= 0)::text
+FROM legacy_score_before;
+
+SELECT 'legacy-scores-negative-for-matches ' ||
+       bool_and(score < 0)::text
+FROM legacy_score_before WHERE id IN (1, 2, 4);
+
+-- Index-scan order is unchanged too.
+SELECT 'legacy-order-before ' || string_agg(id::text, ',' ORDER BY rnk)
+FROM legacy_order_before;
+
+SELECT 'legacy-order-after ' || string_agg(id::text, ',' ORDER BY rnk)
+FROM (SELECT id,
+             row_number() OVER (
+                 ORDER BY content <@> to_bm25query(
+                     'alpha beta', 'legacy_score_idx')) AS rnk
+      FROM legacy_score_docs) s;
+
+\a
+\t
+
+DROP TABLE legacy_score_before;
+DROP TABLE legacy_order_before;
+DROP TABLE legacy_score_docs CASCADE;
+
 -- Cleanup
 DROP TABLE integrity_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;
