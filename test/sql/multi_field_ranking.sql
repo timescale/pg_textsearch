@@ -1929,6 +1929,12 @@ BEGIN
                                     i - 1), ', ' ORDER BY i), score)
     INTO q FROM generate_series(1, 40) i;
     EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
+    SELECT format('SELECT f40.s%s(SELECT 0::float8) f0(s), %s ORDER BY f40.s',
+                  score, string_agg(format('abs(f%s.s + f%s.s) f%s(s)',
+                                           i - 1, i - 1, i), ', '
+                                    ORDER BY i))
+    INTO q FROM generate_series(1, 40) i;
+    EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
 END $$;
 RESET statement_timeout;
 -- A sort key that is an expression of a score ranks by that score.

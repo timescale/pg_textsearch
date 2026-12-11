@@ -1908,18 +1908,19 @@ collect_nested_score(Node *node, void *arg)
 }
 
 /*
- * A column's lexical query stack is fixed, so following it again in the same
- * mode collects nothing new; this also ends recursive self-references.
+ * A column's (or function's) lexical query stack is fixed, so following it
+ * again in the same mode collects nothing new; this also ends recursive
+ * self-references.
  */
 static bool
-column_followed(PartitionScoreContext *context, TargetEntry *tle)
+column_followed(PartitionScoreContext *context, void *column)
 {
 	List **followed = &context->followed[context->reject_field_input]
 										[context->rows_preserved];
 
-	if (list_member_ptr(*followed, tle))
+	if (list_member_ptr(*followed, column))
 		return true;
-	*followed = lappend(*followed, tle);
+	*followed = lappend(*followed, column);
 	return false;
 }
 
@@ -2126,7 +2127,9 @@ collect_ordering_score(
 
 			if (attno <= rtfunc->funccolcount)
 			{
-				collect_ordering_score(rtfunc->funcexpr, query_stack, context);
+				if (!column_followed(context, rtfunc))
+					collect_ordering_score(
+							rtfunc->funcexpr, query_stack, context);
 				break;
 			}
 			attno -= rtfunc->funccolcount;
@@ -2137,7 +2140,9 @@ collect_ordering_score(
 	else if (rte->rtekind == RTE_TABLEFUNC)
 	{
 		context->reject_field_input = true;
-		collect_ordering_score((Node *)rte->tablefunc, query_stack, context);
+		if (!column_followed(context, rte->tablefunc))
+			collect_ordering_score(
+					(Node *)rte->tablefunc, query_stack, context);
 		context->reject_field_input = reject;
 		return;
 	}
