@@ -365,6 +365,18 @@ patterns above denote families, not literal runnable targets.
 
 ## Findings and verdict
 
+Before choosing the verdict, critique each draft finding in place:
+
+- Recheck exact evidence against the reviewed base/head, including whether
+  the change introduces the failure or leaves a requirement unmet.
+- Seek counter-evidence, intended behavior, and alternative explanations.
+- State triggering conditions and assumptions; distinguish observed results,
+  source inference, and unverified runtime claims.
+- Recalibrate severity and actionability against concrete impact. Separate
+  optional test-coverage suggestions from production defects.
+- Retain supported findings, qualify unresolved claims as open questions,
+  or withdraw unsupported findings. Do not delegate or create artifacts.
+
 Return these four sections:
 
 1. **Verdict:** `PASS`, `CHANGES REQUESTED`, or `BLOCKED`.
