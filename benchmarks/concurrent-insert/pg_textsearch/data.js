@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796887422045,
+  "lastUpdate": 1796973885716,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (pg_textsearch)": [
@@ -15566,6 +15566,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "pg_textsearch INSERT latency (c=8)",
             "value": 0.669,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "e3ca20b3d40ad0319f506c1998966b8dfcfcbf01",
+          "message": "Reject direct SQL reads from the BM25 score stub (#647)\n\nThe legacy zero-argument score stub is SQL-callable but can expose a\nscore before heap visibility and RLS filtering. Reject direct\nzero-argument calls while retaining planner-injected score reuse,\nincluding the binary-only upgrade fallback.\n\nAdds an RLS regression and updates tests to assert through score\nexpressions.",
+          "timestamp": "2026-12-04T22:49:39Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/e3ca20b3d40ad0319f506c1998966b8dfcfcbf01"
+        },
+        "date": 1796973813229,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "pg_textsearch INSERT TPS (c=1)",
+            "value": 2472.984138,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=1)",
+            "value": 0.404,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=2)",
+            "value": 4343.845317,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=2)",
+            "value": 0.46,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=4)",
+            "value": 6438.210748,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=4)",
+            "value": 0.621,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=8)",
+            "value": 9505.304872,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=8)",
+            "value": 0.842,
             "unit": "ms"
           }
         ]
