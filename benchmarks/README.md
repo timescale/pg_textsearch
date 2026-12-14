@@ -5,8 +5,9 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 ## Quick Start
 
 ```bash
-# Run Cranfield benchmark (quick validation, ~1400 docs)
-./runner/run_benchmark.sh cranfield
+# From benchmarks/, against an existing disposable database with the
+# installed extension preloaded. WARNING: drops Cranfield benchmark tables.
+PGHOST=localhost PGPORT=5433 PGDATABASE=pgts_bench bash run_cranfield.sh
 
 # Run MS MARCO benchmark (8.8M passages) - requires download
 ./runner/run_benchmark.sh msmarco --download --load --query
@@ -14,7 +15,7 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 # Run Wikipedia benchmark
 ./runner/run_benchmark.sh wikipedia --download --load --query
 
-# Run all benchmarks
+# Run download-backed suites (run Cranfield separately as above)
 ./runner/run_benchmark.sh all
 
 # Measure the filtered-seed top-K optimization (synthetic, no download)
@@ -22,6 +23,64 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 
 # Measure index-build memory (synthetic, Linux, no download)
 python3 run_build_memory.py
+```
+
+## Comparing a PR against its base
+
+The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
+It builds two reviewed, full upstream commit SHAs on the same disposable
+Ubuntu runner using PostgreSQL 17. It does not publish to Pages or comment
+on PRs. The existing `baseline` suite is PostgreSQL GIN, not an earlier
+pg_textsearch revision.
+
+Review both exact commits before dispatching: the runner builds their code
+and executes their installation scripts. Only commits reachable from fetched
+upstream branches are accepted; fork-only PR heads are not supported. The
+comparison job has read-only repository permissions and no persisted checkout
+credentials. Never add write tokens or secrets to it.
+
+```bash
+# Get exact upstream PR revisions, then review them.
+gh pr view <PR-number> --repo timescale/pg_textsearch \
+  --json baseRefOid,headRefOid
+
+# Substitute the reviewed full 40-character SHAs. --ref selects the harness.
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+```
+
+Open the run's **Summary** for the median milliseconds/query and percentage
+change (positive means slower). Download the `cranfield-comparison-*`
+artifact for all three samples per arm, query correctness results, corpus
+and harness checksums, effective settings, binary identities and build/server
+logs. Invalid or interrupted runs do not produce a successful comparison;
+available diagnostics are uploaded even on failure. No comparison results
+are written to the historical dashboard.
+
+Both arms load the same checked-in 1,400-document corpus and execute all 225
+actual query IDs, including noncontiguous IDs. Before timing, each query
+must use the BM25 index and match standalone scoring: top-10 score parity,
+result cardinality, and returned document/score association. Ties can return
+different document IDs. The final comparison also checks base/head standalone
+score parity; intentional ranking changes invalidate this performance-only
+comparison rather than silently accepting changed semantics.
+
+This is **report-only**, not a merge gate or a full-scale performance claim.
+JIT is disabled for this small corpus. Each arm has one serial index build,
+one full-query warmup after correctness
+checks, and three warm sequential query passes. Base always runs first.
+The metric includes server-side query-loop overhead, not client/network
+latency. Runner/cache/order noise is not calibrated; repeated passes are
+not independent builds. There is no invented regression threshold.
+The manual compression/profile/scaling switches do not alter this fixed
+protocol. Full nightly suites remain available separately.
+
+Run the lightweight parser/comparison checks locally (Bash, Python 3 and
+`bc` required), from the repository root:
+
+```bash
+python3 -m unittest discover -s benchmarks/runner -v
 ```
 
 ## Datasets
@@ -69,7 +128,7 @@ The main runner script is `runner/run_benchmark.sh`:
 # Datasets:
 #   msmarco     - MS MARCO Passage Ranking (8.8M passages)
 #   wikipedia   - Wikipedia articles
-#   cranfield   - Cranfield collection (1,400 docs)
+# For Cranfield use bash run_cranfield.sh, not this unified runner.
 #   all         - Run all benchmarks
 
 # Options:

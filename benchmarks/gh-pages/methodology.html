@@ -125,19 +125,35 @@
         <h3>GitHub Actions Runner</h3>
         <table>
             <tr><th>Component</th><th>Specification</th></tr>
-            <tr><td>Platform</td><td>Ubuntu 24.04 (ubuntu-latest)</td></tr>
-            <tr><td>CPU</td><td>2-core AMD EPYC (GitHub-hosted)</td></tr>
-            <tr><td>Memory</td><td>7 GB RAM</td></tr>
-            <tr><td>Storage</td><td>~30 GB available after cleanup</td></tr>
+            <tr><td>Platform</td><td>GitHub-hosted ubuntu-latest (nightly)</td></tr>
+            <tr><td>CPU, memory, storage</td><td>Runner-dependent; not fixed hardware</td></tr>
             <tr><td>Postgres</td><td>PostgreSQL 17</td></tr>
         </table>
 
         <h3>Postgres Configuration</h3>
-        <pre><code>shared_buffers = 4GB
-maintenance_work_mem = 1GB
-work_mem = 256MB
-effective_cache_size = 6GB
+        <p>Full nightly suite settings (other suites may differ):</p>
+        <pre><code>shared_buffers = 1GB
+maintenance_work_mem = 512MB
+work_mem = 64MB
+effective_cache_size = 4GB
 random_page_cost = 1.1</code></pre>
+        <p>Nightly segment compression is enabled. Manual full/insert runs
+            honor the compression input.</p>
+
+        <h2>Same-Run Revision Comparison</h2>
+        <p>The manual <code>compare</code> suite compares two reviewed upstream
+            revisions using the checked-in Cranfield corpus on one Ubuntu 24.04
+            runner. It checks index/standalone scoring before timing and
+            base/head score parity before reporting. Each arm has one build,
+            a full-query warmup and three warm sequential passes. The report
+            includes raw samples, effective settings, checksums and logs.</p>
+        <p>This separate, read-only suite reports median milliseconds/query in
+            the Actions summary and artifact, not this historical dashboard.
+            It is report-only: base runs first, hardware/cache/order variance
+            is not calibrated, and repetitions are not independent builds.
+            See the
+            <a href="https://github.com/timescale/pg_textsearch/blob/main/benchmarks/README.md#comparing-a-pr-against-its-base">comparison instructions</a>.
+        </p>
 
         <h2>Metrics Collected</h2>
 
@@ -211,7 +227,8 @@ random_page_cost = 1.1</code></pre>
             to provide context for our performance numbers. Both extensions:
         </p>
         <ul>
-            <li>Run on the same GitHub Actions runner</li>
+            <li>Run in separate jobs on the same GitHub-hosted runner class,
+                not necessarily the same physical host</li>
             <li>Use identical Postgres configuration</li>
             <li>Process the same dataset and queries</li>
             <li>Use their default configurations</li>
@@ -236,7 +253,8 @@ psql -f load.sql
 
         <h2>Limitations</h2>
         <ul>
-            <li>GitHub Actions runners have variable performance; expect ~10% variance</li>
+            <li>GitHub Actions runners have variable performance; no measured
+                noise bound or statistical significance is claimed</li>
             <li>Single-threaded query execution (no concurrent load testing)</li>
             <li>Cold start not measured (cache warmup before timing)</li>
             <li>Network latency not included (local socket connection)</li>
