@@ -26,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       dataset:
-        description: 'Dataset to benchmark (compare: all means quick Cranfield)'
+        description: 'Dataset (compare all: Cranfield + 10K MS MARCO + 10K Wikipedia)'
         required: true
         default: 'all'
         type: choice
@@ -36,7 +36,7 @@ on:
           - wikipedia
           - all
       wikipedia_size:
-        description: 'Wikipedia size; compare also uses this for MS MARCO size'
+        description: 'Wikipedia size; compare: individual MS MARCO/Wikipedia only, all uses 10K'
         required: false
         default: '100K'
         type: choice
@@ -105,10 +105,44 @@ jobs:
         bash -n benchmarks/runner/extract_metrics.sh
         python3 -m unittest discover -s benchmarks/runner -v
 
-  compare:
+  plan-comparison:
     if: github.event_name == 'workflow_dispatch' && inputs.benchmark_suite == 'compare' && github.repository == 'timescale/pg_textsearch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Select bounded comparison workloads
+      id: plan
+      env:
+        COMPARE_DATASET: ${{ inputs.dataset }}
+        COMPARE_SIZE: ${{ inputs.wikipedia_size }}
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json
+        import os
+        import sys
+        sys.path.insert(0, "benchmarks/runner")
+        from compare_cranfield import comparison_matrix
+        matrix = comparison_matrix(
+            os.environ["COMPARE_DATASET"], os.environ["COMPARE_SIZE"])
+        print("matrix=" + json.dumps(matrix))
+        PY
+
+  compare:
+    needs: plan-comparison
+    if: needs.plan-comparison.result == 'success'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.plan-comparison.outputs.matrix) }}
+    name: compare (${{ matrix.dataset }})
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (inputs.dataset == 'msmarco' || inputs.dataset == 'wikipedia') && 330 || 30 }}
+    timeout-minutes: ${{ inputs.dataset != 'all' && matrix.dataset != 'cranfield' && 330 || 30 }}
     permissions:
       contents: read
     steps:
@@ -125,25 +159,25 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y postgresql-17 postgresql-server-dev-17 build-essential
     - uses: actions/setup-python@v5
-      if: inputs.dataset == 'wikipedia'
+      if: matrix.dataset == 'wikipedia'
       with:
         python-version: '3.10'
     - name: Compare reviewed upstream commits
-      timeout-minutes: ${{ (inputs.dataset == 'msmarco' || inputs.dataset == 'wikipedia') && 300 || 25 }}
+      timeout-minutes: ${{ inputs.dataset != 'all' && matrix.dataset != 'cranfield' && 300 || 25 }}
       env:
         BASE_SHA: ${{ inputs.compare_base }}
         HEAD_SHA: ${{ inputs.compare_head }}
-        COMPARE_DATASET: ${{ inputs.dataset }}
-        COMPARE_SIZE: ${{ inputs.wikipedia_size }}
+        COMPARE_DATASET: ${{ matrix.dataset }}
+        COMPARE_SIZE: ${{ matrix.size }}
       run: |
         export PATH="/usr/lib/postgresql/17/bin:$PATH"
         python3 benchmarks/runner/compare_cranfield.py "$BASE_SHA" "$HEAD_SHA" \
-          --dataset "${COMPARE_DATASET:-cranfield}" --size "${COMPARE_SIZE:-100K}"
+          --dataset "$COMPARE_DATASET" --size "$COMPARE_SIZE"
     - name: Upload comparison and diagnostics
       if: always()
       uses: actions/upload-artifact@v4
       with:
-        name: revision-comparison-${{ github.run_id }}-${{ github.run_attempt }}
+        name: revision-comparison-${{ matrix.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
         path: comparison-results/
         if-no-files-found: warn
         retention-days: 90

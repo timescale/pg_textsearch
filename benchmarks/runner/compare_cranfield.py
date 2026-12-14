@@ -22,8 +22,16 @@ REPO = HERE.parent.parent
 CRANFIELD = HERE.parent / "sql" / "cranfield"
 
 
+def comparison_matrix(dataset="all", size="100K"):
+    if dataset == "all":
+        return {"include": [{"dataset": name, "size": "10K"}
+                            for name in ("cranfield", "msmarco", "wikipedia")]}
+    comparison_target(dataset, size)
+    return {"include": [{"dataset": dataset, "size": size}]}
+
+
 def comparison_target(dataset, size):
-    if dataset in ("all", "cranfield"):
+    if dataset == "cranfield":
         return "cranfield", 1400
     sizes = {"10K": 10000, "100K": 100000}
     if dataset == "msmarco":
@@ -358,8 +366,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base_sha")
     parser.add_argument("head_sha")
-    parser.add_argument("--dataset", choices=("all", "cranfield", "msmarco",
-                                             "wikipedia"), default="cranfield")
+    parser.add_argument("--dataset", choices=("cranfield", "msmarco",
+                                             "wikipedia"), required=True)
     parser.add_argument("--size", choices=("10K", "100K", "1M", "full"),
                         default="100K")
     parser.add_argument("--output", type=Path, default=REPO / "comparison-results")

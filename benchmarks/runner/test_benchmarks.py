@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from compare_cranfield import (
-    compare, comparison_target, prepare_data, require_disk, validate_rankings,
+    compare, comparison_matrix, comparison_target, prepare_data, require_disk,
+    validate_rankings,
 )
 
 RUNNER = Path(__file__).resolve().parent
@@ -59,8 +60,28 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
-    def test_explicit_larger_sizes_and_quick_default(self):
-        self.assertEqual(comparison_target("all", "100K"), ("cranfield", 1400))
+    def test_default_matrix_is_three_independent_bounded_workloads(self):
+        expected = {"include": [
+            {"dataset": "cranfield", "size": "10K"},
+            {"dataset": "msmarco", "size": "10K"},
+            {"dataset": "wikipedia", "size": "10K"},
+        ]}
+        self.assertEqual(comparison_matrix(), expected)
+        self.assertEqual(comparison_matrix("all", "full"), expected)
+        self.assertEqual(
+            comparison_matrix("msmarco", "full"),
+            {"include": [{"dataset": "msmarco", "size": "full"}]},
+        )
+        self.assertEqual(
+            comparison_matrix("cranfield", "100K"),
+            {"include": [{"dataset": "cranfield", "size": "100K"}]},
+        )
+        with self.assertRaises(ValueError):
+            comparison_matrix("wikipedia", "1M")
+        with self.assertRaises(ValueError):
+            comparison_target("all", "100K")
+
+    def test_explicit_larger_sizes(self):
         self.assertEqual(comparison_target("msmarco", "full"),
                          ("msmarco", 8841823))
         self.assertEqual(comparison_target("wikipedia", "10K"),
@@ -126,7 +147,8 @@ class ComparisonTest(unittest.TestCase):
             output = Path(directory) / "results"
             result = subprocess.run(
                 [sys.executable, str(RUNNER / "compare_cranfield.py"),
-                 "not-a-sha", "not-a-sha", "--output", str(output)],
+                 "not-a-sha", "not-a-sha", "--dataset", "cranfield",
+                 "--output", str(output)],
                 env=dict(os.environ, GITHUB_ACTIONS="true",
                          RUNNER_ENVIRONMENT="github-hosted",
                          GITHUB_STEP_SUMMARY=str(Path(directory) / "summary")),

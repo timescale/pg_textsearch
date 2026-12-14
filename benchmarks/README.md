@@ -28,10 +28,12 @@ python3 run_build_memory.py
 ## Comparing a PR against its base
 
 The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
-It builds two reviewed, full upstream commit SHAs on the same disposable
-Ubuntu runner using PostgreSQL 17. It does not publish to Pages or comment
-on PRs. The existing `baseline` suite is PostgreSQL GIN, not an earlier
-pg_textsearch revision.
+By default it runs **all three workloads**: Cranfield (1,400 documents),
+MS MARCO (10,000 passages) and Simple Wikipedia (10,000 articles).
+Each dataset builds two reviewed, full upstream commit SHAs on its own
+disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages
+or comment on PRs. The existing `baseline` suite is PostgreSQL GIN, not an
+earlier pg_textsearch revision.
 
 Review both exact commits before dispatching: the runner builds their code
 and executes their installation scripts. Only commits reachable from fetched
@@ -49,7 +51,7 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
-# Optional longer runs; explicitly select both dataset and size.
+# Optional individual runs; explicitly select dataset and larger size.
 # The existing wikipedia_size input is reused for BOTH comparison datasets.
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
@@ -57,19 +59,38 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
+# Only the quickest workload
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=cranfield \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 ```
 
 Open the run's **Summary** for the median milliseconds/query and percentage
-change (positive means slower). Download the `revision-comparison-*`
-artifact for all three samples per arm, query correctness results, corpus
+change (positive means slower). Download each dataset's
+`revision-comparison-<dataset>-*` artifact for all three samples per arm,
+query correctness results, corpus
 and harness checksums, effective settings, binary identities and build/server
 logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
-With `dataset=all` (the unchanged workflow input default) or `cranfield`,
-comparison uses the checked-in 1,400-document corpus and all 225 actual
-query IDs. Each query must use the BM25 index and match a full-corpus
+`dataset=all` (the unchanged workflow input default) selects the fixed
+three-workload smoke matrix, **not full-size corpora**. It always uses `10K`
+for MS MARCO and Wikipedia, independently of `wikipedia_size`. Choose an
+individual dataset to request a larger size. Nightly and other suites keep
+their existing dataset/size defaults and behavior.
+
+The three matrix jobs may run in parallel, but each has a different hosted
+VM, checkout, installed extension and private cluster/socket directories.
+Within each job base and head run sequentially on that same VM, with
+isolated arm state. There is no cross-dataset shared installation or data
+cache. `fail-fast: false` lets the other datasets finish if one fails; each
+has its own summary, report and always-upload diagnostics. No combined
+latency average or cross-dataset performance verdict is produced.
+
+For Cranfield, comparison uses the checked-in 1,400-document corpus and all
+225 actual query IDs. Each query must use the BM25 index and match a full-corpus
 standalone oracle before timing: top-10 scores, cardinality and returned
 document/score association. Ties may return different document IDs.
 
@@ -112,8 +133,10 @@ it never falls back to Simple Wikipedia. There is no larger-runner routing.
 Each stopped arm's private cluster is deleted before loading the next arm.
 Both arms consume the exact same once-prepared corpus and query harness.
 
-Cranfield retains a 30-minute job limit. Larger jobs have a 300-minute
-comparison-step limit and 330-minute job limit; individual commands are
+Cranfield and every default-matrix job have a 25-minute comparison-step
+limit and 30-minute job limit. Explicit individual MS MARCO/Wikipedia jobs
+have a 300-minute comparison-step limit and 330-minute job limit;
+individual commands are
 capped at 75 minutes and the combined SQL preflight/warmup/timing statement
 at 60 minutes. Timeouts fail, never report partial samples as success.
 Logs/initial incomplete JSON survive step cancellation when artifact upload

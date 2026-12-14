@@ -142,8 +142,11 @@ random_page_cost = 1.1</code></pre>
 
         <h2>Same-Run Revision Comparison</h2>
         <p>The manual <code>compare</code> suite compares two reviewed upstream
-            revisions using Cranfield by default, or optional explicitly sized
-            MS MARCO/Wikipedia corpora, on one Ubuntu 24.04 runner.
+            revisions across all three workloads by default: Cranfield,
+            10,000 MS MARCO passages and 10,000 Simple Wikipedia articles.
+            Each dataset gets its own Ubuntu 24.04 runner; its base and head
+            run sequentially on that same runner with separate clusters.
+            Individual datasets and larger sizes remain optional.
             It checks index/standalone scoring before timing and
             base/head score parity before reporting. Each arm has one build,
             a full-query warmup and three warm sequential passes. The report
