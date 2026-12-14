@@ -121,6 +121,21 @@ can run; forced job cancellation or runner disk exhaustion can prevent
 uploads. Per-arm database bytes, load/index duration and remaining disk are
 retained for successful arms. Full-size runtime has not been calibrated.
 
+Representative end-to-end checks on PostgreSQL 17.12 (December 2026):
+
+| Dataset | Rows / prepared TSV bytes | Queries / returned rows per pass | Comparison job |
+|---|---|---|---|
+| [MS MARCO `10K`](https://github.com/timescale/pg_textsearch/actions/runs/49308022274) | 10,000 / 3,224,289 | 800 / 7,339 | 3m40s |
+| [Simple Wikipedia `10K`](https://github.com/timescale/pg_textsearch/actions/runs/49308032444) | 10,000 / 22,664,422 | 800 / 8,000 | 7m40s |
+
+Both arms completed all three passes and eight full-corpus oracle checks.
+MS MARCO's 52 empty-query results were retained. Preparation took 28.29s
+and 212.74s respectively; private database sizes were 16,586,419 and
+34,330,291 bytes per arm. The runners initially had about 90.1 and 93.2 GB
+free, far below the full-English admission budget. These checks verify the
+pipeline, not a speedup or a full-size capacity/runtime claim. `100K`,
+MS MARCO `1M`/`full` and full English Wikipedia were not exercised.
+
 This is **report-only**, not a merge gate or a full-scale performance claim.
 JIT is disabled in this fixed protocol. Each arm has one serial index build,
 one full-query warmup after correctness checks, and three warm sequential

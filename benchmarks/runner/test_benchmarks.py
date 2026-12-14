@@ -7,10 +7,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from compare_cranfield import (
-    compare, comparison_target, require_disk, validate_rankings,
+    compare, comparison_target, prepare_data, require_disk, validate_rankings,
 )
 
 RUNNER = Path(__file__).resolve().parent
@@ -67,6 +69,36 @@ class ComparisonTest(unittest.TestCase):
             comparison_target("wikipedia", "1M")
         with self.assertRaisesRegex(ValueError, "disk"):
             require_disk(Path.cwd(), 10**30)
+
+    def test_infeasible_full_wikipedia_does_not_download_or_sample(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              patch("compare_cranfield.shutil.disk_usage",
+                    return_value=SimpleNamespace(free=30 * 1024**3)),
+              patch("compare_cranfield.command") as run):
+            with self.assertRaisesRegex(ValueError, str(160 * 1024**3)):
+                prepare_data("wikipedia", "full", None, Path(directory))
+            run.assert_not_called()
+
+    def test_short_wikipedia_download_is_not_the_requested_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "runner").mkdir()
+            dataset = root / "datasets" / "wikipedia"
+            dataset.mkdir(parents=True)
+
+            def download(*args, **kwargs):
+                (dataset / "data").mkdir()
+                (dataset / "data" / "wikipedia.tsv").write_text(
+                    "1\tTitle\tFirst article\n2\tTitle\tSecond article\n"
+                )
+
+            with (patch("compare_cranfield.HERE", root / "runner"),
+                  patch("compare_cranfield.shutil.disk_usage",
+                        return_value=SimpleNamespace(free=200 * 1024**3)),
+                  patch("compare_cranfield.command", side_effect=download)):
+                with self.assertRaisesRegex(ValueError,
+                                            "Requested 10000.*prepared 2"):
+                    prepare_data("wikipedia", "10K", 10000, root)
 
     def test_large_protocol_allows_verified_empty_query_not_missing_query(self):
         base = arm()
