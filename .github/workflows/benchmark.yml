@@ -1854,7 +1854,7 @@ jobs:
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
         time psql -f 02-queries.sql 2>&1 | \
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
-        time psql -f insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f insert/size_report.sql 2>&1 | \
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
 
         echo "End: $(date)" | tee -a "$GITHUB_WORKSPACE/insert_results.txt"
@@ -1874,7 +1874,7 @@ jobs:
             tee -a insert_results.txt
         time psql -f benchmarks/datasets/msmarco/queries.sql 2>&1 | \
             tee -a insert_results.txt
-        time psql -f benchmarks/datasets/msmarco/insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f benchmarks/datasets/msmarco/insert/size_report.sql 2>&1 | \
             tee -a insert_results.txt
 
         echo "End: $(date)" | tee -a insert_results.txt
@@ -1934,7 +1934,7 @@ jobs:
             tee -a insert_results.txt
         time psql -f benchmarks/datasets/wikipedia/queries.sql 2>&1 | \
             tee -a insert_results.txt
-        time psql -f benchmarks/datasets/wikipedia/insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f benchmarks/datasets/wikipedia/insert/size_report.sql 2>&1 | \
             tee -a insert_results.txt
 
         echo "End: $(date)" | tee -a insert_results.txt
