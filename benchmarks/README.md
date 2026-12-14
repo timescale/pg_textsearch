@@ -48,33 +48,89 @@ gh pr view <PR-number> --repo timescale/pg_textsearch \
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
+# Optional longer runs; explicitly select both dataset and size.
+# The existing wikipedia_size input is reused for BOTH comparison datasets.
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 ```
 
 Open the run's **Summary** for the median milliseconds/query and percentage
-change (positive means slower). Download the `cranfield-comparison-*`
+change (positive means slower). Download the `revision-comparison-*`
 artifact for all three samples per arm, query correctness results, corpus
 and harness checksums, effective settings, binary identities and build/server
 logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
-Both arms load the same checked-in 1,400-document corpus and execute all 225
-actual query IDs, including noncontiguous IDs. Before timing, each query
-must use the BM25 index and match standalone scoring: top-10 score parity,
-result cardinality, and returned document/score association. Ties can return
-different document IDs. The final comparison also checks base/head standalone
-score parity; intentional ranking changes invalidate this performance-only
-comparison rather than silently accepting changed semantics.
+With `dataset=all` (the unchanged workflow input default) or `cranfield`,
+comparison uses the checked-in 1,400-document corpus and all 225 actual
+query IDs. Each query must use the BM25 index and match a full-corpus
+standalone oracle before timing: top-10 scores, cardinality and returned
+document/score association. Ties may return different document IDs.
+
+MS MARCO and Wikipedia use their existing loaders and all 800 existing
+bucketed queries, not Cranfield or a replacement synthetic workload. Query
+setup is reused without the legacy random warmup/timing loops. Every query
+must use the index; every returned document's score is checked against
+standalone scoring. Additionally, the first query ID in each of the eight
+buckets is checked against a full-corpus standalone top-10 oracle. This is
+**sampled exhaustive correctness coverage**, not an exhaustive 800-query
+oracle. All 800 queries' ranked scores/cardinalities must also match between
+base and head. Empty results remain in the manifest and are compared.
+Intentional ranking changes invalidate the performance-only comparison.
+
+| Comparison | Explicit sizes | Corpus |
+|---|---|---|
+| Cranfield (quick default) | 1,400 | Checked-in collection |
+| MS MARCO | `10K`, `100K`, `1M`, `full` | Ordered passage prefix, or all 8,841,823 passages |
+| Wikipedia | `10K`, `100K`, `full` | Pinned Simple Wikipedia prefix, or full English Wikipedia |
+
+Wikipedia `1M` is rejected: the existing subset downloader uses Simple
+Wikipedia, which does not contain one million eligible articles. Full
+English Wikipedia is a **different workload**, not an enlarged Simple
+Wikipedia prefix. Never compare metrics across different datasets/sizes.
+The prepared TSV checksum, exact row/byte count, requested size, preparation
+time and source identity are retained in `dataset.json`. A short download
+fails instead of being silently treated as the requested size.
+
+Larger runs are optional and can be costly. MS MARCO downloads the full
+1,035,009,698-byte archive even for a prefix. The pinned Simple Wikipedia
+archive is 348,092,888 bytes (source HEAD observations, December 2026).
+Prior full MS MARCO artifacts observed a 6.15 GB table plus 2.55 GB BM25
+index; arbitrary candidate revisions can use more. Admission guards require
+12 GiB free for MS MARCO prefixes, 28 GiB for full MS MARCO, 8 GiB for
+Simple Wikipedia, and 160 GiB for full English Wikipedia (XML, extraction,
+TSV, database/WAL). These are conservative guards, **not measured upper
+bounds or completion guarantees**. Full English is normally infeasible on
+standard hosted runners and fails with free/required bytes before downloading;
+it never falls back to Simple Wikipedia. There is no larger-runner routing.
+Each stopped arm's private cluster is deleted before loading the next arm.
+Both arms consume the exact same once-prepared corpus and query harness.
+
+Cranfield retains a 30-minute job limit. Larger jobs have a 300-minute
+comparison-step limit and 330-minute job limit; individual commands are
+capped at 75 minutes and the combined SQL preflight/warmup/timing statement
+at 60 minutes. Timeouts fail, never report partial samples as success.
+Logs/initial incomplete JSON survive step cancellation when artifact upload
+can run; forced job cancellation or runner disk exhaustion can prevent
+uploads. Per-arm database bytes, load/index duration and remaining disk are
+retained for successful arms. Full-size runtime has not been calibrated.
 
 This is **report-only**, not a merge gate or a full-scale performance claim.
-JIT is disabled for this small corpus. Each arm has one serial index build,
+JIT is disabled in this fixed protocol. Each arm has one serial index build,
 one full-query warmup after correctness checks, and three warm sequential
 query passes. Base always runs first.
 The metric includes server-side query-loop overhead, not client/network
 latency. Runner/cache/order noise is not calibrated; repeated passes are
 not independent builds. There is no invented regression threshold.
 The manual compression/profile/scaling switches do not alter this fixed
-protocol. Full nightly suites remain available separately.
+protocol. This common comparison timing loop is not identical to the legacy
+nightly percentile/weighted reports. Full nightly suites remain separate.
 
 Run the lightweight parser/comparison checks locally (Bash, Python 3 and
 `bc` required), from the repository root:

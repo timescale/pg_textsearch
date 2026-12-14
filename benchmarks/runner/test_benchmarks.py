@@ -9,7 +9,9 @@ import sys
 import tempfile
 import unittest
 
-from compare_cranfield import compare, validate_rankings
+from compare_cranfield import (
+    compare, comparison_target, require_disk, validate_rankings,
+)
 
 RUNNER = Path(__file__).resolve().parent
 
@@ -55,6 +57,38 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_explicit_larger_sizes_and_quick_default(self):
+        self.assertEqual(comparison_target("all", "100K"), ("cranfield", 1400))
+        self.assertEqual(comparison_target("msmarco", "full"),
+                         ("msmarco", 8841823))
+        self.assertEqual(comparison_target("wikipedia", "10K"),
+                         ("wikipedia", 10000))
+        with self.assertRaisesRegex(ValueError, "1M"):
+            comparison_target("wikipedia", "1M")
+        with self.assertRaisesRegex(ValueError, "disk"):
+            require_disk(Path.cwd(), 10**30)
+
+    def test_large_protocol_allows_verified_empty_query_not_missing_query(self):
+        base = arm()
+        base["compatibility"]["dataset"] = "msmarco"
+        base["rankings"] = {
+            str(q): {"expected": [-2.0], "actual": [-2.0],
+                     "documents_match": True, "full_oracle": q <= 8}
+            for q in range(1, 801)
+        }
+        base["rankings"]["800"].update(expected=[], actual=[])
+        for sample in base["samples"]:
+            sample.update(queries=800, results=799)
+        self.assertEqual(compare(base, copy.deepcopy(base))["delta_pct"], 0)
+        head = copy.deepcopy(base)
+        del head["rankings"]["800"]
+        with self.assertRaises(ValueError):
+            compare(base, head)
+        head = copy.deepcopy(base)
+        head["rankings"]["8"]["full_oracle"] = False
+        with self.assertRaises(ValueError):
+            compare(base, head)
+
     def test_bad_revision_retains_invalid_report_without_building(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "results"

@@ -142,11 +142,18 @@ random_page_cost = 1.1</code></pre>
 
         <h2>Same-Run Revision Comparison</h2>
         <p>The manual <code>compare</code> suite compares two reviewed upstream
-            revisions using the checked-in Cranfield corpus on one Ubuntu 24.04
-            runner. It checks index/standalone scoring before timing and
+            revisions using Cranfield by default, or optional explicitly sized
+            MS MARCO/Wikipedia corpora, on one Ubuntu 24.04 runner.
+            It checks index/standalone scoring before timing and
             base/head score parity before reporting. Each arm has one build,
             a full-query warmup and three warm sequential passes. The report
-            includes raw samples, effective settings, checksums and logs.</p>
+            includes raw samples, effective settings, checksums and logs.
+            Cranfield has full standalone-oracle coverage; larger corpora use
+            eight full-corpus oracle queries plus returned-score checks for all
+            800 queries and base/head ranked-score parity. Different corpora,
+            sizes and legacy nightly timings are not directly comparable.
+            Full English Wikipedia normally exceeds hosted-runner disk space;
+            the comparison fails explicitly, never substitutes a sample.</p>
         <p>This separate, read-only suite reports median milliseconds/query in
             the Actions summary and artifact, not this historical dashboard.
             It is report-only: base runs first, hardware/cache/order variance
