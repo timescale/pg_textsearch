@@ -225,7 +225,7 @@ def publish(api, run_id, trusted_workflow, *, event=None):
         return None
     require(not api.writable or event is not None)
     repo = api.get("")
-    require(repo["full_name"] == REPOSITORY)
+    require(repo["full_name"] == REPOSITORY and repo["default_branch"] == "main")
     workflow = api.get("actions/workflows/benchmark.yml")
     require(workflow["path"] == WORKFLOW and workflow["name"] == "Benchmarks")
     require(run["id"] == run_id and run["workflow_id"] == workflow["id"]

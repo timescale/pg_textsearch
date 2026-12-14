@@ -113,7 +113,7 @@ not prove live bot posting. Repository policy must also permit the requested
 PR-comment permission; no policy bypass or alternate write credential is
 provided.
 
-The reporter checks out only its own default-branch revision, never the
+The reporter checks out only the trusted default branch `main`, never the
 candidate or artifact scripts. Only this job receives `actions: read`,
 `contents: read` and `pull-requests: write`. It authenticates repository,
 workflow identity/path, successful dispatch/run/attempt, successful complete

@@ -28,7 +28,7 @@ jobs:
     - name: Check out trusted default-branch reporter only
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       with:
-        ref: ${{ github.sha }}
+        ref: main
         persist-credentials: false
     - name: Authenticate data and upsert the benchmark comment
       env:
