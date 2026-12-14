@@ -56,9 +56,9 @@ on:
         default: false
         type: boolean
       compress_segments:
-        description: 'Enable segment compression (delta + bitpacking)'
+        description: 'Enable compression; off runs are artifacts-only, not historical dashboard points'
         required: false
-        default: false
+        default: true
         type: boolean
       validate_compression:
         description: 'Run compression validation (compare compressed vs uncompressed)'
@@ -986,6 +986,11 @@ jobs:
               paradedb_metrics.json paradedb_action.json
         fi
 
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success()
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload results
       if: always()
       uses: actions/upload-artifact@v4
@@ -1039,7 +1044,7 @@ jobs:
         fi
 
     - name: Publish ParadeDB Cranfield benchmark
-      if: success() && hashFiles('paradedb_cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield Benchmarks'
@@ -1054,7 +1059,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO benchmark
-      if: success() && hashFiles('paradedb_msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco Benchmarks'
@@ -1069,7 +1074,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia benchmark
-      if: success() && hashFiles('paradedb_wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia Benchmarks'
@@ -1084,7 +1089,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Cranfield insert benchmark
-      if: success() && hashFiles('paradedb_cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield_insert Benchmarks'
@@ -1099,7 +1104,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO insert benchmark
-      if: success() && hashFiles('paradedb_msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco_insert Benchmarks'
@@ -1114,7 +1119,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia insert benchmark
-      if: success() && hashFiles('paradedb_wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia_insert Benchmarks'
@@ -1129,7 +1134,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Cranfield concurrent benchmark
-      if: success() && hashFiles('paradedb_cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield_concurrent Benchmarks'
@@ -1144,7 +1149,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO concurrent benchmark
-      if: success() && hashFiles('paradedb_msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco_concurrent Benchmarks'
@@ -1159,7 +1164,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia concurrent benchmark
-      if: success() && hashFiles('paradedb_wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia_concurrent Benchmarks'
@@ -1554,6 +1559,11 @@ jobs:
               msmarco_vacuum_metrics.json msmarco_vacuum_action.json
         fi
 
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success() && (github.event_name == 'schedule' || inputs.compress_segments)
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload benchmark results
       if: always()
       uses: actions/upload-artifact@v4
@@ -1625,7 +1635,7 @@ jobs:
         fi
 
     - name: Publish Cranfield benchmark
-      if: success() && hashFiles('cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield Benchmarks'
@@ -1640,7 +1650,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO benchmark
-      if: success() && hashFiles('msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco Benchmarks'
@@ -1655,7 +1665,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO VACUUM benchmark
-      if: success() && hashFiles('msmarco_vacuum_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_vacuum_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_vacuum Benchmarks'
@@ -1670,7 +1680,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia benchmark
-      if: success() && hashFiles('wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia Benchmarks'
@@ -1685,7 +1695,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish single dataset benchmark
-      if: success() && steps.format_metrics.outputs.is_all == 'false' && hashFiles('benchmark_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && steps.format_metrics.outputs.is_all == 'false' && hashFiles('benchmark_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: '${{ steps.format_metrics.outputs.dataset }} Benchmarks'
@@ -1700,7 +1710,7 @@ jobs:
         fail-on-alert: false
 
     - name: Update benchmark dashboard
-      if: success() && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && github.event.inputs.dry_run != 'true'"
       run: |
         # Save the new pages before switching branches
         cp benchmarks/gh-pages/index.html /tmp/new_index.html
@@ -2323,6 +2333,11 @@ jobs:
     # `if: always()` is critical: when a step above times out (or fails)
     # we still need postgres.log + diagnostics.log to root-cause the hang.
     # Without it, GitHub Actions skips this step and we lose all evidence.
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success() && (github.event_name == 'schedule' || inputs.compress_segments)
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload insert benchmark results
       if: always()
       uses: actions/upload-artifact@v4
@@ -2340,7 +2355,7 @@ jobs:
         if-no-files-found: warn
 
     - name: Publish Cranfield insert benchmark
-      if: success() && hashFiles('cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_insert Benchmarks'
@@ -2355,7 +2370,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO insert benchmark
-      if: success() && hashFiles('msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_insert Benchmarks'
@@ -2370,7 +2385,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia insert benchmark
-      if: success() && hashFiles('wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_insert Benchmarks'
@@ -2385,7 +2400,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield concurrent benchmark
-      if: success() && hashFiles('cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_concurrent Benchmarks'
@@ -2400,7 +2415,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO concurrent benchmark
-      if: success() && hashFiles('msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_concurrent Benchmarks'
@@ -2415,7 +2430,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia concurrent benchmark
-      if: success() && hashFiles('wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_concurrent Benchmarks'
@@ -2742,6 +2757,11 @@ jobs:
           fi
         done
 
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success()
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload GIN benchmark results
       if: always()
       uses: actions/upload-artifact@v4
@@ -2757,7 +2777,7 @@ jobs:
         retention-days: 90
 
     - name: Publish Cranfield GIN benchmark
-      if: success() && hashFiles('cranfield_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin Benchmarks'
@@ -2772,7 +2792,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN benchmark
-      if: success() && hashFiles('msmarco_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin Benchmarks'
@@ -2787,7 +2807,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN benchmark
-      if: success() && hashFiles('wikipedia_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin Benchmarks'
@@ -2802,7 +2822,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield GIN insert benchmark
-      if: success() && hashFiles('cranfield_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin_insert Benchmarks'
@@ -2817,7 +2837,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN insert benchmark
-      if: success() && hashFiles('msmarco_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin_insert Benchmarks'
@@ -2832,7 +2852,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN insert benchmark
-      if: success() && hashFiles('wikipedia_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin_insert Benchmarks'
@@ -2847,7 +2867,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield GIN concurrent benchmark
-      if: success() && hashFiles('cranfield_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin_concurrent Benchmarks'
@@ -2862,7 +2882,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN concurrent benchmark
-      if: success() && hashFiles('msmarco_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin_concurrent Benchmarks'
@@ -2877,7 +2897,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN concurrent benchmark
-      if: success() && hashFiles('wikipedia_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin_concurrent Benchmarks'

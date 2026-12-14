@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from compare_cranfield import (
     compare, comparison_matrix, comparison_target, prepare_data, require_disk,
-    validate_rankings,
+    validate_rankings, split_settings,
 )
 
 RUNNER = Path(__file__).resolve().parent
@@ -60,6 +60,24 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
+        base, head = arm(), arm()
+        settings = {"shared_buffers": "16384",
+                    "pg_textsearch.compress_segments": "on",
+                    "pg_textsearch.segments_per_level": "8"}
+        changed = dict(settings, **{"pg_textsearch.segments_per_level": "16",
+                                   "pg_textsearch.new_option": "on"})
+        for result, values in ((base, settings), (head, changed)):
+            pinned, observed = split_settings(values)
+            result["compatibility"]["settings"] = pinned
+            result["extension_settings"] = observed
+        self.assertEqual(compare(base, head)["status"], "complete")
+        self.assertNotEqual(base["extension_settings"],
+                            head["extension_settings"])
+        head["compatibility"]["settings"]["pg_textsearch.compress_segments"] = "off"
+        with self.assertRaises(ValueError):
+            compare(base, head)
+
     def test_default_matrix_is_three_independent_bounded_workloads(self):
         expected = {"include": [
             {"dataset": "cranfield", "size": "10K"},

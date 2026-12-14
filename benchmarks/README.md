@@ -75,6 +75,18 @@ logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
+Compatibility fixes the common PostgreSQL settings and
+`pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
+separately as `extension_settings` provenance, not required to match:
+adding/removing a GUC or retuning a default is part of the revision being
+measured. Ranking validation must still pass.
+
+Legacy manual full/insert runs default to compression on, matching nightly.
+Explicit compression-off runs retain summaries/artifacts but do not publish
+to the compressed historical dashboard series. Publication readiness is
+captured after successful production/extraction/formatting, before uploads
+and summaries; a failed publisher does not suppress later valid series.
+
 ### Posting comparison results to a PR
 
 The comparison currently publishes Actions summaries and artifacts, **not PR

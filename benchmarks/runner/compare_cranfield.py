@@ -113,6 +113,14 @@ def number(value):
             and value > 0)
 
 
+def split_settings(settings):
+    observed = {k: v for k, v in settings.items()
+                if k.startswith("pg_textsearch.")}
+    pinned = {k: v for k, v in settings.items()
+              if k not in observed or k == "pg_textsearch.compress_segments"}
+    return pinned, observed
+
+
 def validate_rankings(rankings, allow_empty=False):
     if not rankings:
         raise ValueError("Missing correctness results")
@@ -336,8 +344,11 @@ def run_arm(name, sha, work, results, corpus, workload_files):
         identity = {k: v for k, v in corpus.items()
                     if k not in ("free_disk_before_download",
                                  "download_prepare_seconds")}
+        metadata["settings"], extension_settings = split_settings(
+            metadata["settings"])
         raw.update(
             sha=sha, extension_version=metadata.pop("extension_version"),
+            extension_settings=extension_settings,
             binary_sha256=binary_hash,
             compatibility={
                 "protocol": 2, **identity, **metadata,
