@@ -75,6 +75,38 @@ logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
+### Posting comparison results to a PR
+
+The comparison currently publishes Actions summaries and artifacts, **not PR
+comments**. Its build jobs must remain read-only. Do not give candidate-code
+jobs a PR write token, add secrets, or use `pull_request_target` to build a PR.
+
+A safe automatic publisher needs a separate trusted reporter, for example a
+[`workflow_run` workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
+GitHub only triggers that event when the reporter workflow already exists
+on the default branch. There is no benchmark reporter there today; adding
+one only to an unmerged PR does not activate it. A PR-controlled workflow
+with write access is not a substitute for that trust boundary.
+
+Such a reporter must execute only trusted code, use least-privilege
+permissions, and authenticate the exact source repository, workflow, run
+attempt, open PR, base and current head through GitHub APIs. It must reject
+stale or mismatched runs, constrain artifact names/size/structure, validate
+finite samples and recompute the displayed numbers. Treat all artifact
+content as untrusted data: never execute it, interpolate it into scripts,
+or copy arbitrary artifact Markdown into a comment. Recheck PR revisions
+before writing and update only a uniquely marked comment owned by the
+expected bot, rather than duplicating comments or editing another author.
+
+Until that trusted reporter is deployed and verified, a maintainer can
+manually post the inspected measurements and run link. Label that comment
+as manual; include exact base/head SHAs, dataset sizes, three-pass medians,
+percentage changes, timing direction and correctness/noise caveats. A
+benchmark-pipeline change is not a product-speed optimization, and small
+movements in these smoke runs do not establish a speedup or regression.
+
+### Workload sizes, validation and resource limits
+
 `dataset=all` (the unchanged workflow input default) selects the fixed
 three-workload smoke matrix, **not full-size corpora**. It always uses `10K`
 for MS MARCO and Wikipedia, independently of `wikipedia_size`. Choose an
