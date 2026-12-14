@@ -4,10 +4,15 @@ import copy
 import hashlib
 import io
 import json
+import stat
 import unittest
+from unittest.mock import Mock
+import urllib.error
+import warnings
 import zipfile
 
-from report_comparison import Request, read_archive
+from report_comparison import (BOT, MARKER, PREFIX, REPOSITORY, WORKFLOW,
+                               GitHub, Request, publish, read_archive)
 from test_benchmarks import arm
 
 
@@ -87,6 +92,9 @@ class ArchiveTest(unittest.TestCase):
             lambda f: f["provenance.json"].update(harness_sha=HEAD),
             lambda f: f["provenance.json"].update(run_attempt="2"),
             lambda f: f["dataset.json"].update(documents=1),
+            lambda f: f["dataset.json"].update(documents=True),
+            lambda f: f["base/result.json"]["samples"][0].update(
+                total_ms=float("nan")),
             lambda f: f["comparison.json"].update(head_median=0.1),
             lambda f: f["base/result.json"]["samples"].pop(),
             lambda f: f["base/result.json"]["rankings"].pop("1"),
@@ -120,8 +128,10 @@ class ArchiveTest(unittest.TestCase):
     def test_rejects_duplicate_members_and_archive_bombs(self):
         blob, _ = archive(documents())
         out = io.BytesIO(blob)
-        with zipfile.ZipFile(out, "a") as z:
-            z.writestr("comparison.json", "{}")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with zipfile.ZipFile(out, "a") as z:
+                z.writestr("comparison.json", "{}")
         blob = out.getvalue()
         with self.assertRaises(ValueError):
             read_archive(blob, "sha256:" + hashlib.sha256(blob).hexdigest(),
@@ -131,3 +141,230 @@ class ArchiveTest(unittest.TestCase):
         files["huge.log"] = "x" * (65 * 1024 * 1024)
         with self.assertRaises(ValueError):
             self.check(files)
+
+    def test_rejects_symlink_members(self):
+        blob, _ = archive(documents())
+        out = io.BytesIO(blob)
+        with zipfile.ZipFile(out, "a") as z:
+            link = zipfile.ZipInfo("summary.md")
+            link.create_system = 3
+            link.external_attr = (stat.S_IFLNK | 0o777) << 16
+            z.writestr(link, "/etc/passwd")
+        blob = out.getvalue()
+        with self.assertRaises(ValueError):
+            read_archive(blob, "sha256:" + hashlib.sha256(blob).hexdigest(),
+                         source_run(), Request("all", "100K", BASE, HEAD),
+                         "cranfield", "10K")
+
+
+class FakeGitHub:
+    def __init__(self, dataset="all", writable=True):
+        import base64
+        self.writable = writable
+        self.workflow = b"name: Benchmarks\n"
+        repo = {"id": 1, "full_name": REPOSITORY, "default_branch": "main"}
+        self.run = {**source_run(), "repository": repo,
+                    "head_repository": repo, "workflow_id": 42,
+                    "head_branch": "harness", "event": "workflow_dispatch",
+                    "path": WORKFLOW, "status": "completed",
+                    "conclusion": "success",
+                    "display_title": f"{PREFIX}{dataset} 10K {BASE} {HEAD}"}
+        self.pr = {
+            "number": 659, "state": "open", "merged_at": None,
+            "head": {"sha": HEAD, "repo": repo},
+            "base": {"sha": BASE, "repo": repo, "ref": "main"}}
+        self.routes = {
+            "": repo, "actions/runs/100": self.run,
+            "actions/workflows/benchmark.yml": {
+                "id": 42, "path": WORKFLOW, "name": "Benchmarks"},
+            f"contents/{WORKFLOW}?ref={HARNESS}": {
+                "encoding": "base64",
+                "content": base64.b64encode(self.workflow).decode()},
+            f"commits/{HEAD}/pulls": [self.pr],
+            "pulls/659": self.pr, "branches/main": {"commit": {"sha": BASE}},
+        }
+        datasets = ("cranfield", "msmarco", "wikipedia") if dataset == "all" \
+            else (dataset,)
+        self.jobs = [
+            {"name": name, "status": "completed", "conclusion": "success",
+             "run_attempt": 1, "run_id": 100}
+            for name in ("benchmark-checks", "plan-comparison",
+                         *(f"compare ({d})" for d in datasets))]
+        self.artifacts, self.blobs = [], {}
+        for i, name in enumerate(datasets, 1):
+            files = documents(name)
+            files["summary.md"] = "::error::DO NOT EXECUTE $(touch /tmp/bad)"
+            blob, digest = archive(files)
+            self.blobs[i] = blob
+            self.artifacts.append({
+                "id": i, "name": f"revision-comparison-{name}-100-1",
+                "size_in_bytes": len(blob), "digest": digest, "expired": False,
+                "workflow_run": {
+                    "id": 100, "head_sha": HARNESS, "repository_id": 1,
+                    "head_repository_id": 1, "head_branch": "harness"}})
+        self.comments, self.writes = [], []
+        self.after_write = self.after_download = lambda: None
+
+    def get(self, path):
+        if path.startswith("issues/comments/"):
+            return copy.deepcopy(next(c for c in self.comments
+                                      if path.endswith("/" + str(c["id"]))))
+        return copy.deepcopy(self.routes[path])
+
+    def pages(self, path, field=None):
+        if path.endswith("/jobs"):
+            return copy.deepcopy(self.jobs)
+        if path.endswith("/artifacts"):
+            return copy.deepcopy(self.artifacts)
+        if path == "issues/659/comments":
+            return copy.deepcopy(self.comments)
+        return self.get(path)
+
+    def download(self, artifact_id):
+        self.after_download()
+        return self.blobs[artifact_id]
+
+    def write(self, method, path, payload):
+        assert self.writable
+        self.writes.append((method, path, payload))
+        if method == "POST":
+            self.comments.append({"id": 200, "user": BOT,
+                                  "body": payload["body"]})
+        else:
+            next(c for c in self.comments if path.endswith("/" + str(c["id"]))
+                 )["body"] = payload["body"]
+        self.after_write()
+        return copy.deepcopy(self.comments[-1])
+
+    def event(self):
+        return {"action": "completed", "repository": self.routes[""],
+                "workflow_run": copy.deepcopy(self.run)}
+
+
+class PublicationTest(unittest.TestCase):
+    def publish(self, api):
+        return publish(api, 100, api.workflow, event=api.event())
+
+    def test_create_update_and_idempotent_bot_only_comment(self):
+        api = FakeGitHub()
+        api.comments = [{"id": 199, "user": {"id": 1, "type": "User"},
+                         "body": MARKER + " human copy"}]
+        body = self.publish(api)
+        self.assertIn("MS MARCO", body)
+        self.assertIn("Wikipedia", body)
+        self.assertIn("Cranfield", body)
+        self.assertNotIn("DO NOT EXECUTE", body)
+        self.assertEqual(len(api.writes), 1)
+        self.publish(api)
+        self.assertEqual(len(api.writes), 1)
+        api.comments[-1]["body"] = api.comments[-1]["body"].split("\n")[0]
+        self.publish(api)
+        self.assertEqual(api.writes[-1][0], "PATCH")
+        self.assertEqual(api.comments[0]["body"], MARKER + " human copy")
+
+    def test_single_workload_and_enforced_read_only_preview(self):
+        api = FakeGitHub("msmarco", writable=False)
+        self.assertIn("MS MARCO", publish(api, 100, api.workflow))
+        self.assertEqual(api.writes, [])
+        api = FakeGitHub()
+        api.run["display_title"] = "Benchmarks"
+        self.assertIsNone(self.publish(api))
+        self.assertEqual(api.writes, [])
+
+    def test_rejects_bad_workflow_event_run_or_current_pr(self):
+        mutations = (
+            lambda a: a.run.update(event="pull_request"),
+            lambda a: a.run.update(workflow_id=43),
+            lambda a: a.run.update(path=".github/workflows/evil.yml"),
+            lambda a: a.run.update(conclusion="failure"),
+            lambda a: a.run.update(head_repository={"full_name": "fork/repo"}),
+            lambda a: a.routes[f"contents/{WORKFLOW}?ref={HARNESS}"].update(
+                content="ZXZpbA=="),
+            lambda a: a.pr["head"].update(sha=BASE),
+            lambda a: a.pr["head"]["repo"].update(full_name="fork/repo"),
+            lambda a: a.pr["base"].update(sha=HEAD),
+            lambda a: a.pr.update(state="closed"),
+            lambda a: a.routes["branches/main"]["commit"].update(sha=HEAD),
+            lambda a: a.routes[f"commits/{HEAD}/pulls"].append(a.pr),
+            lambda a: a.jobs.pop(),
+            lambda a: a.jobs[0].update(conclusion="failure"),
+            lambda a: a.artifacts.pop(),
+            lambda a: a.artifacts.append(copy.deepcopy(a.artifacts[0])),
+            lambda a: a.artifacts[0].update(expired=True),
+            lambda a: a.artifacts[0]["workflow_run"].update(head_sha=HEAD),
+            lambda a: a.run.update(display_title=PREFIX + "invalid"),
+        )
+        for mutate in mutations:
+            api = FakeGitHub()
+            mutate(api)
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.publish(api)
+            self.assertEqual(api.writes, [])
+
+    def test_event_attempt_and_race_are_rechecked_before_writing(self):
+        api = FakeGitHub()
+        event = api.event()
+        event["workflow_run"]["run_attempt"] = 2
+        with self.assertRaises(ValueError):
+            publish(api, 100, api.workflow, event=event)
+        api = FakeGitHub()
+        api.after_download = lambda: api.pr["head"].update(sha=BASE)
+        with self.assertRaises(ValueError):
+            self.publish(api)
+        self.assertEqual(api.writes, [])
+
+    def test_does_not_replace_newer_or_ambiguous_bot_comments(self):
+        for marker in (f"{MARKER} run=101 number=11 attempt=1 -->\nnewer",
+                       f"{MARKER} run=100 number=10 attempt=2 -->\nrerun"):
+            api = FakeGitHub()
+            api.comments = [{"id": 200, "user": BOT, "body": marker}]
+            self.assertIsNone(self.publish(api))
+            self.assertEqual(api.writes, [])
+        for comments in (
+            [{"id": 200, "user": BOT, "body": MARKER + " malformed"}],
+            [{"id": 200, "user": BOT,
+              "body": f"{MARKER} run=99 number=9 attempt=1 -->\nold"}] * 2,
+        ):
+            api = FakeGitHub()
+            api.comments = comments
+            with self.assertRaises(ValueError):
+                self.publish(api)
+            self.assertEqual(api.writes, [])
+
+    def test_withdraws_measurements_if_pr_changes_during_write(self):
+        api = FakeGitHub()
+        api.after_write = lambda: api.pr["head"].update(sha=BASE)
+        self.publish(api)
+        self.assertEqual(len(api.writes), 2)
+        self.assertIn("withdrawn", api.comments[-1]["body"])
+        self.assertNotIn("| Cranfield", api.comments[-1]["body"])
+
+
+class TransportTest(unittest.TestCase):
+    def test_artifact_redirect_never_receives_api_token(self):
+        api = GitHub.__new__(GitHub)
+        api.writable, api.token, api.opener = False, "test-only", Mock()
+        api.opener.open.side_effect = [
+            urllib.error.HTTPError(
+                "https://api.github.com", 302, "Found",
+                {"Location": "https://results.blob.core.windows.net/signed"},
+                None),
+            io.BytesIO(b"archive"),
+        ]
+        self.assertEqual(api.download(1), b"archive")
+        first, second = [c.args[0] for c in api.opener.open.call_args_list]
+        self.assertEqual(first.get_header("Authorization"), "Bearer test-only")
+        self.assertIsNone(second.get_header("Authorization"))
+        with self.assertRaises(ValueError):
+            api.write("POST", "issues/659/comments", {"body": "not allowed"})
+        self.assertEqual(api.opener.open.call_count, 2)
+
+    def test_rejects_non_blob_redirect_before_following(self):
+        api = GitHub.__new__(GitHub)
+        api.writable, api.token, api.opener = False, "test-only", Mock()
+        api.opener.open.side_effect = urllib.error.HTTPError(
+            "https://api.github.com", 302, "Found",
+            {"Location": "https://attacker.example/token"}, None)
+        with self.assertRaises(ValueError):
+            api.download(1)
+        self.assertEqual(api.opener.open.call_count, 1)
