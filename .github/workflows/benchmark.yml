@@ -1,4 +1,10 @@
 name: Benchmarks
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark_suite == 'compare'
+      && inputs.publish_comparison && !inputs.dry_run
+      && format('bm25-compare:v1 {0} {1} {2} {3}', inputs.dataset,
+                inputs.wikipedia_size, inputs.compare_base, inputs.compare_head)
+      || 'Benchmarks' }}
 
 permissions:
   contents: write
@@ -17,6 +23,7 @@ on:
     paths:
       - 'benchmarks/runner/**'
       - '.github/workflows/benchmark.yml'
+      - '.github/workflows/benchmark-report.yml'
 
   # Nightly benchmark
   schedule:
@@ -51,7 +58,7 @@ on:
         default: false
         type: boolean
       dry_run:
-        description: 'Dry run - skip publishing to GitHub Pages'
+        description: 'Dry run - skip all publication, including PR comparison comments'
         required: false
         default: false
         type: boolean
@@ -90,6 +97,11 @@ on:
         description: 'Compare only: reviewed full upstream PR/head commit SHA'
         required: false
         type: string
+      publish_comparison:
+        description: 'Compare only: request a trusted PR comment (requires reporter on main)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   benchmark-checks:

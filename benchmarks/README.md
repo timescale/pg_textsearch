@@ -31,8 +31,9 @@ The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
 By default it runs **all three workloads**: Cranfield (1,400 documents),
 MS MARCO (10,000 passages) and Simple Wikipedia (10,000 articles).
 Each dataset builds two reviewed, full upstream commit SHAs on its own
-disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages
-or comment on PRs. The existing `baseline` suite is PostgreSQL GIN, not an
+disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
+PR comments require explicit opt-in and an activated trusted reporter.
+The existing `baseline` suite is PostgreSQL GIN, not an
 earlier pg_textsearch revision.
 
 Review both exact commits before dispatching: the runner builds their code
@@ -89,33 +90,80 @@ and summaries; a failed publisher does not suppress later valid series.
 
 ### Posting comparison results to a PR
 
-The comparison currently publishes Actions summaries and artifacts, **not PR
-comments**. Its build jobs must remain read-only. Do not give candidate-code
-jobs a PR write token, add secrets, or use `pull_request_target` to build a PR.
+Comparisons remain **artifacts-only by default**. After the reporter is on
+the default branch, request a PR comment explicitly:
 
-A safe automatic publisher needs a separate trusted reporter, for example a
-[`workflow_run` workflow on the default branch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
-GitHub only triggers that event when the reporter workflow already exists
-on the default branch. There is no benchmark reporter there today; adding
-one only to an unmerged PR does not activate it. A PR-controlled workflow
-with write access is not a substitute for that trust boundary.
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f publish_comparison=true \
+  -f compare_base=<current-base-SHA> -f compare_head=<current-PR-head-SHA>
+```
 
-Such a reporter must execute only trusted code, use least-privilege
-permissions, and authenticate the exact source repository, workflow, run
-attempt, open PR, base and current head through GitHub APIs. It must reject
-stale or mismatched runs, constrain artifact names/size/structure, validate
-finite samples and recompute the displayed numbers. Treat all artifact
-content as untrusted data: never execute it, interpolate it into scripts,
-or copy arbitrary artifact Markdown into a comment. Recheck PR revisions
-before writing and update only a uniquely marked comment owned by the
-expected bot, rather than duplicating comments or editing another author.
+`dry_run=true` overrides that opt-in. Scheduled/other suites never request
+comparison comments. Builds still have only `contents: read`, no secrets
+and no persisted checkout credentials. Never give candidate-code jobs a
+PR write token or use `pull_request_target` to execute candidate code.
 
-Until that trusted reporter is deployed and verified, a maintainer can
-manually post the inspected measurements and run link. Label that comment
-as manual; include exact base/head SHAs, dataset sizes, three-pass medians,
-percentage changes, timing direction and correctness/noise caveats. A
-benchmark-pipeline change is not a product-speed optimization, and small
-movements in these smoke runs do not establish a speedup or regression.
+`.github/workflows/benchmark-report.yml` is a separate
+[`workflow_run` reporter](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
+**Activation requires it and its Python helpers on the default branch.**
+Adding it only to an unmerged PR cannot trigger it as trusted code. Before
+that deployment, local read-only verification and simulated API tests do
+not prove live bot posting. Repository policy must also permit the requested
+PR-comment permission; no policy bypass or alternate write credential is
+provided.
+
+The reporter checks out only its own default-branch revision, never the
+candidate or artifact scripts. Only this job receives `actions: read`,
+`contents: read` and `pull-requests: write`. It authenticates repository,
+workflow identity/path, successful dispatch/run/attempt, successful complete
+dataset jobs, one open upstream PR, exact current head and default-branch
+base through GitHub APIs. Forks, stale revisions and partial reruns fail
+closed. Older retained attempt artifacts are ignored, never substituted.
+
+Publish intent, workload selection and both SHAs are encoded in GitHub's
+run name, not trusted from a result manifest. The source run's immutable
+workflow bytes must equal the trusted reporter checkout's workflow bytes.
+This authenticates the opt-in/dry-run expression; a candidate-modified
+workflow cannot forge authorization in an artifact. If a PR changes that
+workflow, dispatch from `main` with the PR SHA as `compare_head` instead.
+Benchmark evidence is still self-reported: artifact checks do not prove
+that candidate code honestly measured performance or correctness.
+
+Artifact names/provenance and GitHub's SHA-256 archive digest are checked.
+ZIPs are read in memory, never extracted: at most 8 MiB compressed, 64
+members and 64 MiB total declared uncompressed, with at most 8 MiB per JSON.
+Traversal/duplicate paths, symlinks, encryption, duplicate JSON keys,
+excessive nesting/collections, nonfinite numbers and incomplete or
+incompatible reports are rejected. The trusted helper recomputes all shown
+medians/deltas. Only fixed labels/prose, validated counts/numbers and exact
+SHAs enter comments; artifact Markdown, query text and URLs are not copied.
+Oversized diagnostics can prevent a comment without discarding the source
+run's retained artifacts.
+
+The reporter serializes its writes and upserts one versioned-marker comment
+owned by `github-actions[bot]`. It never edits human/manual comments or
+another bot's comments; duplicate/malformed bot markers fail closed. Newer
+run numbers/attempts cannot be overwritten by older runs. PR/run state and
+comment ownership/content are rechecked before editing; a revision change
+detected immediately after writing withdraws the measurements. GitHub has
+no atomic PR-head-plus-comment transaction, and subsequent commits do not
+automatically remove historical comments; every comment names its exact
+covered revisions.
+
+Maintainers can inspect an opted-in run without permitting HTTP writes:
+
+```bash
+python3 benchmarks/runner/report_comparison.py --dry-run --run-id <run-id>
+```
+
+Use the reviewed checkout matching the trusted workflow. Authentication
+uses `GH_TOKEN`/`GITHUB_TOKEN` or the local `gh auth token`; tokens are never
+sent to signed artifact-download hosts. `--run-id` without `--dry-run` is
+rejected. Normal publishing requires the trusted `workflow_run` context.
+Until activated and verified, any maintainer-posted measurements must be
+explicitly labeled manual. A benchmark-pipeline change is not a product
+optimization; small movements do not establish a speedup or regression.
 
 ### Workload sizes, validation and resource limits
 

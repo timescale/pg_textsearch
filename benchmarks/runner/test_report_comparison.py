@@ -6,7 +6,7 @@ import io
 import json
 import stat
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import urllib.error
 import warnings
 import zipfile
@@ -155,6 +155,17 @@ class ArchiveTest(unittest.TestCase):
             read_archive(blob, "sha256:" + hashlib.sha256(blob).hexdigest(),
                          source_run(), Request("all", "100K", BASE, HEAD),
                          "cranfield", "10K")
+
+    def test_json_decompression_never_uses_an_unbounded_read(self):
+        original = zipfile.ZipExtFile.read
+
+        def bounded(stream, count=-1):
+            self.assertGreater(count, 0)
+            self.assertLessEqual(count, 8 * 1024 * 1024 + 1)
+            return original(stream, count)
+
+        with patch.object(zipfile.ZipExtFile, "read", bounded):
+            self.check()
 
 
 class FakeGitHub:

@@ -116,7 +116,8 @@ def read_archive(blob, digest, run, request, dataset, size):
             def read(name):
                 require(name in names)
                 require(archive.getinfo(name).file_size <= LIMIT)
-                return strict_json(archive.read(name))
+                with archive.open(name) as stream:
+                    return strict_json(stream.read(LIMIT + 1))
 
             base, head = read("base/result.json"), read("head/result.json")
             published = read("comparison.json")
