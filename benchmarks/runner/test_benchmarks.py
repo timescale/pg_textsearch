@@ -102,7 +102,8 @@ class ComparisonTest(unittest.TestCase):
                     compare(arm(), head)
 
     def test_oracle_rejects_empty_nonfinite_or_wrong_rankings(self):
-        for scores in ([], [float("nan")], [float("-inf")], [0], [-4]):
+        for scores in ([], [float("nan"), -1], [float("-inf"), -1],
+                       [0, -1], [-4, -1]):
             with self.subTest(scores=scores):
                 with self.assertRaises(ValueError):
                     validate_rankings({

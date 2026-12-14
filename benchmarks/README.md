@@ -68,8 +68,8 @@ comparison rather than silently accepting changed semantics.
 
 This is **report-only**, not a merge gate or a full-scale performance claim.
 JIT is disabled for this small corpus. Each arm has one serial index build,
-one full-query warmup after correctness
-checks, and three warm sequential query passes. Base always runs first.
+one full-query warmup after correctness checks, and three warm sequential
+query passes. Base always runs first.
 The metric includes server-side query-loop overhead, not client/network
 latency. Runner/cache/order noise is not calibrated; repeated passes are
 not independent builds. There is no invented regression threshold.

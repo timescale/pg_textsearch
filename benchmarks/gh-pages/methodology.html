@@ -243,13 +243,11 @@ random_page_cost = 1.1</code></pre>
             <a href="https://github.com/timescale/pg_textsearch/tree/main/benchmarks">benchmarks/</a>
             directory. To run locally:
         </p>
-        <pre><code># MS MARCO benchmark
-cd benchmarks/datasets/msmarco
-./download.sh full
-psql -f load.sql
-
-# Or use the runner script
-./benchmarks/runner/run_benchmark.sh msmarco</code></pre>
+        <p>Use an existing disposable database with the installed extension
+            preloaded. This command drops Cranfield benchmark tables.</p>
+        <pre><code># From the repository root
+cd benchmarks
+PGHOST=localhost PGPORT=5433 PGDATABASE=pgts_bench bash run_cranfield.sh</code></pre>
 
         <h2>Limitations</h2>
         <ul>
