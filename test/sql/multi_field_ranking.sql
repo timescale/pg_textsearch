@@ -13,6 +13,44 @@
 
 CREATE EXTENSION IF NOT EXISTS pg_textsearch;
 
+-- A BM25 scan cannot answer two independent distance orderings.
+CREATE TABLE mf_two_orders(id int, title text, body text);
+INSERT INTO mf_two_orders VALUES (1, 'alpha', 'other'), (2, 'other', 'beta');
+CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title, body)
+WITH (text_config = 'simple');
+SET enable_seqscan = off;
+DO $$
+DECLARE
+    plan text := '';
+    line text;
+    top_id int;
+BEGIN
+    FOR line IN EXPLAIN (COSTS OFF)
+        SELECT id FROM mf_two_orders
+        ORDER BY title <@> bm25_query('mf_two_orders_idx',
+                                      bm25_field(1, 'alpha')),
+                 title <@> bm25_query('mf_two_orders_idx',
+                                      bm25_field(2, 'beta'))
+        LIMIT 1
+    LOOP
+        plan := plan || line;
+    END LOOP;
+    IF plan LIKE '%Index Scan%' THEN
+        RAISE EXCEPTION 'unexpected multi-key index scan: %', plan;
+    END IF;
+    SELECT id INTO top_id FROM mf_two_orders
+    ORDER BY title <@> bm25_query('mf_two_orders_idx',
+                                  bm25_field(1, 'alpha')),
+             title <@> bm25_query('mf_two_orders_idx',
+                                  bm25_field(2, 'beta'))
+    LIMIT 1;
+    IF top_id IS DISTINCT FROM 1 THEN
+        RAISE EXCEPTION 'wrong multi-key top row: %', top_id;
+    END IF;
+END $$;
+RESET enable_seqscan;
+DROP TABLE mf_two_orders;
+
 \set ECHO none
 \i test/sql/validation.sql
 \set ECHO all

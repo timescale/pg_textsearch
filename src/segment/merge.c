@@ -1041,12 +1041,8 @@ build_merged_docmap(
 	 * result is exact (matches the raw sum maintained by the spill
 	 * and build-context paths); for sources with some dead docs the
 	 * quantization error is bounded by the dead contribution only,
-	 * not by the whole segment. populated_docs is computed exactly
-	 * from the final live fieldnorm matrix (no estimation needed).
-	 *
-	 * When field_count == 1, a source's per-field total is simply
-	 * its whole-segment total_tokens; this keeps the single-field
-	 * merge path numerically identical to before this change.
+	 * not by the whole segment. Count live nonempty norms exactly:
+	 * a source with none contributes zero, not a quantization residual.
 	 */
 	{
 		uint64 merged_total_tokens = 0;
@@ -1062,7 +1058,8 @@ build_merged_docmap(
 				TpDocmapMergeSource *ms			= &msources[i];
 				TpSegmentHeader		*src_header = sources[i].reader->header;
 				uint64				 src_field_total;
-				uint64				 dead_tokens = 0;
+				uint64				 dead_tokens	= 0;
+				uint32				 live_populated = 0;
 				uint32				 d;
 
 				if (field_count == 1)
@@ -1078,21 +1075,17 @@ build_merged_docmap(
 
 				for (d = 0; d < ms->num_docs; d++)
 				{
-					if (!tp_segment_is_alive(sources[i].reader, d))
-						dead_tokens += decode_fieldnorm(
-								ms->fieldnorms[tp_field_major_offset(
-										f, d, ms->num_docs)]);
-				}
-				field_total_tokens += (src_field_total > dead_tokens)
-											? (src_field_total - dead_tokens)
-											: 0;
-			}
+					uint8 norm = ms->fieldnorms[tp_field_major_offset(
+							f, d, ms->num_docs)];
 
-			for (uint32 d = 0; d < new_doc_id; d++)
-			{
-				if (out_fieldnorms[tp_field_major_offset(f, d, total_docs)] !=
-					0)
-					field_populated++;
+					if (mapping->old_to_new[i][d] == TP_MERGE_DOC_DEAD)
+						dead_tokens += decode_fieldnorm(norm);
+					else if (norm != 0)
+						live_populated++;
+				}
+				field_populated += live_populated;
+				if (live_populated && src_field_total > dead_tokens)
+					field_total_tokens += src_field_total - dead_tokens;
 			}
 
 			docmap->field_stats[f].total_tokens	  = field_total_tokens;

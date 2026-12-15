@@ -1603,7 +1603,8 @@ score_expression_table(
 
 			if (rte->rtekind == RTE_RELATION &&
 				(include_partitioned ||
-				 rte->relkind != RELKIND_PARTITIONED_TABLE))
+				 (rte->relkind != RELKIND_PARTITIONED_TABLE &&
+				  !(rte->inh && has_subclass(rte->relid)))))
 				table_oid = rte->relid;
 			else if (IsA(plan, SubqueryScan))
 			{
@@ -1728,8 +1729,9 @@ score_needs_partition_context(OpExpr *op, BM25OidCache *oids)
 		relkind	  = get_rel_relkind(index_oid);
 		return relkind == RELKIND_PARTITIONED_INDEX ||
 			   (relkind == RELKIND_INDEX && tpquery_is_explicit_index(query) &&
-				IsA(strip_relabels(linitial(op->args)), Var) &&
-				get_rel_relispartition(get_index_table_oid(index_oid)));
+				(has_subclass(get_index_table_oid(index_oid)) ||
+				 (IsA(strip_relabels(linitial(op->args)), Var) &&
+				  get_rel_relispartition(get_index_table_oid(index_oid)))));
 	}
 	/* A parameter or subquery may name a parent index at run time. */
 	return true;
@@ -2346,7 +2348,13 @@ rel_score_walker(Node *node, void *arg)
 		if (!score_source_walker(linitial(((OpExpr *)node)->args), &source) &&
 			source.source != NULL && source.source->varno == context->relid &&
 			source.source->varlevelsup == 0)
+		{
+			/* A score evaluated above grouping cannot pick an arbitrary
+			 * member's index. A score that is itself grouped runs below. */
+			if (score_field_ungrouped(context, node, TableOidAttributeNumber))
+				tp_report_cannot_bind_error();
 			return true;
+		}
 	}
 	return expression_tree_walker(node, rel_score_walker, arg);
 }
@@ -2383,11 +2391,11 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 								list_length(root->processed_tlist) + 1,
 								pstrdup("bm25_ranked_field"),
 								true));
-	if (!query_preserves_score_rows(root->parse))
-		return;
 	rte = planner_rt_fetch(rel->relid, root);
-	if (rte->rtekind != RTE_RELATION ||
-		rte->relkind != RELKIND_PARTITIONED_TABLE || !rte->inh)
+	if (rte->rtekind != RTE_RELATION || !rte->inh ||
+		(rte->relkind == RELKIND_PARTITIONED_TABLE
+				 ? !query_preserves_score_rows(root->parse)
+				 : !has_subclass(rte->relid)))
 		return;
 
 	if (!rel_score_walker((Node *)root->processed_tlist, &context))
@@ -2750,7 +2758,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 		return node;
 
 	if (query != NULL && tpquery_is_explicit_index(query) && var_anchor &&
-		get_rel_relkind(query->index_oid) == RELKIND_INDEX)
+		get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
+		get_rel_relispartition(get_index_table_oid(query->index_oid)))
 	{
 		/* Validate a named leaf only after partition pruning has run. */
 		if (context->query != NULL)

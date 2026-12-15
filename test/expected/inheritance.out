@@ -100,9 +100,7 @@ SELECT bm25_dump_index('regular_bm25_idx')::text ~ 'total_docs: 2' as has_two_do
 -- Cleanup
 DROP TABLE regular_docs CASCADE;
 -- =============================================================================
--- Test 3: Inheritance scoring via find_first_child_bm25_index
--- When querying a parent index that has 0 docs, the scoring code
--- falls back to the first child's BM25 index for actual scoring.
+-- Test 3: An inherited row uses its physical table's BM25 index.
 -- =============================================================================
 CREATE TABLE inh_parent (
     id SERIAL PRIMARY KEY,
@@ -134,8 +132,7 @@ NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 4 documents, avg_length=4.50
 -- Query via parent index — should fall back to child index.
--- ORDER BY makes this an index scan, which resolves the parent in the
--- planner, so it does not reach find_first_child_bm25_index.
+-- ORDER BY lets the planner resolve the parent's ordered index scan.
 SELECT content,
        content <@> to_bm25query('fox', 'inh_parent_bm25') AS score
 FROM inh_parent
@@ -148,11 +145,8 @@ LIMIT 3;
 
 -- Standalone scoring against the storage-less parent.  Deliberately no
 -- ORDER BY: that is what forces the standalone path (the documented
--- exception for tests whose target *is* standalone scoring), which is
--- the only caller of find_first_child_bm25_index.  Scoring every row
--- exercises the parent -> first-child hop, which swaps the relation,
--- the index state, the segment snapshot and the memtable source
--- together; non-matching rows score 0.
+-- exception for tests whose target *is* standalone scoring).
+-- The row's tableoid identifies the child index; non-matches score 0.
 -- The plan assertion guards against this silently becoming an index
 -- scan, which is how the query above stopped covering this path.
 EXPLAIN (COSTS OFF)
@@ -253,9 +247,7 @@ RESET enable_seqscan;
 -- Cleanup
 DROP TABLE drift_child CASCADE;
 DROP TABLE drift_parent CASCADE;
--- 4b: Scoring fallback path (tests find_first_child_bm25_index in
--- query.c).  Parent index has 0 docs so the scorer falls back to
--- the first child index.  With attnum drift that lookup used to fail.
+-- 4b: Child index resolution must also tolerate attnum drift.
 CREATE TABLE drift2_parent (
     id SERIAL PRIMARY KEY,
     extra_col TEXT,
@@ -409,4 +401,59 @@ DROP TABLE ip, ep CASCADE;
 NOTICE:  drop cascades to 2 other objects
 DETAIL:  drop cascades to table ec
 drop cascades to table ic
+-- A nonempty parent and its child use their own statistics in both plans.
+CREATE TABLE ih_parent(id int, title text, body text);
+CREATE TABLE ih_child() INHERITS (ih_parent);
+INSERT INTO ih_parent VALUES (1, 'other', 'other');
+INSERT INTO ih_child VALUES (2, 'needle', 'other');
+CREATE INDEX ih_parent_idx ON ih_parent USING bm25(title, body)
+WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation ih_parent_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+CREATE INDEX ih_child_idx ON ih_child USING bm25(title, body)
+WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation ih_child_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+DO $$
+DECLARE
+    index_id int;
+    heap_id int;
+    index_score float8;
+    heap_score float8;
+BEGIN
+    PERFORM set_config('enable_seqscan', 'off', true);
+    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    INTO index_id, index_score FROM ih_parent
+    ORDER BY title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    LIMIT 1;
+    PERFORM set_config('enable_seqscan', 'on', true);
+    PERFORM set_config('enable_indexscan', 'off', true);
+    PERFORM set_config('enable_bitmapscan', 'off', true);
+    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    INTO heap_id, heap_score FROM ih_parent
+    ORDER BY title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    LIMIT 1;
+    IF index_id IS DISTINCT FROM 2 OR heap_id IS DISTINCT FROM index_id OR
+       heap_score IS DISTINCT FROM index_score THEN
+        RAISE EXCEPTION 'inheritance score mismatch: (%, %) vs (%, %)',
+            index_id, index_score, heap_id, heap_score;
+    END IF;
+    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    INTO heap_id, heap_score FROM ih_parent GROUP BY 1, 2 ORDER BY 2 LIMIT 1;
+    IF heap_id IS DISTINCT FROM index_id OR
+       heap_score IS DISTINCT FROM index_score THEN
+        RAISE EXCEPTION 'grouped inheritance score mismatch';
+    END IF;
+    SELECT title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    INTO heap_score FROM ONLY ih_parent ORDER BY 1 LIMIT 1;
+    IF heap_score IS DISTINCT FROM 0::float8 THEN
+        RAISE EXCEPTION 'ONLY parent used child statistics';
+    END IF;
+END $$;
+DROP TABLE ih_parent CASCADE;
+NOTICE:  drop cascades to table ih_child
 DROP EXTENSION pg_textsearch CASCADE;

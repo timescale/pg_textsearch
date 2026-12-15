@@ -743,6 +743,9 @@ $$ LANGUAGE plpgsql;
 -- A document that has no term in a clause's field contributes exactly
 -- zero for that clause (the LEFT JOIN yields NULL, which SUM skips), and
 -- the candidate set is the union of the ranked fields' postings.
+-- This reference analyzes each field with one to_tsvector() call. For
+-- fields over 256 KiB, sum per-chunk term frequencies before applying
+-- the formula; a single vector has different position limits.
 CREATE OR REPLACE FUNCTION multi_field_bm25_reference(
     p_table_name text,
     p_columns text[],

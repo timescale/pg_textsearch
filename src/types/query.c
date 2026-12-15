@@ -1587,106 +1587,50 @@ find_partition_index(Oid parent_index_oid, Oid table_oid)
 }
 
 /*
- * Find the first child BM25 index for an inheritance parent index.
- * This handles hypertables where child indexes don't have pg_inherits
- * relationship to the parent index - we find via the table hierarchy.
- * A child index must match every parent key in order; one that only shares
- * the first key column is reported rather than scored as a different field.
- *
- * Returns InvalidOid if no matching child index found.
+ * Ordinary inheritance has no parent/child index link. Resolve the matching
+ * index on this row's table, never an index on a sibling.
  */
 static Oid
-find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
+find_inherited_row_index(Relation parent, Oid table_oid)
 {
-	Relation	  inhrel;
-	SysScanDesc	  scan;
-	HeapTuple	  tuple;
-	ScanKeyData	  skey;
-	HeapTuple	  idx_tuple;
-	Form_pg_index idx_form;
-	Oid			  parent_table_oid;
-	Oid			  result	   = InvalidOid;
-	Oid			  incompatible = InvalidOid;
+	Oid			parent_index_oid = RelationGetRelid(parent);
+	Oid			parent_heap		 = parent->rd_index->indrelid;
+	List	   *descendants = find_all_inheritors(parent_heap, NoLock, NULL);
+	bool		inherited	= list_member_oid(descendants, table_oid);
+	Relation	child;
+	List	   *indexes;
+	ListCell   *lc;
+	Oid			result		 = InvalidOid;
+	Oid			incompatible = InvalidOid;
+	const char *anchor =
+			get_attname(parent_heap, parent->rd_index->indkey.values[0], true);
 
-	if (!indexed_colname)
-		return InvalidOid;
-
-	/* Get the table this index is on */
-	idx_tuple =
-			SearchSysCache1(INDEXRELID, ObjectIdGetDatum(parent_index_oid));
-	if (!HeapTupleIsValid(idx_tuple))
-		return InvalidOid;
-	idx_form		 = (Form_pg_index)GETSTRUCT(idx_tuple);
-	parent_table_oid = idx_form->indrelid;
-	ReleaseSysCache(idx_tuple);
-
-	/* Find first child table */
-	inhrel = table_open(InheritsRelationId, AccessShareLock);
-
-	ScanKeyInit(
-			&skey,
-			Anum_pg_inherits_inhparent,
-			BTEqualStrategyNumber,
-			F_OIDEQ,
-			ObjectIdGetDatum(parent_table_oid));
-
-	scan = systable_beginscan(
-			inhrel, InheritsParentIndexId, true, NULL, 1, &skey);
-
-	while ((tuple = systable_getnext(scan)) != NULL && result == InvalidOid)
+	list_free(descendants);
+	/* An unrelated value is handled by the scorer's normal anchor check. */
+	if (!inherited)
+		return parent_index_oid;
+	child	= table_open(table_oid, AccessShareLock);
+	indexes = RelationGetIndexList(child);
+	foreach (lc, indexes)
 	{
-		Form_pg_inherits inhform		 = (Form_pg_inherits)GETSTRUCT(tuple);
-		Oid				 child_table_oid = inhform->inhrelid;
-		Relation		 child_table;
-		List			*child_indexes;
-		ListCell		*lc;
+		Oid			candidate = lfirst_oid(lc);
+		const char *child_anchor;
 
-		child_table	  = table_open(child_table_oid, AccessShareLock);
-		child_indexes = RelationGetIndexList(child_table);
-
-		foreach (lc, child_indexes)
+		if (!tp_is_bm25_index(candidate))
+			continue;
+		if (tp_indexes_match_by_attribute(candidate, parent_index_oid))
 		{
-			Oid			  child_idx_oid = lfirst_oid(lc);
-			HeapTuple	  child_idx_tuple;
-			Form_pg_index child_idx_form;
-			char		 *child_colname = NULL;
-
-			if (!tp_is_bm25_index(child_idx_oid))
-				continue;
-			if (tp_indexes_match_by_attribute(child_idx_oid, parent_index_oid))
-			{
-				result = child_idx_oid;
-				break;
-			}
-
-			/*
-			 * Match by column name instead of raw attnum.
-			 * Dropped columns can cause attnum drift between
-			 * parent and child tables.
-			 */
-			child_idx_tuple = SearchSysCache1(
-					INDEXRELID, ObjectIdGetDatum(child_idx_oid));
-			if (!HeapTupleIsValid(child_idx_tuple))
-				continue;
-			child_idx_form = (Form_pg_index)GETSTRUCT(child_idx_tuple);
-			if (child_idx_form->indnatts >= 1)
-				child_colname = get_attname(
-						child_table_oid,
-						child_idx_form->indkey.values[0],
-						true);
-			ReleaseSysCache(child_idx_tuple);
-
-			if (!OidIsValid(incompatible) && child_colname &&
-				strcmp(child_colname, indexed_colname) == 0)
-				incompatible = child_idx_oid;
+			result = candidate;
+			break;
 		}
-
-		list_free(child_indexes);
-		table_close(child_table, AccessShareLock);
+		child_anchor = get_attname(
+				table_oid, tp_index_key_attno(candidate, 1, NULL), true);
+		if (!OidIsValid(incompatible) && anchor && child_anchor &&
+			strcmp(child_anchor, anchor) == 0)
+			incompatible = candidate;
 	}
-
-	systable_endscan(scan);
-	table_close(inhrel, AccessShareLock);
+	list_free(indexes);
+	table_close(child, AccessShareLock);
 
 	if (!OidIsValid(result) && OidIsValid(incompatible))
 		ereport(ERROR,
@@ -1701,6 +1645,13 @@ find_first_child_bm25_index(Oid parent_index_oid, const char *indexed_colname)
 						 "columns, WHERE predicate, text search "
 						 "configurations, k1 and b as the parent index.")));
 
+	if (!OidIsValid(result))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("no matching BM25 index on inheritance child "
+						"\"%s\" for index \"%s\"",
+						get_rel_name(table_oid),
+						get_rel_name(parent_index_oid))));
 	return result;
 }
 
@@ -1712,9 +1663,10 @@ static LeafScore *
 lookup_leaf_score(
 		ScoreCallState *state,
 		MemoryContext	context,
-		Oid				parent_index_oid,
+		Relation		parent,
 		Oid				table_oid)
 {
+	Oid			 parent_index_oid = RelationGetRelid(parent);
 	LeafScoreKey key;
 	LeafScore	*leaf;
 	Oid			 index_oid;
@@ -1740,7 +1692,10 @@ lookup_leaf_score(
 		return leaf;
 
 	/* Resolve first, so a failed lookup leaves no entry behind. */
-	index_oid		= find_partition_index(parent_index_oid, table_oid);
+	if (parent->rd_rel->relkind == RELKIND_PARTITIONED_INDEX)
+		index_oid = find_partition_index(parent_index_oid, table_oid);
+	else
+		index_oid = find_inherited_row_index(parent, table_oid);
 	leaf			= hash_search(state->leaves, &key, HASH_ENTER, NULL);
 	leaf->index_oid = index_oid;
 	leaf->cache		= NULL;
@@ -1811,11 +1766,13 @@ validate_and_open_index(
 	 * storage - they're just templates.
 	 */
 	relkind = index_rel->rd_rel->relkind;
-	if (relkind == RELKIND_PARTITIONED_INDEX)
+	if (relkind == RELKIND_PARTITIONED_INDEX ||
+		(OidIsValid(table_oid) && table_oid != index_rel->rd_index->indrelid &&
+		 has_subclass(index_rel->rd_index->indrelid)))
 	{
 		Relation   parent_rel = index_rel;
 		LeafScore *leaf		  = lookup_leaf_score(
-				  state, flinfo->fn_mcxt, index_oid, table_oid);
+				  state, flinfo->fn_mcxt, index_rel, table_oid);
 
 		index_oid		= leaf->index_oid;
 		*cache_slot_out = &leaf->cache;
@@ -1990,12 +1947,10 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	TpQueryClause	  clause = {0};
 	QueryScoreCache	 *cache;
 	QueryScoreCache **cache_slot;
-	bool			  is_partitioned;
-	char			 *indexed_colname = NULL;
-	TpFieldId		  score_field_id  = 0;
-	float8			  score_weight	  = 1.0;
-	bool			  binding		  = false;
-	int64			  anchor_desc	  = 0;
+	TpFieldId		  score_field_id = 0;
+	float8			  score_weight	 = 1.0;
+	bool			  binding		 = false;
+	int64			  anchor_desc	 = 0;
 
 	/* The anchor overload is not STRICT, so a bound field can be scored. */
 	if (PG_NARGS() >= 4 &&
@@ -2039,9 +1994,6 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			OidIsValid(tp_anchor_desc_relid(anchor_desc))))))
 		PG_RETURN_NULL();
 
-	is_partitioned =
-			(get_rel_relkind(get_tpquery_index_oid(query)) ==
-			 RELKIND_PARTITIONED_INDEX);
 	/* The planner passes the row's tableoid as an opaque internal Datum. */
 	index_rel = validate_and_open_index(
 			fcinfo->flinfo,
@@ -2129,32 +2081,6 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		}
 	}
 
-	/*
-	 * Get the indexed column name for child index matching.
-	 * We use the column name rather than the raw attnum because
-	 * dropped columns can cause attnum drift between parent and
-	 * child tables (e.g., TimescaleDB hypertables).
-	 */
-	{
-		HeapTuple	  idx_tuple;
-		Form_pg_index idx_form;
-		Oid			  lookup_oid;
-
-		lookup_oid = index_oid;
-		idx_tuple  = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(lookup_oid));
-		if (HeapTupleIsValid(idx_tuple))
-		{
-			idx_form = (Form_pg_index)GETSTRUCT(idx_tuple);
-			if (idx_form->indnatts >= 1)
-			{
-				AttrNumber attnum = idx_form->indkey.values[0];
-				indexed_colname =
-						get_attname(idx_form->indrelid, attnum, true);
-			}
-			ReleaseSysCache(idx_tuple);
-		}
-	}
-
 	PG_TRY();
 	{
 		/*
@@ -2177,35 +2103,43 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		segment_snapshot = scoring->graph;
 
 		/*
-		 * If a storage-less inheritance parent was selected, switch to its
-		 * first physical child and use its scoring snapshot.
+		 * Legacy scalar expressions can lack a row source. An empty
+		 * inheritance parent with just one descendant has one possible
+		 * physical index, even in that case.
 		 */
-		if (!is_partitioned && scoring->total_docs == 0 &&
-			indexed_colname != NULL)
+		if (scoring->total_docs == 0 &&
+			index_oid == get_tpquery_index_oid(query) &&
+			(PG_NARGS() < 3 ||
+			 PG_GETARG_OID(2) != index_rel->rd_index->indrelid) &&
+			has_subclass(index_rel->rd_index->indrelid))
 		{
-			Oid first_child_idx =
-					find_first_child_bm25_index(index_oid, indexed_colname);
+			List *tables = find_all_inheritors(
+					index_rel->rd_index->indrelid, NoLock, NULL);
 
-			if (OidIsValid(first_child_idx))
+			if (list_length(tables) == 2)
 			{
-				TpLocalIndexState *child_state = tp_get_local_index_state(
-						first_child_idx);
+				LeafScore *leaf = lookup_leaf_score(
+						fcinfo->flinfo->fn_extra,
+						fcinfo->flinfo->fn_mcxt,
+						index_rel,
+						lsecond_oid(tables));
+				Relation child = index_open(leaf->index_oid, AccessShareLock);
 
-				if (child_state && child_state->shared)
-				{
-					Relation old_rel = index_rel;
-
-					metap = NULL;
-
-					index_rel = index_open(first_child_idx, AccessShareLock);
-					index_close(old_rel, AccessShareLock);
-					index_state = child_state;
-
-					scoring =
-							tp_scoring_snapshot_get(index_rel, NULL, 0, NULL);
-					segment_snapshot = scoring->graph;
-				}
+				index_close(index_rel, AccessShareLock);
+				index_rel	= child;
+				index_oid	= leaf->index_oid;
+				cache_slot	= &leaf->cache;
+				index_state = tp_get_local_index_state(index_oid);
+				scoring = tp_scoring_snapshot_get(index_rel, NULL, 0, NULL);
+				segment_snapshot = scoring->graph;
 			}
+			else if (list_length(tables) > 2)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot determine which inheritance child "
+								"to use for standalone BM25 scoring"),
+						 errhint("Name the physical table's BM25 index.")));
+			list_free(tables);
 		}
 		cache = tp_standalone_prepare_cache(
 				cache_slot,
@@ -2221,7 +2155,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		/* A typed clause is analyzed exactly as the ordered scan does. */
 		if (tpquery_is_multifield(query))
 			(void)tpquery_analyze_clause(
-					query,
+					query_text,
 					clause,
 					text_config_oid,
 					&query_terms,
@@ -2556,7 +2490,7 @@ tpquery_clause_count(TpQuery *tpquery)
  */
 int
 tpquery_analyze_clause(
-		TpQuery		 *tpquery,
+		const char	 *query_text,
 		TpQueryClause clause,
 		Oid			  text_config_oid,
 		char	   ***terms_out,
@@ -2564,7 +2498,7 @@ tpquery_analyze_clause(
 		int			 *term_count_out)
 {
 	text *clause_text = cstring_to_text_with_len(
-			get_tpquery_text(tpquery) + clause.text_offset, clause.text_len);
+			query_text + clause.text_offset, clause.text_len);
 	int length = tp_tokenize_text(
 			clause_text,
 			text_config_oid,

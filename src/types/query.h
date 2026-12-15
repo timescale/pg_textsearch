@@ -136,10 +136,11 @@ TpQueryClause
 	 tpquery_get_validated_clause(TpQuery *tpquery, uint16 clause_index);
 bool tpquery_is_multifield(TpQuery *tpquery);
 void tpquery_validate_weight(float8 *weight);
-int	 tpquery_analyze_clause(
-		 TpQuery	  *tpquery,
-		 TpQueryClause clause,
-		 Oid		   text_config_oid,
-		 char		***terms_out,
-		 int32		 **frequencies_out,
-		 int		  *term_count_out);
+/* query_text and clause must come from the same validated query value. */
+int tpquery_analyze_clause(
+		const char	 *query_text,
+		TpQueryClause clause,
+		Oid			  text_config_oid,
+		char	   ***terms_out,
+		int32		**frequencies_out,
+		int			 *term_count_out);

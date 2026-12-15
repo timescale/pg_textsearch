@@ -723,10 +723,13 @@ partition's index is attached, and a query that names it fails with
 PostgreSQL ignores lexemes longer than 2047 bytes. This mainly affects base64
 data, long URLs, and concatenated identifiers.
 
-pg_textsearch splits raw inputs larger than 256KB at whitespace or
+pg_textsearch splits raw inputs larger than 256 KiB at whitespace or
 multibyte-character boundaries before tokenization, then merges the term
-frequencies. Text arrays are flattened with spaces before this processing and
-do not preserve element boundaries.
+frequencies. PostgreSQL's `tsvector` position limits apply separately to
+each chunk. A single `to_tsvector()` over a large field can therefore give
+different frequencies, document lengths and scores. Text arrays are
+flattened with spaces before this processing and do not preserve element
+boundaries.
 
 ### PL/pgSQL and Stored Procedures
 

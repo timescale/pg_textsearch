@@ -334,8 +334,9 @@ tp_costestimate(
 	bool			boolean_full_scan = false;
 	TSQuery			boolean_query	  = NULL;
 
-	/* Multiple Boolean scan keys are not supported. */
+	/* A scan can rank by only one query and one Boolean key. */
 	if ((!has_orderby && !has_boolean) ||
+		list_length(path->indexorderbys) > 1 ||
 		(has_boolean && list_length(path->indexclauses) != 1) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||

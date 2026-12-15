@@ -245,11 +245,13 @@ tp_build_multifield_scoring_query(
 {
 	TpScoringQuery *ranking = &so->multifield_query.ranking;
 	uint16			clause_count;
+	char		   *query_text;
 	MemoryContext	oldcontext;
 
 	Assert(metap != NULL);
 
 	clause_count = tpquery_clause_count(query);
+	query_text	 = get_tpquery_text(query);
 	oldcontext	 = MemoryContextSwitchTo(so->multifield_context);
 
 	ranking->index_oid	  = index_oid;
@@ -272,7 +274,7 @@ tp_build_multifield_scoring_query(
 		scoring_clause->field_id = clause.field_id;
 		scoring_clause->weight	 = clause.weight;
 		(void)tpquery_analyze_clause(
-				query,
+				query_text,
 				clause,
 				metap->fields[clause.field_id].text_config_oid,
 				&scoring_clause->terms,
@@ -324,8 +326,9 @@ tp_check_ranked_field_privileges(IndexScanDesc scan, TpQuery *query)
 	TpScoreScanLookup lookup = {.desc = scan};
 	MemoryContext	  scratch;
 	MemoryContext	  old;
+	uint16			  clause_count = tpquery_clause_count(query);
 
-	for (uint16 i = 0; i < tpquery_clause_count(query); i++)
+	for (uint16 i = 0; i < clause_count; i++)
 		fields = bms_add_member(
 				fields, tpquery_get_validated_clause(query, i).field_id);
 	if (so->authorized_user == userid &&
@@ -519,6 +522,11 @@ tp_beginscan(Relation index, int nkeys, int norderbys)
 {
 	IndexScanDesc scan;
 	TpScanOpaque  so;
+
+	if (norderbys > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("BM25 index scans support only one ORDER BY key")));
 
 	/*
 	 * Surface the durable "results may be incomplete" marker left by

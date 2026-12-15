@@ -490,6 +490,41 @@ SELECT bm25_dump_index('mf_stats_idx') ~
 
 DROP TABLE mf_stats_docs CASCADE;
 
+-- A quantized dead length must not leave tokens in an empty source field,
+-- including when a different merged source still has a populated body.
+CREATE TABLE mf_sparse (id int, title text, body text);
+CREATE INDEX mf_sparse_idx ON mf_sparse USING bm25 (title, body)
+WITH (text_config = 'simple', compaction = 'off');
+INSERT INTO mf_sparse VALUES (1, 'a', repeat('beta ', 41)), (2, 'b', NULL);
+SELECT bm25_spill_index('mf_sparse_idx') > 0;
+INSERT INTO mf_sparse VALUES (3, 'c', NULL);
+SELECT bm25_spill_index('mf_sparse_idx') > 0;
+DELETE FROM mf_sparse WHERE id = 1;
+VACUUM mf_sparse;
+SELECT bm25_force_merge('mf_sparse_idx');
+SELECT field_id, populated_docs, total_tokens
+FROM bm25_test_metapage_fields('mf_sparse_idx') WHERE field_id = 1;
+INSERT INTO mf_sparse VALUES (4, 'd', 'beta');
+SELECT bm25_spill_index('mf_sparse_idx') > 0;
+SELECT field_id, populated_docs, total_tokens
+FROM bm25_test_metapage_fields('mf_sparse_idx') WHERE field_id = 1;
+DROP TABLE mf_sparse;
+
+CREATE TABLE mf_sparse_mixed (id int, title text, body text);
+CREATE INDEX mf_sparse_mixed_idx ON mf_sparse_mixed USING bm25 (title, body)
+WITH (text_config = 'simple', compaction = 'off');
+INSERT INTO mf_sparse_mixed VALUES
+    (1, 'a', repeat('beta ', 41)), (2, 'b', NULL);
+SELECT bm25_spill_index('mf_sparse_mixed_idx') > 0;
+INSERT INTO mf_sparse_mixed VALUES (3, 'c', 'beta');
+SELECT bm25_spill_index('mf_sparse_mixed_idx') > 0;
+DELETE FROM mf_sparse_mixed WHERE id = 1;
+VACUUM mf_sparse_mixed;
+SELECT bm25_force_merge('mf_sparse_mixed_idx');
+SELECT field_id, populated_docs, total_tokens
+FROM bm25_test_metapage_fields('mf_sparse_mixed_idx') WHERE field_id = 1;
+DROP TABLE mf_sparse_mixed;
+
 \a
 \t
 
