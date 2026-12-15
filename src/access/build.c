@@ -40,6 +40,7 @@
 #include "index/freepage.h"
 #include "index/metapage.h"
 #include "index/registry.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/chain_source.h"
 #include "memtable/log.h"
@@ -1075,10 +1076,15 @@ static void
 tp_build_init_metapage(
 		Relation index, Oid text_config_oid, double k1, double b)
 {
+	NameData		  text_config_schema;
+	NameData		  text_config_name;
 	Buffer			  metabuf;
 	GenericXLogState *state;
 	Page			  metapage;
 	TpIndexMetaPage	  metap;
+
+	tp_text_config_qualified_name(
+			text_config_oid, &text_config_schema, &text_config_name);
 
 	/* Initialize metapage */
 	metabuf = ReadBuffer(index, P_NEW);
@@ -1089,7 +1095,8 @@ tp_build_init_metapage(
 	metapage =
 			GenericXLogRegisterBuffer(state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-	tp_init_metapage(metapage, text_config_oid);
+	tp_init_metapage(
+			metapage, text_config_oid, &text_config_schema, &text_config_name);
 	metap	  = (TpIndexMetaPage)PageGetContents(metapage);
 	metap->k1 = k1;
 	metap->b  = b;
@@ -1951,6 +1958,8 @@ tp_buildempty(Relation index)
 	TpIndexMetaPage metap;
 	char		   *text_config_name = NULL;
 	Oid				text_config_oid	 = InvalidOid;
+	NameData		text_config_schema;
+	NameData		qualified_config_name;
 
 	/* Extract options from index */
 	options = (TpOptions *)index->rd_options;
@@ -1990,6 +1999,9 @@ tp_buildempty(Relation index)
 						 "bm25(column) WITH (text_config='english')")));
 	}
 
+	tp_text_config_qualified_name(
+			text_config_oid, &text_config_schema, &qualified_config_name);
+
 	/* Create and initialize the metapage */
 	metabuf = ReadBufferExtended(index, INIT_FORKNUM, P_NEW, RBM_NORMAL, NULL);
 	Assert(BufferGetBlockNumber(metabuf) == TP_METAPAGE_BLKNO);
@@ -2002,7 +2014,11 @@ tp_buildempty(Relation index)
 		metapage = GenericXLogRegisterBuffer(
 				state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-		tp_init_metapage(metapage, text_config_oid);
+		tp_init_metapage(
+				metapage,
+				text_config_oid,
+				&text_config_schema,
+				&qualified_config_name);
 
 		/* Set additional parameters after init */
 		metap	  = (TpIndexMetaPage)PageGetContents(metapage);
