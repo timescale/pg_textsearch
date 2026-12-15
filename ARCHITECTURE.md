@@ -241,9 +241,10 @@ Marked input validates strictly, with no error-to-legacy fallback.
 Constructors and binary I/O keep their earlier layouts for legacy values, but
 the text output of every value changes, legacy values included: earlier
 releases printed `<unqualified index>:<text>` or the bare text. The envelope
-makes casts, COPY and pg_dump restore independent of search path and
-identifier punctuation; earlier releases cannot parse it (see
-[UPGRADING.md](UPGRADING.md)).
+makes name resolution independent of search path and identifier punctuation.
+The named index must already exist when a value is read. A default restore
+loads table data before creating indexes; for stored index-bound values,
+reorder the restore as described in [UPGRADING.md](UPGRADING.md).
 
 The ranking contract:
 

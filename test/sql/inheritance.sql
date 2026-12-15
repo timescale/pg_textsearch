@@ -287,9 +287,11 @@ DROP TABLE ip, ep CASCADE;
 
 -- A nonempty parent and its child use their own statistics in both plans.
 CREATE TABLE ih_parent(id int, title text, body text);
-CREATE TABLE ih_child() INHERITS (ih_parent);
+-- The matching parent is not the first pg_inherits entry; key attnums shift.
+CREATE TABLE ih_other(extra int);
+CREATE TABLE ih_child() INHERITS (ih_other, ih_parent);
 INSERT INTO ih_parent VALUES (1, 'other', 'other');
-INSERT INTO ih_child VALUES (2, 'needle', 'other');
+INSERT INTO ih_child(id, title, body) VALUES (2, 'needle', 'other');
 CREATE INDEX ih_parent_idx ON ih_parent USING bm25(title, body)
 WITH (text_config = 'simple');
 CREATE INDEX ih_child_idx ON ih_child USING bm25(title, body)
@@ -300,12 +302,16 @@ DECLARE
     heap_id int;
     index_score float8;
     heap_score float8;
+    implicit_index_score float8;
+    group_table oid;
 BEGIN
     PERFORM set_config('enable_seqscan', 'off', true);
     SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
     INTO index_id, index_score FROM ih_parent
     ORDER BY title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
     LIMIT 1;
+    SELECT title <@> 'needle' AS s INTO implicit_index_score FROM ih_parent
+    ORDER BY s LIMIT 1;
     PERFORM set_config('enable_seqscan', 'on', true);
     PERFORM set_config('enable_indexscan', 'off', true);
     PERFORM set_config('enable_bitmapscan', 'off', true);
@@ -317,6 +323,21 @@ BEGIN
        heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'inheritance score mismatch: (%, %) vs (%, %)',
             index_id, index_score, heap_id, heap_score;
+    END IF;
+    SELECT id, title <@> 'needle' AS s INTO heap_id, heap_score FROM ih_parent
+    ORDER BY s LIMIT 1;
+    IF heap_id IS DISTINCT FROM 2 OR (heap_score < 0) IS NOT TRUE OR
+       heap_score IS DISTINCT FROM implicit_index_score THEN
+        RAISE EXCEPTION 'implicit inheritance score mismatch: (%, %) vs %',
+            heap_id, heap_score, implicit_index_score;
+    END IF;
+    SELECT tableoid::regclass, title <@> bm25_query(
+        'ih_parent_idx', bm25_field(1, 'needle')) AS s
+    INTO group_table, heap_score FROM ih_parent
+    GROUP BY title, tableoid ORDER BY s LIMIT 1;
+    IF group_table IS DISTINCT FROM 'ih_child'::regclass OR
+       heap_score IS DISTINCT FROM index_score THEN
+        RAISE EXCEPTION 'grouped tableoid lost its physical score';
     END IF;
     SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
     INTO heap_id, heap_score FROM ih_parent GROUP BY 1, 2 ORDER BY 2 LIMIT 1;
@@ -330,5 +351,9 @@ BEGIN
         RAISE EXCEPTION 'ONLY parent used child statistics';
     END IF;
 END $$;
-DROP TABLE ih_parent CASCADE;
+-- Grouping one score must not lend its row identity to a different score.
+SELECT title, title <@> bm25_query('ih_parent_idx',bm25_field(1,'other')) AS z,
+       title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) AS k
+FROM ih_parent GROUP BY 1,2 ORDER BY k;
+DROP TABLE ih_parent, ih_other CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

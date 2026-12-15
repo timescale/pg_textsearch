@@ -45,6 +45,14 @@ SELECT id, q::text AS original_query FROM query_export ORDER BY id;
 SELECT q::text::bm25query = q AS typed_text_roundtrip_match
 FROM query_export WHERE id = 3;
 
+SET extra_float_digits = 0;
+\a
+SELECT q::text::bm25query = q AS precise_weight_roundtrip
+FROM (SELECT bm25_query('binary_io_idx',
+             bm25_field(1, 'a', 1.0000000000000002)) AS q) s;
+\a
+RESET extra_float_digits;
+
 WITH semicolon_query AS (
     SELECT bm25_query(
         'binary_io_idx',

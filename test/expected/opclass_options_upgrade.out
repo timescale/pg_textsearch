@@ -12,8 +12,8 @@
 -- (no 1.6.0 base script and no 1.6.0 binary), so this models the
 -- pre-upgrade state exactly: an operator class built WITHOUT support
 -- function 10, which is what a 1.6.0 installation's bm25 opclass is.
--- test/scripts/upgrade_sql_source.sh pins that the statement applied
--- below is the one the upgrade script actually ships, uncommented.
+-- The upgrade suite also checks both installed operator families after
+-- running the actual ALTER EXTENSION UPDATE.
 --
 -- Two probe classes are used rather than one, because a backend
 -- caches an operator class's support procedures on first lookup: the
@@ -118,9 +118,8 @@ key1 simple literal: 1
 -- statements below are the ones that script ships, in the order it
 -- ships them, replayed into a probe schema.  The only edit is
 -- MODULE_PATHNAME, which the extension machinery expands and a plain
--- SQL file has to spell out.  test/scripts/upgrade_sql_source.sh pins
--- that these are the shipped statements, uncommented, in dependency
--- order, and identical to the install script's.
+-- SQL file has to spell out. The upgrade suite compares the resulting
+-- catalog with a fresh installation and runs weighted queries.
 -- =========================================================================
 CREATE SCHEMA probe_upg;
 SET search_path = probe_upg, public;

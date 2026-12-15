@@ -160,15 +160,12 @@ install-test-injection test-injection-sql test-injection-shell:
 endif
 
 # SQL regression tests
-test installcheck test-local: test-upgrade-sql test-cleanup-status
-
-test-upgrade-sql:
-	@bash test/scripts/upgrade_sql_source.sh
+test installcheck test-local: test-cleanup-status
 
 test-cleanup-status:
 	@bash test/scripts/cleanup_status_source.sh
 
-.PHONY: test-upgrade-sql test-cleanup-status
+.PHONY: test-cleanup-status
 
 test: test-replication-transport test-segment-io-limits \
 	test-compression test-mixed-update-query-benchmark \

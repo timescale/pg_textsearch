@@ -49,8 +49,8 @@ ALTER OPERATOR FAMILY @extschema@.text_array_bm25_ops USING bm25
 -- stay that way, so a fresh and an upgraded installation expose one
 -- surface.  Order matters: the whole script runs as one transaction,
 -- and the composite type has to exist before a function can return it.
--- test/scripts/upgrade_sql_source.sh pins both properties, and
--- test/sql/opclass_options_upgrade.sql executes these statements.
+-- The upgrade test compares the installed catalogs and ranks with these
+-- constructors after ALTER EXTENSION UPDATE.
 CREATE TYPE @extschema@.bm25field AS (
     position integer,
     query_text text,
@@ -73,8 +73,8 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 
 -- Planner-only overloads that also carry the scored column, so a heap
 -- fallback validates a run-time query value's anchor like an index scan.
--- Their variadic arguments are an int8 anchor descriptor followed by
--- (attno, value) pairs of the row's candidate clause fields.
+-- Their variadic arguments are an int8 anchor descriptor and an optional
+-- record containing the row's candidate clause fields.
 -- SQL cannot construct an internal value, so callers cannot supply one.
 -- Not STRICT: a bound clause field is scored even when the anchor is NULL.
 CREATE FUNCTION @extschema@.bm25_text_bm25query_score(

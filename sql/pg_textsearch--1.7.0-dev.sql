@@ -174,8 +174,8 @@ LANGUAGE C STABLE STRICT PARALLEL UNSAFE COST 1000;
 
 -- Planner-only overload that also carries the scored column, so a heap
 -- fallback validates a run-time query value's anchor like an index scan.
--- Its variadic arguments are an int8 anchor descriptor followed by (attno,
--- value) pairs of the row's candidate clause fields.
+-- Its variadic arguments are an int8 anchor descriptor and an optional
+-- record containing the row's candidate clause fields.
 -- Not STRICT: a bound clause field is scored even when the anchor is NULL.
 CREATE FUNCTION @extschema@.bm25_text_bm25query_score(
     text, @extschema@.bm25query, internal, VARIADIC "any")

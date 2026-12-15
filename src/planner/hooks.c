@@ -1537,7 +1537,8 @@ typedef struct PartitionScoreContext
 	Query		 *root; /* the query whose sort keys are followed */
 	/* (owning query, score) pairs, matched only within their owner */
 	List *ordering_scores;
-	List *ranked_scores; /* every score a sort clause ranks by */
+	List *ranked_scores;  /* every score a sort clause ranks by */
+	List *unbound_scores; /* run-time scores below opaque sort inputs */
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
 	/* the followed input is a VALUES entry or function, not a scan */
@@ -1720,6 +1721,7 @@ score_needs_partition_context(OpExpr *op, BM25OidCache *oids)
 		Const	*value = (Const *)right;
 		TpQuery *query;
 		Oid		 index_oid;
+		Oid		 table_oid;
 		char	 relkind;
 
 		if (value->constisnull)
@@ -1727,11 +1729,13 @@ score_needs_partition_context(OpExpr *op, BM25OidCache *oids)
 		query	  = (TpQuery *)DatumGetPointer(value->constvalue);
 		index_oid = get_tpquery_index_oid(query);
 		relkind	  = get_rel_relkind(index_oid);
-		return relkind == RELKIND_PARTITIONED_INDEX ||
-			   (relkind == RELKIND_INDEX && tpquery_is_explicit_index(query) &&
-				(has_subclass(get_index_table_oid(index_oid)) ||
-				 (IsA(strip_relabels(linitial(op->args)), Var) &&
-				  get_rel_relispartition(get_index_table_oid(index_oid)))));
+		if (relkind != RELKIND_INDEX)
+			return relkind == RELKIND_PARTITIONED_INDEX;
+		table_oid = get_index_table_oid(index_oid);
+		return has_subclass(table_oid) ||
+			   (tpquery_is_explicit_index(query) &&
+				IsA(strip_relabels(linitial(op->args)), Var) &&
+				get_rel_relispartition(table_oid));
 	}
 	/* A parameter or subquery may name a parent index at run time. */
 	return true;
@@ -1853,10 +1857,29 @@ score_plan_attribute(Node *expr, Plan *plan, List *rtable, AttrNumber attnum)
 
 		if (IsA(tle->expr, Var))
 		{
-			Var *var = (Var *)tle->expr;
+			Var	 *var	 = (Var *)tle->expr;
+			Var	 *origin = var;
+			Plan *input	 = plan;
 
-			if (var->varnosyn == source && var->varattnosyn == attnum)
-				return copyObject(tle->expr);
+			/* Grouping can replace a key with an anonymous input slot. */
+			while (!origin->varnosyn &&
+				   (origin->varno == OUTER_VAR || origin->varno == INNER_VAR))
+			{
+				TargetEntry *slot;
+
+				input = origin->varno == OUTER_VAR ? input->lefttree
+												   : input->righttree;
+				if (input == NULL)
+					break;
+				slot = get_tle_by_resno(input->targetlist, origin->varattno);
+				if (slot == NULL || !IsA(slot->expr, Var))
+					break;
+				origin = (Var *)slot->expr;
+			}
+			if ((origin->varnosyn == source &&
+				 origin->varattnosyn == attnum) ||
+				(origin->varno == (int)source && origin->varattno == attnum))
+				return (Expr *)copyObject(var);
 		}
 	}
 	return NULL;
@@ -1874,14 +1897,23 @@ score_needs_field_input(OpExpr *op, BM25OidCache *oids)
 
 /* A sort key that cannot be followed must not hide an unbound field score. */
 static bool
-reject_unbound_score(Node *expr, void *oids)
+reject_unbound_score(Node *expr, void *arg)
 {
+	PartitionScoreContext *context = arg;
+
 	if (expr == NULL || IsA(expr, Aggref) || IsA(expr, WindowFunc) ||
 		IsA(expr, SubLink))
 		return false;
-	if (IsA(expr, OpExpr) && score_needs_field_input((OpExpr *)expr, oids))
-		tp_report_cannot_bind_error();
-	return expression_tree_walker(expr, reject_unbound_score, oids);
+	if (is_bm25_score_opexpr(expr, context->oids))
+	{
+		if (score_needs_field_input((OpExpr *)expr, context->oids))
+			tp_report_cannot_bind_error();
+		/* For a parameter the executor checks the actual clause field. */
+		if (extract_tpquery_from_expr(expr, context->oids) == NULL)
+			context->unbound_scores =
+					list_append_unique_ptr(context->unbound_scores, expr);
+	}
+	return expression_tree_walker(expr, reject_unbound_score, arg);
 }
 
 /*
@@ -1953,8 +1985,7 @@ collect_ordering_score(
 
 		if (reject)
 		{
-			if (score_needs_field_input((OpExpr *)expr, context->oids))
-				tp_report_cannot_bind_error();
+			reject_unbound_score(expr, context);
 			return;
 		}
 		/* The query defining a score owns it, even through a Var. */
@@ -2161,7 +2192,7 @@ collect_ordering_score(
 		return;
 	/* RETURNING scores the modified row, whose fields are not carried. */
 	if (subquery->commandType != CMD_SELECT)
-		reject_unbound_score((Node *)tle->expr, context->oids);
+		reject_unbound_score((Node *)tle->expr, context);
 	/* A recursive CTE's rows come from its work table, not a scan. */
 	context->rows_preserved = preserved && !recursive &&
 							  (subquery->setOperations != NULL ||
@@ -2211,6 +2242,7 @@ typedef struct RelScoreContext
 	int			  relid;
 	PlannerInfo	 *root;
 	List		 *field_inputs;
+	bool		  needs_tableoid;
 } RelScoreContext;
 
 /* Carry a ranked clause field column of the rel as a resjunk target. */
@@ -2353,7 +2385,7 @@ rel_score_walker(Node *node, void *arg)
 			 * member's index. A score that is itself grouped runs below. */
 			if (score_field_ungrouped(context, node, TableOidAttributeNumber))
 				tp_report_cannot_bind_error();
-			return true;
+			context->needs_tableoid = true;
 		}
 	}
 	return expression_tree_walker(node, rel_score_walker, arg);
@@ -2398,7 +2430,8 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 				 : !has_subclass(rte->relid)))
 		return;
 
-	if (!rel_score_walker((Node *)root->processed_tlist, &context))
+	rel_score_walker((Node *)root->processed_tlist, &context);
+	if (!context.needs_tableoid)
 		return;
 
 	foreach (lc, root->processed_tlist)
@@ -2506,7 +2539,7 @@ bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
 }
 
 /*
- * Append (attno, field text) pairs for the anchor table's columns that a
+ * Carry one record of named fields for the anchor table's columns that a
  * BM25 index led by the anchor indexes after its first key; the scorer reads
  * the one its clause field names.  A plan node supplies the columns it
  * carries; in a Query they are columns of the anchor's own RTE.
@@ -2522,6 +2555,11 @@ append_ranked_fields(
 {
 	List	 *fields = tp_anchor_field_attnos(relid, anchor_attno);
 	ListCell *lc;
+	RowExpr	 *row = makeNode(RowExpr);
+
+	row->row_typeid = RECORDOID;
+	row->row_format = COERCE_IMPLICIT_CAST;
+	row->location	= -1;
 
 	foreach (lc, fields)
 	{
@@ -2557,20 +2595,13 @@ append_ranked_fields(
 		text = input == NULL ? NULL : ranked_field_text(input);
 		if (text == NULL)
 			continue;
-		args =
-				lappend(args,
-						makeConst(
-								INT2OID,
-								-1,
-								InvalidOid,
-								sizeof(int16),
-								Int16GetDatum(attno),
-								false,
-								true));
-		args = lappend(args, text);
+		row->args = lappend(row->args, text);
+		row->colnames =
+				lappend(row->colnames,
+						makeString(get_attname(relid, attno, false)));
 	}
 	list_free(fields);
-	return args;
+	return row->args == NIL ? args : lappend(args, row);
 }
 
 /*
@@ -2659,6 +2690,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	Oid					   funcid;
 	bool				   ordering;
 	bool				   ranked;
+	bool				   unbound;
 	bool				   anchored = false;
 	bool				   needs_context;
 	bool				   var_anchor;
@@ -2689,7 +2721,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 	 * projection ultimately evaluates.
 	 */
 	ordering = score_listed(context->ordering_scores, context->query, node);
-	ranked	 = score_listed(context->ranked_scores, context->query, node);
+	unbound	 = list_member_ptr(context->unbound_scores, node);
+	ranked	 = unbound ||
+			 score_listed(context->ranked_scores, context->query, node);
 
 	if (context->query != NULL && !context->row_level &&
 		(IsA(node, Aggref) || node == (Node *)context->query->jointree))
@@ -2720,7 +2754,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 	if (ranked && IsA(node, OpExpr))
 		((OpExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
-	if (ordering || !IsA(node, OpExpr))
+	if ((ordering && !unbound) || !IsA(node, OpExpr))
 		return node;
 	op	  = (OpExpr *)node;
 	query = extract_tpquery_from_expr(node, context->oids);
@@ -2753,7 +2787,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		bind_empty_first_field(op, query, ranked);
 	if (!needs_context)
 		return node;
-	if (context->query != NULL && !context->row_level &&
+	if (context->query != NULL && !context->row_level && !unbound &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 
@@ -2874,7 +2908,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 								Int64GetDatum(desc),
 								false,
 								get_typbyval(INT8OID)));
-		if (ranked && OidIsValid(anchor_relid))
+		if (ranked && !unbound && OidIsValid(anchor_relid))
 			op->args = append_ranked_fields(
 					op->args,
 					anchor_relid,

@@ -22,6 +22,8 @@
 #include <catalog/pg_proc.h>
 #include <commands/defrem.h>
 #include <common/int.h>
+#include <common/shortest_dec.h>
+#include <executor/spi.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <lib/stringinfo.h>
@@ -45,6 +47,7 @@
 #include <utils/regproc.h>
 #include <utils/rel.h>
 #include <utils/syscache.h>
+#include <utils/typcache.h>
 #include <varatt.h>
 
 #include "access/am.h"
@@ -131,7 +134,8 @@ typedef struct ScoreCallState
 	Oid				 anchor_index; /* last anchor validated at this site */
 	int64			 anchor_desc;
 	int32			 anchor_field; /* 1 + typed clause field, or 0 */
-	int				 anchor_arg;   /* argument holding the bound field */
+	int				 anchor_attr; /* attribute in the planner's field record */
+	bool			 anchor_array;
 } ScoreCallState;
 
 typedef struct TpFieldInput
@@ -1058,13 +1062,12 @@ tpquery_out(PG_FUNCTION_ARGS)
 		for (uint16 i = 0; i < clause_count; i++)
 		{
 			TpQueryClause clause = tpquery_get_validated_clause(tpquery, i);
-			char		 *weight_text;
+			char		  weight_text[DOUBLE_SHORTEST_DECIMAL_LEN];
 
 			if (i > 0)
 				appendStringInfoChar(str, ';');
 
-			weight_text = DatumGetCString(DirectFunctionCall1(
-					float8out, Float8GetDatum(clause.weight)));
+			double_to_shortest_decimal_buf(clause.weight, weight_text);
 			appendStringInfo(
 					str,
 					"%u:%s:",
@@ -1949,32 +1952,37 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	QueryScoreCache **cache_slot;
 	TpFieldId		  score_field_id = 0;
 	float8			  score_weight	 = 1.0;
-	bool			  binding		 = false;
-	int64			  anchor_desc	 = 0;
+	bool			  typed;
+	bool			  binding	  = false;
+	int64			  anchor_desc = 0;
 
 	/* The anchor overload is not STRICT, so a bound field can be scored. */
 	if (PG_NARGS() >= 4 &&
 		(PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3)))
 		PG_RETURN_NULL();
 	query	   = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
-	query_text = get_tpquery_text(query);
+	typed	   = tpquery_validated_is_v3(query);
+	query_text = typed ? tpquery_v3_text_ptr(query)
+					   : tpquery_legacy_text_ptr(query);
 
-	if (tpquery_is_multifield(query))
+	if (typed)
 	{
-		if (tpquery_clause_count(query) != 1)
+		uint16 clause_count = tpquery_v3_clause_count_raw(query);
+
+		if (clause_count != 1)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("standalone scoring with a weighted bm25query "
 							"requires exactly one field clause"),
 					 errdetail(
 							 "The supplied bm25query has %u clauses.",
-							 tpquery_clause_count(query)),
+							 clause_count),
 					 errhint("Use a single bm25_field() clause.  A "
 							 "multi-clause query can only order a BM25 "
 							 "index scan, repeated unchanged in the select "
 							 "list if at all, and not under FOR UPDATE, FOR "
 							 "SHARE, UPDATE, DELETE or MERGE.")));
-		clause		   = tpquery_get_clause(query, 0);
+		clause		   = tpquery_get_validated_clause(query, 0);
 		score_field_id = clause.field_id;
 		score_weight   = clause.weight;
 	}
@@ -1989,9 +1997,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	 */
 	if (PG_ARGISNULL(0) &&
 		!(PG_NARGS() >= 4 &&
-		  (tpquery_is_multifield(query) ||
-		   (tp_anchor_desc_ranked(anchor_desc) &&
-			OidIsValid(tp_anchor_desc_relid(anchor_desc))))))
+		  (typed || (tp_anchor_desc_ranked(anchor_desc) &&
+					 OidIsValid(tp_anchor_desc_relid(anchor_desc))))))
 		PG_RETURN_NULL();
 
 	/* The planner passes the row's tableoid as an opaque internal Datum. */
@@ -2006,63 +2013,69 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	/*
 	 * A planner-supplied anchor (relid << 32 | attno << 16 | ordering) lets
 	 * a heap fallback validate a run-time query value like an index scan.
-	 * The (attno, value) pairs after it carry the anchor table's other
-	 * indexed columns, from which a ranked clause field is scored.
+	 * One optional record carries the other indexed columns by name,
+	 * without one function argument per candidate column.
 	 */
 	if (PG_NARGS() >= 4)
 	{
 		ScoreCallState *state = fcinfo->flinfo->fn_extra;
 		int64			desc  = anchor_desc;
 		Oid				named = get_tpquery_index_oid(query);
-		bool			typed = tpquery_is_multifield(query);
 		int32			field = typed ? score_field_id + 1 : 0;
 		Oid				relid = tp_anchor_desc_relid(desc);
 
 		if (state->anchor_index != named || state->anchor_desc != desc ||
 			state->anchor_field != field)
 		{
+			int slot = 0;
+
 			tp_validate_anchor(
 					named,
 					relid,
 					tp_anchor_desc_attno(desc),
 					typed,
 					tp_anchor_desc_ranked(desc));
-			state->anchor_arg = 0;
 			if (binding)
 			{
 				Oid		   index_table;
 				AttrNumber attno = tp_index_key_attno(
 						named, score_field_id + 1, &index_table);
-				int i;
+				HeapTupleHeader row;
+				TupleDesc		fields;
 
-				if (index_table != relid)
-					attno = get_attnum(
-							relid, get_attname(index_table, attno, false));
-				for (i = 4; i + 1 < PG_NARGS(); i += 2)
-				{
-					if (!PG_ARGISNULL(i) && PG_GETARG_INT16(i) == attno)
-					{
-						state->anchor_arg = i + 1;
-						break;
-					}
-				}
-				if (state->anchor_arg == 0)
+				if (attno <= 0 || PG_NARGS() != 5 || PG_ARGISNULL(4))
+					tp_report_cannot_bind_error();
+				row	   = PG_GETARG_HEAPTUPLEHEADER(4);
+				fields = lookup_rowtype_tupdesc(
+						HeapTupleHeaderGetTypeId(row),
+						HeapTupleHeaderGetTypMod(row));
+				slot = SPI_fnumber(
+						fields, get_attname(index_table, attno, false));
+				if (slot > 0)
+					state->anchor_array =
+							TupleDescAttr(fields, slot - 1)->atttypid ==
+							TEXTARRAYOID;
+				ReleaseTupleDesc(fields);
+				if (slot <= 0)
 					tp_report_cannot_bind_error();
 			}
+			state->anchor_attr	= slot;
 			state->anchor_index = named;
 			state->anchor_desc	= desc;
 			state->anchor_field = field;
 		}
-		if (state->anchor_arg > 0)
+		if (state->anchor_attr > 0)
 		{
-			int arg = state->anchor_arg;
+			bool  isnull;
+			Datum field = GetAttributeByNum(
+					PG_GETARG_HEAPTUPLEHEADER(4), state->anchor_attr, &isnull);
 
-			if (PG_ARGISNULL(arg))
+			if (isnull)
 				text_arg = cstring_to_text("");
-			else if (get_fn_expr_argtype(fcinfo->flinfo, arg) == TEXTARRAYOID)
-				text_arg = tp_flatten_text_array(PG_GETARG_DATUM(arg));
+			else if (state->anchor_array)
+				text_arg = tp_flatten_text_array(field);
 			else
-				text_arg = PG_GETARG_TEXT_PP(arg);
+				text_arg = DatumGetTextPP(field);
 		}
 	}
 	if (text_arg == NULL)
@@ -2070,9 +2083,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		/* A ranked typed clause scores a NULL row as the empty field. */
 		if (!PG_ARGISNULL(0))
 			text_arg = PG_GETARG_TEXT_PP(0);
-		else if (
-				tpquery_is_multifield(query) &&
-				tp_anchor_desc_ranked(anchor_desc))
+		else if (typed && tp_anchor_desc_ranked(anchor_desc))
 			text_arg = cstring_to_text("");
 		else
 		{
@@ -2153,7 +2164,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				&avg_doc_len);
 
 		/* A typed clause is analyzed exactly as the ordered scan does. */
-		if (tpquery_is_multifield(query))
+		if (typed)
 			(void)tpquery_analyze_clause(
 					query_text,
 					clause,
@@ -2277,7 +2288,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			 * A typed clause rounds each term in float4 like the index
 			 * scan's term_weighted_score(); legacy keeps its double path.
 			 */
-			if (!tpquery_is_multifield(query))
+			if (!typed)
 				term_score = calculate_term_score(
 						tf,
 						idf,

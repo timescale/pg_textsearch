@@ -240,6 +240,24 @@ and `pg_dump` output of stored values and literal `bm25query` constants.
 Input stays compatible: the earlier `index_name:query` and bare-text forms
 are still accepted, with the first colon separating the index name.
 
+**Restoring stored index-bound queries on the same version:** input resolves
+the index name immediately. A default `pg_dump` restore into an empty
+database loads table data before indexes, so `COPY` of a stored query can
+fail with `index ... does not exist`. For example, if `public.saved` holds
+queries naming `public.docs_bm`, use a custom-format dump:
+
+```sh
+pg_dump -Fc -f backup.dump source_db
+pg_restore -l backup.dump > restore.list
+# Move the TABLE DATA line for public.saved immediately after the INDEX
+# line for public.docs_bm. Leave the other entries in dependency order.
+createdb -T template0 target_db
+pg_restore --exit-on-error -L restore.list -d target_db backup.dump
+```
+
+For several referenced indexes, load the saved queries after all those
+indexes exist. Unbound query values do not need this ordering.
+
 The new text cannot be read by earlier releases, which treat
 `pg_textsearch.query.v2` as an index name and fail with
 `index "pg_textsearch.query.v2" does not exist`. A dump or text-format

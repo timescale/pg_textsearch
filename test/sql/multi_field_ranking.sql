@@ -2050,6 +2050,16 @@ ORDER BY v.s, a.id;
 -- Nor can a function in FROM; another of its columns is not a ranking.
 SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
 ORDER BY u.s, t.id;
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_hidden(bm25query) AS
+SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[t.title <@> $1]) u(s)
+ORDER BY u.s, t.id LIMIT 1;
+\a
+EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(2,'running')));
+EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(1,'running')));
+\a
+DEALLOCATE mf_hidden;
+RESET plan_cache_mode;
 SELECT t.id, u.s FROM mf_rank_fallback t,
      JSON_TABLE(jsonb_build_object('s', :mf_score), '$'
                 COLUMNS (s float8 PATH '$.s')) AS u
@@ -2109,6 +2119,32 @@ WITH m AS (MERGE INTO mf_rank_fallback t USING (:mf_rows) sub ON t.id = sub.id
 SELECT * FROM m ORDER BY s, id;
 ROLLBACK;
 DROP TABLE mf_rank_fallback;
+
+-- A generic heap plan can select any later field, even when two indexes
+-- together cover more columns than fit as individual scorer arguments.
+SELECT format('CREATE TABLE mf_wide(id int, t text, %s)',
+    string_agg(format('f%s text', i), ', ' ORDER BY i))
+FROM generate_series(1,49) i \gexec
+INSERT INTO mf_wide(id,t,f49) VALUES (1,'needle',NULL),(2,NULL,'needle');
+SELECT format('CREATE INDEX mf_wide_%s ON mf_wide USING bm25(t,%s)
+               WITH (text_config=''simple'')', part,
+              string_agg(format('f%s', i), ',' ORDER BY i))
+FROM (SELECT i, (i-1)/25 AS part FROM generate_series(1,49) i) s
+GROUP BY part ORDER BY part \gexec
+SET plan_cache_mode = force_generic_plan;
+SET enable_indexscan = off;
+SET enable_seqscan = on;
+PREPARE mf_wide_q(bm25query) AS
+SELECT id FROM mf_wide ORDER BY t <@> $1, id LIMIT 1;
+\a
+EXECUTE mf_wide_q(bm25_query('mf_wide_0', bm25_field(1,'needle')));
+EXECUTE mf_wide_q(bm25_query('mf_wide_1', bm25_field(25,'needle')));
+\a
+DEALLOCATE mf_wide_q;
+RESET plan_cache_mode;
+RESET enable_indexscan;
+RESET enable_seqscan;
+DROP TABLE mf_wide;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);
 INSERT INTO mf_rank_array VALUES
@@ -3466,7 +3502,9 @@ SELECT pg_temp.mfm_part_plan();
 RESET enable_seqscan;
 SET enable_indexscan = off;
 SET enable_bitmapscan = off;
+\a
 SELECT pg_temp.mfm_part_plan();
+\a
 RESET enable_indexscan;
 RESET enable_bitmapscan;
 RESET plan_cache_mode;

@@ -36,12 +36,6 @@
 #include "index/resolve.h"
 
 /*
- * Maximum depth for walking inheritance hierarchies.
- * Prevents infinite loops in case of catalog corruption.
- */
-#define MAX_INHERITANCE_DEPTH 32
-
-/*
  * Get the appropriate index name for the given index relation.
  * Returns a qualified name (schema.index) if the index is not visible
  * in the search path, otherwise returns just the index name.
@@ -287,31 +281,36 @@ tp_check_index_read_privilege(Relation index, const Bitmapset *fields)
 	bms_free(attnos);
 }
 
-/* Return relid's first inheritance parent, or InvalidOid at the top. */
-static Oid
-first_parent_oid(Relation inhrel, Oid relid)
+/* Include relid and all its ancestors, visiting shared ancestors once. */
+static List *
+relation_ancestors(Oid relid)
 {
-	SysScanDesc scan;
-	ScanKeyData key;
-	HeapTuple	tuple;
-	Oid			parent_oid = InvalidOid;
+	Relation  inhrel	= table_open(InheritsRelationId, AccessShareLock);
+	List	 *relations = list_make1_oid(relid);
+	ListCell *lc;
 
-	ScanKeyInit(
-			&key,
-			Anum_pg_inherits_inhrelid,
-			BTEqualStrategyNumber,
-			F_OIDEQ,
-			ObjectIdGetDatum(relid));
+	foreach (lc, relations)
+	{
+		ScanKeyData key;
+		SysScanDesc scan;
+		HeapTuple	tuple;
 
-	scan = systable_beginscan(
-			inhrel, InheritsRelidSeqnoIndexId, true, NULL, 1, &key);
-
-	tuple = systable_getnext(scan);
-	if (HeapTupleIsValid(tuple))
-		parent_oid = ((Form_pg_inherits)GETSTRUCT(tuple))->inhparent;
-
-	systable_endscan(scan);
-	return parent_oid;
+		ScanKeyInit(
+				&key,
+				Anum_pg_inherits_inhrelid,
+				BTEqualStrategyNumber,
+				F_OIDEQ,
+				ObjectIdGetDatum(lfirst_oid(lc)));
+		scan = systable_beginscan(
+				inhrel, InheritsRelidSeqnoIndexId, true, NULL, 1, &key);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+			relations = list_append_unique_oid(
+					relations,
+					((Form_pg_inherits)GETSTRUCT(tuple))->inhparent);
+		systable_endscan(scan);
+	}
+	table_close(inhrel, AccessShareLock);
+	return relations;
 }
 
 /*
@@ -321,34 +320,15 @@ first_parent_oid(Relation inhrel, Oid relid)
 static bool
 oid_inherits_from(Oid child_oid, Oid ancestor_oid)
 {
-	Relation inhrel;
-	Oid		 current_oid = child_oid;
-	bool	 found		 = false;
-	int		 depth		 = MAX_INHERITANCE_DEPTH;
+	List *relations;
+	bool  found;
 
 	if (child_oid == ancestor_oid)
 		return true;
 
-	inhrel = table_open(InheritsRelationId, AccessShareLock);
-
-	while (depth-- > 0)
-	{
-		Oid parent_oid = first_parent_oid(inhrel, current_oid);
-
-		if (!OidIsValid(parent_oid))
-			break; /* Reached top of hierarchy */
-
-		if (parent_oid == ancestor_oid)
-		{
-			found = true;
-			break;
-		}
-
-		current_oid = parent_oid;
-	}
-
-	table_close(inhrel, AccessShareLock);
-
+	relations = relation_ancestors(child_oid);
+	found	  = list_member_oid(relations, ancestor_oid);
+	list_free(relations);
 	return found;
 }
 
@@ -361,17 +341,17 @@ oid_inherits_from(Oid child_oid, Oid ancestor_oid)
 List *
 tp_anchor_field_attnos(Oid relid, AttrNumber attno)
 {
-	char	*anchor = get_attname(relid, attno, true);
-	List	*result = NIL;
-	Relation inhrel;
-	Oid		 current = relid;
-	int		 depth	 = MAX_INHERITANCE_DEPTH;
+	char	 *anchor = get_attname(relid, attno, true);
+	List	 *result = NIL;
+	List	 *relations;
+	ListCell *parent;
 
 	if (anchor == NULL)
 		return NIL;
-	inhrel = table_open(InheritsRelationId, AccessShareLock);
-	while (OidIsValid(current) && depth-- > 0)
+	relations = relation_ancestors(relid);
+	foreach (parent, relations)
 	{
+		Oid		  current = lfirst_oid(parent);
 		Relation  rel	  = table_open(current, AccessShareLock);
 		List	 *indexes = RelationGetIndexList(rel);
 		ListCell *lc;
@@ -411,9 +391,8 @@ tp_anchor_field_attnos(Oid relid, AttrNumber attno)
 		}
 		list_free(indexes);
 		table_close(rel, AccessShareLock);
-		current = first_parent_oid(inhrel, current);
 	}
-	table_close(inhrel, AccessShareLock);
+	list_free(relations);
 	return result;
 }
 

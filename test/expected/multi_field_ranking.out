@@ -2141,6 +2141,21 @@ SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[:mf_score]) AS u(s)
 ORDER BY u.s, t.id;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_hidden(bm25query) AS
+SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[t.title <@> $1]) u(s)
+ORDER BY u.s, t.id LIMIT 1;
+\a
+EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(2,'running')));
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(1,'running')));
+id|s
+1|-0.3566749393939972
+(1 row)
+\a
+DEALLOCATE mf_hidden;
+RESET plan_cache_mode;
 SELECT t.id, u.s FROM mf_rank_fallback t,
      JSON_TABLE(jsonb_build_object('s', :mf_score), '$'
                 COLUMNS (s float8 PATH '$.s')) AS u
@@ -2259,6 +2274,50 @@ ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 ROLLBACK;
 DROP TABLE mf_rank_fallback;
+-- A generic heap plan can select any later field, even when two indexes
+-- together cover more columns than fit as individual scorer arguments.
+SELECT format('CREATE TABLE mf_wide(id int, t text, %s)',
+    string_agg(format('f%s text', i), ', ' ORDER BY i))
+FROM generate_series(1,49) i \gexec
+CREATE TABLE mf_wide(id int, t text, f1 text, f2 text, f3 text, f4 text, f5 text, f6 text, f7 text, f8 text, f9 text, f10 text, f11 text, f12 text, f13 text, f14 text, f15 text, f16 text, f17 text, f18 text, f19 text, f20 text, f21 text, f22 text, f23 text, f24 text, f25 text, f26 text, f27 text, f28 text, f29 text, f30 text, f31 text, f32 text, f33 text, f34 text, f35 text, f36 text, f37 text, f38 text, f39 text, f40 text, f41 text, f42 text, f43 text, f44 text, f45 text, f46 text, f47 text, f48 text, f49 text)
+INSERT INTO mf_wide(id,t,f49) VALUES (1,'needle',NULL),(2,NULL,'needle');
+SELECT format('CREATE INDEX mf_wide_%s ON mf_wide USING bm25(t,%s)
+               WITH (text_config=''simple'')', part,
+              string_agg(format('f%s', i), ',' ORDER BY i))
+FROM (SELECT i, (i-1)/25 AS part FROM generate_series(1,49) i) s
+GROUP BY part ORDER BY part \gexec
+CREATE INDEX mf_wide_0 ON mf_wide USING bm25(t,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17,f18,f19,f20,f21,f22,f23,f24,f25)
+               WITH (text_config='simple')
+NOTICE:  BM25 index build started for relation mf_wide_0
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=0.50
+CREATE INDEX mf_wide_1 ON mf_wide USING bm25(t,f26,f27,f28,f29,f30,f31,f32,f33,f34,f35,f36,f37,f38,f39,f40,f41,f42,f43,f44,f45,f46,f47,f48,f49)
+               WITH (text_config='simple')
+NOTICE:  BM25 index build started for relation mf_wide_1
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=1.00
+SET plan_cache_mode = force_generic_plan;
+SET enable_indexscan = off;
+SET enable_seqscan = on;
+PREPARE mf_wide_q(bm25query) AS
+SELECT id FROM mf_wide ORDER BY t <@> $1, id LIMIT 1;
+\a
+EXECUTE mf_wide_q(bm25_query('mf_wide_0', bm25_field(1,'needle')));
+id
+1
+(1 row)
+EXECUTE mf_wide_q(bm25_query('mf_wide_1', bm25_field(25,'needle')));
+id
+2
+(1 row)
+\a
+DEALLOCATE mf_wide_q;
+RESET plan_cache_mode;
+RESET enable_indexscan;
+RESET enable_seqscan;
+DROP TABLE mf_wide;
 -- The requested field may have a different input type from the anchor.
 CREATE TABLE mf_rank_array (id integer, title text, body text[]);
 INSERT INTO mf_rank_array VALUES
@@ -4348,17 +4407,17 @@ SELECT pg_temp.mfm_part_plan();
 RESET enable_seqscan;
 SET enable_indexscan = off;
 SET enable_bitmapscan = off;
+\a
 SELECT pg_temp.mfm_part_plan();
-                                                              mfm_part_plan                                                               
-------------------------------------------------------------------------------------------------------------------------------------------
- Limit
-   ->  Sort
-         Sort Key: (bm25_text_bm25query_score(d.title, $1, ('N'::oid)::internal, 'N'::bigint, 'N'::smallint, COALESCE(d.body, ''::text)))
-         ->  Append
-               ->  Seq Scan on mfm_tq1 d_1
-               ->  Seq Scan on mfm_tq2 d_2
+mfm_part_plan
+Limit
+  ->  Sort
+        Sort Key: (bm25_text_bm25query_score(d.title, $1, ('N'::oid)::internal, 'N'::bigint, ROW(COALESCE(d.body, ''::text))))
+        ->  Append
+              ->  Seq Scan on mfm_tq1 d_1
+              ->  Seq Scan on mfm_tq2 d_2
 (6 rows)
-
+\a
 RESET enable_indexscan;
 RESET enable_bitmapscan;
 RESET plan_cache_mode;

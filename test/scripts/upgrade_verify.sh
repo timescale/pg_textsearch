@@ -156,6 +156,23 @@ DECLARE
     index_score float8;
     heap_score float8;
 BEGIN
+    IF EXISTS (
+        SELECT 1
+        FROM (VALUES ('text_bm25_ops', 'text'::regtype),
+                     ('text_array_bm25_ops', 'text[]'::regtype)) AS k(fam, typ)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM pg_opfamily f
+            JOIN pg_am a ON a.oid = f.opfmethod
+            JOIN pg_amproc p ON p.amprocfamily = f.oid
+            WHERE a.amname = 'bm25' AND f.opfname = k.fam
+              AND f.opfnamespace = current_schema()::regnamespace
+              AND p.amprocnum = 10
+              AND p.amproclefttype = k.typ AND p.amprocrighttype = k.typ
+              AND p.amproc = 'tp_opclass_options(internal)'::regprocedure
+        )
+    ) THEN
+        RAISE EXCEPTION 'Missing BM25 per-key analyzer support after upgrade';
+    END IF;
     -- 'english' stems the title key; 'simple' keeps the body's surface form.
     SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
         SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
