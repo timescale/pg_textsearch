@@ -65,7 +65,7 @@ CREATE INDEX opt_upg_stale_idx ON opt_upg_docs USING bm25 (
     title probe_stale_ops (text_config = 'english'),
     body  text_bm25_ops   (text_config = 'simple'));
 
--- This is exactly what sql/pg_textsearch--1.6.0--1.7.0-dev.sql
+-- This is exactly what sql/pg_textsearch--1.6.1--1.7.0-dev.sql
 -- applies to each shipped family, with the family name changed.
 ALTER OPERATOR FAMILY probe_upgraded_ops USING bm25
     ADD FUNCTION 10 (text) tp_opclass_options(internal);
@@ -113,7 +113,7 @@ FROM bm25_test_score_fields_bmw('opt_upg_idx', '1:1.0:running', 10);
 -- the only way to build a weighted multi-field bm25query.  An upgraded
 -- installation runs only the upgrade scripts,
 -- so it gets this surface solely from
--- sql/pg_textsearch--1.6.0--1.7.0-dev.sql; without it the bm25query
+-- sql/pg_textsearch--1.6.1--1.7.0-dev.sql; without it the bm25query
 -- type exists but no weighted value can be constructed.
 --
 -- As above, the pre-upgrade state is modelled rather than reached: the
