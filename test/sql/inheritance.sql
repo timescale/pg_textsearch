@@ -416,6 +416,33 @@ SELECT title, count(*) FROM (
     :ih_a UNION ALL SELECT title FROM ONLY ih_child
 ) s GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+-- A literal cannot agree on the child's statistics, in either arm.
+\set ih_c 'SELECT title FROM ONLY ih_child'
+SELECT title, count(*) FROM (:ih_c UNION ALL SELECT 'needle'::text) u
+GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+SELECT title, count(*) FROM (VALUES ('needle'::text) UNION ALL :ih_c) u(title)
+GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+-- A materialized union must use the child's score, not the parent's.
+WITH u AS MATERIALIZED (:ih_c UNION ALL :ih_c)
+SELECT count(*) AS n FROM u GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
+\gset
+\echo Matching rows from the same child: :n
+-- A projected physical OID cannot replace anchor column validation.
+SET plan_cache_mode = force_generic_plan;
+PREPARE ih_later(bm25query) AS
+WITH v AS (SELECT tableoid AS src, body FROM ih_parent)
+SELECT src, count(*) FROM v GROUP BY src, body HAVING body <@> $1 < 0;
+EXECUTE ih_later(to_bm25query('thread','ih_parent_idx'));
+DEALLOCATE ih_later;
+ALTER TABLE ih_parent ADD COLUMN note text DEFAULT 'needle';
+PREPARE ih_note(bm25query) AS SELECT tableoid, count(*) FROM ih_parent
+GROUP BY tableoid, note HAVING note <@> $1 < 0;
+EXECUTE ih_note(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+DEALLOCATE ih_note;
+RESET plan_cache_mode;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
 \gset

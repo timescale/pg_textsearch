@@ -564,6 +564,44 @@ SELECT title, count(*) FROM (
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- A literal cannot agree on the child's statistics, in either arm.
+\set ih_c 'SELECT title FROM ONLY ih_child'
+SELECT title, count(*) FROM (:ih_c UNION ALL SELECT 'needle'::text) u
+GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT title, count(*) FROM (VALUES ('needle'::text) UNION ALL :ih_c) u(title)
+GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- A materialized union must use the child's score, not the parent's.
+WITH u AS MATERIALIZED (:ih_c UNION ALL :ih_c)
+SELECT count(*) AS n FROM u GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
+\gset
+\echo Matching rows from the same child: :n
+Matching rows from the same child: 2
+-- A projected physical OID cannot replace anchor column validation.
+SET plan_cache_mode = force_generic_plan;
+PREPARE ih_later(bm25query) AS
+WITH v AS (SELECT tableoid AS src, body FROM ih_parent)
+SELECT src, count(*) FROM v GROUP BY src, body HAVING body <@> $1 < 0;
+EXECUTE ih_later(to_bm25query('thread','ih_parent_idx'));
+ERROR:  bm25query on index "ih_parent_idx" must reference its first key column "title"
+DETAIL:  Column "body" is a later key of the index, but an untyped bm25query always scores the first key.
+HINT:  Use bm25_query() with bm25_field() to rank a later key column.
+DEALLOCATE ih_later;
+ALTER TABLE ih_parent ADD COLUMN note text DEFAULT 'needle';
+PREPARE ih_note(bm25query) AS SELECT tableoid, count(*) FROM ih_parent
+GROUP BY tableoid, note HAVING note <@> $1 < 0;
+EXECUTE ih_note(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+ERROR:  index "ih_parent_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "ih_parent", or omit the index name to use automatic index resolution.
+DEALLOCATE ih_note;
+RESET plan_cache_mode;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
 \gset

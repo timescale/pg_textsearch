@@ -2676,12 +2676,22 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 	return NULL;
 }
 
+typedef struct HavingBinding
+{
+	Oid		   relid;
+	AttrNumber attno;
+	Expr	  *tableoid; /* NULL for a fixed source */
+} HavingBinding;
+
 typedef struct HavingSource
 {
-	List  *stack;
-	List  *keys; /* (projected OID Var, key of the group owning HAVING) */
-	Expr **tableoid;
-	Oid	  *common; /* all arms of a set operation must agree */
+	List *stack;
+	List *keys; /* (projected OID Var, key of the group owning HAVING) */
+	HavingBinding *binding;
+	bool		   computed;
+	Query		  *recursive;
+	AttrNumber	   column;
+	HavingBinding *seed;
 } HavingSource;
 
 /*
@@ -2691,17 +2701,22 @@ typedef struct HavingSource
 static bool
 ungrouped_score_source(Node *node, void *arg)
 {
-	HavingSource  *input = arg;
-	List		  *stack = input->stack;
-	Query		  *query = linitial(stack);
+	HavingSource  *input   = arg;
+	HavingBinding *binding = input->binding;
+	List		  *stack   = input->stack;
+	Query		  *query   = linitial(stack);
 	Var			  *var;
 	RangeTblEntry *rte;
 	ListCell	  *lc;
 
 	if (node == NULL || IsA(node, Aggref) || IsA(node, SubLink))
 		return false;
+	node = strip_relabels(node);
 	if (!IsA(node, Var))
+	{
+		input->computed = true;
 		return expression_tree_walker(node, ungrouped_score_source, arg);
+	}
 	var = (Var *)node;
 	if (var->varlevelsup != 0 || var->varno <= 0 || var->varattno <= 0)
 		return false;
@@ -2718,32 +2733,57 @@ ungrouped_score_source(Node *node, void *arg)
 	{
 		bool		 recursive = false;
 		List		*substack  = score_subquery_stack(rte, stack, &recursive);
-		HavingSource subinput =
-				{substack, NIL, input->tableoid, input->common};
+		HavingSource subinput  = *input;
 		Query		*sub;
 		TargetEntry *tle;
 		bool		 found;
 
-		if (substack == NIL || recursive)
+		if (substack == NIL)
 			return true;
-		sub = linitial_node(Query, substack);
+		sub			   = linitial_node(Query, substack);
+		subinput.stack = substack;
+		subinput.keys  = NIL;
+		if (rte->self_reference)
+		{
+			/* A pass-through of this same recursive column preserves
+			 * the source established by the non-recursive term. */
+			if (sub != input->recursive || var->varattno != input->column ||
+				!OidIsValid(input->seed->relid))
+				return true;
+			*binding = *input->seed;
+			if (input->computed)
+				binding->attno = InvalidAttrNumber;
+			list_free(substack);
+			return false;
+		}
 		tle = get_tle_by_resno(sub->targetList, var->varattno);
 		if (sub->setOperations)
 		{
-			Oid common = InvalidOid;
 			Var column = *var;
 
+			if (recursive)
+			{
+				subinput.recursive = sub;
+				subinput.column	   = var->varattno;
+				subinput.seed	   = binding;
+			}
 			/* The output Var names just the leftmost arm. Each leaf
 			 * subquery has its own RTE and the same output numbering. */
-			if (!subinput.common)
-				subinput.common = &common;
 			foreach (lc, sub->rtable)
 			{
+				HavingBinding arm = {0};
+
 				if (lfirst_node(RangeTblEntry, lc)->rtekind != RTE_SUBQUERY)
 					continue;
-				column.varno = foreach_current_index(lc) + 1;
-				if (ungrouped_score_source((Node *)&column, &subinput))
+				subinput.binding = &arm;
+				column.varno	 = foreach_current_index(lc) + 1;
+				if (ungrouped_score_source((Node *)&column, &subinput) ||
+					!OidIsValid(arm.relid) ||
+					(OidIsValid(binding->relid) &&
+					 (binding->relid != arm.relid ||
+					  binding->attno != arm.attno)))
 					return true;
+				*binding = arm;
 			}
 			list_free(substack);
 			return false;
@@ -2774,12 +2814,10 @@ ungrouped_score_source(Node *node, void *arg)
 	}
 	if (rte->rtekind != RTE_RELATION)
 		return false;
-	if (input->common)
-	{
-		if (OidIsValid(*input->common) && *input->common != rte->relid)
-			return true;
-		*input->common = rte->relid;
-	}
+	if (OidIsValid(binding->relid) && binding->relid != rte->relid)
+		return true;
+	binding->relid = rte->relid;
+	binding->attno = input->computed ? InvalidAttrNumber : var->varattno;
 	if (!rte->inh || !has_subclass(rte->relid))
 		return false;
 	foreach (lc, input->keys)
@@ -2791,9 +2829,9 @@ ungrouped_score_source(Node *node, void *arg)
 		{
 			Expr *key = lsecond(pair);
 
-			if (*input->tableoid && !equal(*input->tableoid, key))
+			if (binding->tableoid && !equal(binding->tableoid, key))
 				return true;
-			*input->tableoid = key;
+			binding->tableoid = key;
 			return false;
 		}
 	}
@@ -2801,13 +2839,13 @@ ungrouped_score_source(Node *node, void *arg)
 }
 
 /* Inner GROUP BY keys alone cannot identify a regrouped row. */
-static Expr *
-having_score_tableoid(Node *left, List *stack)
+static HavingBinding
+having_score_binding(Node *left, List *stack)
 {
-	Query		*owner	  = linitial_node(Query, stack);
-	Expr		*tableoid = NULL;
-	HavingSource input	  = {stack, NIL, &tableoid, NULL};
-	ListCell	*lc;
+	Query		 *owner	  = linitial_node(Query, stack);
+	HavingBinding binding = {0};
+	HavingSource  input	  = {.stack = stack, .binding = &binding};
+	ListCell	 *lc;
 
 	foreach (lc, owner->groupClause)
 	{
@@ -2825,7 +2863,7 @@ having_score_tableoid(Node *left, List *stack)
 	if (ungrouped_score_source(left, &input))
 		tp_report_cannot_bind_error();
 	list_free(input.keys);
-	return tableoid;
+	return binding;
 }
 
 static Aggref *
@@ -3260,10 +3298,63 @@ bind_partition_score_mutator(Node *node, void *arg)
 			}
 		}
 		if (lc == NULL && context->having && !group_anchor)
-			table_expr = having_score_tableoid(left, context->query_stack);
+		{
+			HavingBinding binding =
+					having_score_binding(left, context->query_stack);
+
+			/* A CTE scan can hide even a fixed physical table. Keep its
+			 * identity separate from the column used for anchor checks. */
+			if (OidIsValid(binding.relid))
+			{
+				table_expr = binding.tableoid;
+				if (!table_expr)
+					table_expr = (Expr *)makeConst(
+							OIDOID,
+							-1,
+							InvalidOid,
+							sizeof(Oid),
+							ObjectIdGetDatum(binding.relid),
+							false,
+							true);
+				anchored = true;
+				if (binding.attno > 0)
+				{
+					anchor_relid = binding.relid;
+					anchor_attno = binding.attno;
+				}
+			}
+		}
 	}
 
 	node = expression_tree_mutator(node, bind_partition_score_mutator, arg);
+	/* Core folds a fixed table OID's relabel into an INTERNAL Const.
+	 * Restore the displayable OID for EXPLAIN VERBOSE after folding. */
+	if (context->plan && IsA(node, FuncExpr))
+	{
+		FuncExpr *func = (FuncExpr *)node;
+
+		if ((func->funcid == context->oids->anchor_score_func_oid ||
+			 func->funcid == context->oids->anchor_array_score_func_oid) &&
+			IsA(lthird(func->args), Const))
+		{
+			Const *id = lthird_node(Const, func->args);
+
+			if (id->consttype == INTERNALOID && !id->constisnull)
+				lthird(func->args) = makeRelabelType(
+						(Expr *)makeConst(
+								OIDOID,
+								-1,
+								InvalidOid,
+								sizeof(Oid),
+								id->constvalue,
+								false,
+								true),
+						INTERNALOID,
+						-1,
+						InvalidOid,
+						COERCE_IMPLICIT_CAST);
+		}
+	}
 	if (ordering && IsA(node, OpExpr) &&
 		score_needs_field_input((OpExpr *)node, context->oids))
 	{
@@ -3425,7 +3516,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 		anchor_attno = InvalidAttrNumber;
 	}
 	anchored = anchored && OidIsValid(anchor_func) &&
-			   (group_anchor || !IsA(lsecond(op->args), Const));
+			   (group_anchor || context->having ||
+				!IsA(lsecond(op->args), Const));
 	if (table_expr == NULL)
 	{
 		if (!OidIsValid(table_oid) && !anchored)

@@ -405,7 +405,9 @@ The ranking contract:
   grouping and filter only some group members. A projected `tableoid`
   grouped with the text can establish that identity, but the key must
   survive through the grouping that owns `HAVING`. A set operation
-  must establish the same physical source in every arm;
+  must establish the same physical source in every arm. A literal
+  cannot establish it. A materialized result retains both the proven
+  source for statistics and the original column for validation;
 - an inheritance child index used in place of the parent index must have the
   parent's key columns in the same order; a child index that only shares the
   first key column is an error, not a different field;

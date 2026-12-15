@@ -1952,6 +1952,17 @@ EXECUTE mf_having(bm25_query('mf_rank_fallback_idx',
     bm25_field(1,'running'))) \gset
 \echo Same-source UNION ALL: :title rows: :n
 DEALLOCATE mf_having;
+-- A recursive arm can read the same physical column as its seed.
+PREPARE mf_recursive(bm25query) AS
+WITH RECURSIVE r AS (
+    SELECT title,id FROM mf_rank_fallback WHERE id=1
+    UNION ALL
+    SELECT d.title,d.id FROM mf_rank_fallback d JOIN r ON d.id=r.id+1
+) SELECT title, count(*) AS n FROM r GROUP BY title HAVING title <@> $1 < 0;
+EXECUTE mf_recursive(bm25_query('mf_rank_fallback_idx',
+    bm25_field(1,'running'))) \gset
+\echo Recursive same-source rows: :n
+DEALLOCATE mf_recursive;
 RESET enable_indexscan;
 SET enable_seqscan = off;
 RESET plan_cache_mode;
