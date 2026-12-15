@@ -1,0 +1,268 @@
+-- Single-term BMW: skip posting blocks whose score only ties the top-k
+-- threshold when every tie in them would lose under heap_beats_root.
+--
+-- Every document below has the same length and the same term frequency,
+-- so every match ties at the top score. Without the skip, LIMIT 10 loads
+-- every block of the term's posting list. The ids returned must be the
+-- ones the unskipped scan returns: a tie evicts a segment root only with
+-- a lower doc_id and never evicts a memtable root.
+--
+-- pg_textsearch.log_bmw_stats reports how many blocks the scan loaded
+-- and skipped.
+CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+SET enable_seqscan = off;
+SET extra_float_digits = -9;
+-- ============================================================
+-- One segment, built by CREATE INDEX
+-- ============================================================
+-- 2,000 equal-length matches, 16 blocks of 128 postings.
+CREATE TABLE bmw_tie_one (id int PRIMARY KEY, content text);
+INSERT INTO bmw_tie_one
+SELECT i, 'alpha bravo charlie' FROM generate_series(1, 2000) i;
+CREATE INDEX bmw_tie_one_idx ON bmw_tie_one USING bm25 (content)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation bmw_tie_one_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2000 documents, avg_length=3.00
+SELECT bm25_level_counts('bmw_tie_one_idx'::regclass);
+ bm25_level_counts 
+-------------------
+ {1,0,0,0,0,0,0,0}
+(1 row)
+
+SET log_statement = none;
+SET client_min_messages = log;
+SET pg_textsearch.log_bmw_stats = on;
+SELECT array_agg(id ORDER BY ord) AS ids,
+       count(DISTINCT score) AS distinct_scores
+FROM (
+    SELECT id, score, row_number() OVER () AS ord
+    FROM (
+        SELECT id,
+               content <@> to_bm25query('alpha', 'bmw_tie_one_idx') AS score
+        FROM bmw_tie_one
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_one_idx')
+        LIMIT 10
+    ) top
+) r;
+LOG:  BMW stats: memtable=0 docs, segments=128 docs (blocks: 1 scanned, 15 skipped, 93.8% skip), seeks=0, results=10
+          ids           | distinct_scores 
+------------------------+-----------------
+ {1,2,3,4,5,6,7,8,9,10} |               1
+(1 row)
+
+SELECT array_agg(id ORDER BY ord) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_one
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_one_idx')
+        LIMIT 10 OFFSET 10
+    ) top
+) r;
+LOG:  BMW stats: memtable=0 docs, segments=128 docs (blocks: 1 scanned, 15 skipped, 93.8% skip), seeks=0, results=20
+               ids               
+---------------------------------
+ {11,12,13,14,15,16,17,18,19,20}
+(1 row)
+
+RESET pg_textsearch.log_bmw_stats;
+SET client_min_messages = warning;
+RESET log_statement;
+-- ============================================================
+-- Several segments, then a memtable on top
+-- ============================================================
+-- Three segments of 1,000 rows each. Manual compaction keeps them apart.
+-- A tie between segments compares raw doc_ids, so a later segment can
+-- still win a tie against the root; the skip must not drop it. The ids
+-- below are the ones an unskipped scan returns for this layout.
+CREATE TABLE bmw_tie_multi (id int PRIMARY KEY, content text);
+CREATE INDEX bmw_tie_multi_idx ON bmw_tie_multi USING bm25 (content)
+    WITH (text_config = 'simple', compaction = 'manual');
+INSERT INTO bmw_tie_multi
+SELECT i, 'alpha bravo charlie' FROM generate_series(1, 1000) i;
+SELECT bm25_spill_index('bmw_tie_multi_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+INSERT INTO bmw_tie_multi
+SELECT i, 'alpha bravo charlie' FROM generate_series(1001, 2000) i;
+SELECT bm25_spill_index('bmw_tie_multi_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+INSERT INTO bmw_tie_multi
+SELECT i, 'alpha bravo charlie' FROM generate_series(2001, 3000) i;
+SELECT bm25_spill_index('bmw_tie_multi_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+SELECT bm25_level_counts('bmw_tie_multi_idx'::regclass);
+ bm25_level_counts 
+-------------------
+ {3,0,0,0,0,0,0,0}
+(1 row)
+
+SET log_statement = none;
+SET client_min_messages = log;
+SET pg_textsearch.log_bmw_stats = on;
+SELECT array_agg(id ORDER BY ord) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_multi
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+        LIMIT 10
+    ) top
+) r;
+LOG:  BMW stats: memtable=0 docs, segments=384 docs (blocks: 3 scanned, 21 skipped, 87.5% skip), seeks=0, results=10
+                    ids                     
+--------------------------------------------
+ {1,2,3,1001,1002,1003,1004,2001,2002,2003}
+(1 row)
+
+SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids
+FROM (
+    SELECT id FROM bmw_tie_multi
+    ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+    LIMIT 50
+) top;
+LOG:  BMW stats: memtable=0 docs, segments=384 docs (blocks: 3 scanned, 21 skipped, 87.5% skip), seeks=0, results=50
+ rows | distinct_ids 
+------+--------------
+   50 |           50
+(1 row)
+
+-- LIMIT 1: after the first segment the root has doc_id 0, which no tie in
+-- a later segment can beat. The skip index shows that before any block of
+-- the later segments is loaded, so only the first segment's first block is
+-- read.
+SELECT id FROM bmw_tie_multi
+ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+LIMIT 1;
+LOG:  BMW stats: memtable=0 docs, segments=128 docs (blocks: 1 scanned, 23 skipped, 95.8% skip), seeks=0, results=1
+  id  
+------
+ 2001
+(1 row)
+
+RESET pg_textsearch.log_bmw_stats;
+SET client_min_messages = warning;
+RESET log_statement;
+-- Unspilled rows stay in the memtable. Memtable entries fill the heap
+-- first, and a segment tie never evicts a memtable root.
+INSERT INTO bmw_tie_multi
+SELECT i, 'alpha bravo charlie' FROM generate_series(3001, 3020) i;
+SET log_statement = none;
+SET client_min_messages = log;
+SET pg_textsearch.log_bmw_stats = on;
+SELECT array_agg(id ORDER BY ord) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_multi
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+        LIMIT 10
+    ) top
+) r;
+LOG:  BMW stats: memtable=20 docs, segments=0 docs (blocks: 0 scanned, 24 skipped, 100.0% skip), seeks=0, results=10
+                         ids                         
+-----------------------------------------------------
+ {3001,3002,3003,3004,3005,3006,3007,3008,3009,3010}
+(1 row)
+
+RESET pg_textsearch.log_bmw_stats;
+SET client_min_messages = warning;
+RESET log_statement;
+-- ============================================================
+-- Two segments whose rows interleave in the heap
+-- ============================================================
+-- The first segment's rows are deleted in alternating runs of 100 and
+-- vacuumed, so the second segment's rows refill the freed space and share
+-- heap pages with the first segment's survivors. Each segment numbers its
+-- own documents from 0, so heap order and doc_id order disagree across
+-- segments. The ids below are the ones an unskipped scan returns.
+CREATE TABLE bmw_tie_interleaved (id int PRIMARY KEY, content text);
+CREATE INDEX bmw_tie_interleaved_idx ON bmw_tie_interleaved
+    USING bm25 (content) WITH (text_config = 'simple', compaction = 'manual');
+INSERT INTO bmw_tie_interleaved
+SELECT i, 'alpha bravo charlie' FROM generate_series(1, 2000) i;
+SELECT bm25_spill_index('bmw_tie_interleaved_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+DELETE FROM bmw_tie_interleaved WHERE (id / 100) % 2 = 0;
+VACUUM bmw_tie_interleaved;
+INSERT INTO bmw_tie_interleaved
+SELECT i, 'alpha bravo charlie' FROM generate_series(2001, 3000) i;
+SELECT bm25_spill_index('bmw_tie_interleaved_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+SELECT bm25_level_counts('bmw_tie_interleaved_idx'::regclass);
+ bm25_level_counts 
+-------------------
+ {2,0,0,0,0,0,0,0}
+(1 row)
+
+-- Heap pages that hold rows of both segments.
+SELECT count(*) > 0 AS interleaved
+FROM (
+    SELECT (ctid::text::point)[0] AS page
+    FROM bmw_tie_interleaved
+    GROUP BY 1
+    HAVING bool_or(id <= 2000) AND bool_or(id > 2000)
+) p;
+ interleaved 
+-------------
+ t
+(1 row)
+
+SET log_statement = none;
+SET client_min_messages = log;
+SET pg_textsearch.log_bmw_stats = on;
+SELECT array_agg(id ORDER BY ord) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_interleaved
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_interleaved_idx')
+        LIMIT 10
+    ) top
+) r;
+LOG:  BMW stats: memtable=0 docs, segments=157 docs (blocks: 2 scanned, 22 skipped, 91.7% skip), seeks=0, results=10
+                         ids                         
+-----------------------------------------------------
+ {2001,2002,2003,2004,2005,2006,2007,2008,2009,2010}
+(1 row)
+
+SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids
+FROM (
+    SELECT id FROM bmw_tie_interleaved
+    ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_interleaved_idx')
+    LIMIT 50
+) top;
+LOG:  BMW stats: memtable=0 docs, segments=157 docs (blocks: 2 scanned, 22 skipped, 91.7% skip), seeks=0, results=50
+ rows | distinct_ids 
+------+--------------
+   50 |           50
+(1 row)
+
+RESET pg_textsearch.log_bmw_stats;
+SET client_min_messages = warning;
+RESET log_statement;
+DROP TABLE bmw_tie_one;
+DROP TABLE bmw_tie_multi;
+DROP TABLE bmw_tie_interleaved;
+DROP EXTENSION pg_textsearch CASCADE;
