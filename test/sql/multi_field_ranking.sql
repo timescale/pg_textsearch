@@ -1881,9 +1881,26 @@ SELECT (SELECT avg(content <@> to_bm25query('alpha', 'mf_scope_parts_idx'))
         ORDER BY content <@> to_bm25query('alpha', 'mf_scope_parts_idx')
         LIMIT 1) AS top_id;
 DROP TABLE mf_scope_parts, mf_scope_parts_alone;
--- ORDER BY an output score ranks that column in every contributing leaf.
 \set mf_score 'title <@> bm25_query(''mf_rank_fallback_idx'', bm25_field(2, ''running'', 2.0))'
 \set mf_rows 'SELECT id, ' :mf_score ' AS s FROM mf_rank_fallback'
+-- A scalar aggregate or window must not borrow the outer ranking's field.
+SELECT array_agg(id ORDER BY m,id) AS aggregate_order FROM (
+    SELECT id, :mf_score AS s, max(:mf_score) AS m
+    FROM mf_rank_fallback GROUP BY id,title,body ORDER BY s,id
+) r \gset
+\echo Scalar aggregate order: :aggregate_order
+SELECT array_agg(id ORDER BY pos) AS window_only FROM (
+    SELECT id, row_number() OVER (ORDER BY :mf_score,id) pos
+    FROM mf_rank_fallback ORDER BY id
+) r \gset
+\echo Scalar window alone: :window_only
+SELECT array_agg(id ORDER BY pos) AS window_order,
+       array_agg(id ORDER BY s,id) AS rank_order FROM (
+    SELECT id, :mf_score AS s, row_number() OVER (ORDER BY :mf_score,id) pos
+    FROM mf_rank_fallback ORDER BY s,id
+) r \gset
+\echo Scalar window order: :window_order outer ranking: :rank_order
+-- ORDER BY an output score ranks that column in every contributing leaf.
 \set mf_left :mf_rows ' WHERE id <= 2'
 \set mf_right :mf_rows ' WHERE id > 2'
 SET enable_seqscan = on;

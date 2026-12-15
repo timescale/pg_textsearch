@@ -1719,6 +1719,7 @@ validate_and_open_index(
 		FmgrInfo		  *flinfo,
 		TpQuery			  *query,
 		Oid				   table_oid,
+		bool			   row_bound,
 		TpFieldId		   field,
 		Oid				  *index_oid_out,
 		QueryScoreCache ***cache_slot_out)
@@ -1770,7 +1771,7 @@ validate_and_open_index(
 	 * storage - they're just templates.
 	 */
 	relkind = index_rel->rd_rel->relkind;
-	if (relkind == RELKIND_INDEX && OidIsValid(table_oid) &&
+	if (row_bound && relkind == RELKIND_INDEX && OidIsValid(table_oid) &&
 		table_oid != index_rel->rd_index->indrelid &&
 		tpquery_is_explicit_index(query) &&
 		get_rel_relispartition(index_rel->rd_index->indrelid))
@@ -2012,6 +2013,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			fcinfo->flinfo,
 			query,
 			PG_NARGS() >= 3 ? PG_GETARG_OID(2) : InvalidOid,
+			typed || tp_anchor_desc_ranked(anchor_desc) ||
+					OidIsValid(tp_anchor_desc_relid(anchor_desc)),
 			score_field_id,
 			&index_oid,
 			&cache_slot);

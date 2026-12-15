@@ -374,5 +374,13 @@ FROM ih_parent GROUP BY GROUPING SETS ((title,tableoid),(title)) ORDER BY s;
 SELECT title FROM ih_parent GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
        < -0.5 + count(*) * 0;
+-- A movable HAVING must not discard individual rows before grouping.
+INSERT INTO ih_parent VALUES (3,'needle','other'), (4,'needle','other');
+SELECT title, count(*) FROM ih_parent GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+SELECT count(*) AS n FROM ih_parent GROUP BY title
+HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
+\gset
+\echo Rows in the matching aggregate group: :n
 DROP TABLE ih_parent, ih_other CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

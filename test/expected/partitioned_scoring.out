@@ -533,17 +533,52 @@ DETAIL:  An explicitly named leaf index can only score rows from its own partiti
 HINT:  Restrict the query to that partition, or name the parent index.
 SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
 FROM gl_docs GROUP BY title,body ORDER BY s;
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
+ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
 PREPARE gl_hidden(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
 GROUP BY title,body ORDER BY s;
 EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field(2,'two')));
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
+ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
 DEALLOCATE gl_hidden;
 DEALLOCATE gl_score;
+-- Run-time pruning can prove the leaf, but must not bless its sibling.
+PREPARE gl_prune(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body ORDER BY s;
+EXECUTE gl_prune(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Pruned leaf: :s
+Pruned leaf: -0.28768208622932434
+EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
+ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
+DETAIL:  An explicitly named leaf index can only score rows from its own partition.
+HINT:  Restrict the query to that partition, or name the parent index.
+DEALLOCATE gl_prune;
+-- Both leaves now contribute to the same group. Never split the group.
+INSERT INTO gl_docs VALUES (2,'same','one');
+SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
+FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
+ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
+DETAIL:  An explicitly named leaf index can only score rows from its own partition.
+HINT:  Restrict the query to that partition, or name the parent index.
+-- An unranked expression supplies text, not a row of the named leaf.
+CREATE TEMP TABLE gl_words(word text);
+INSERT INTO gl_words VALUES ('SAME');
+SELECT lower(word) <@> to_bm25query('same','gl_one_idx') AS val
+FROM gl_words \gset
+PREPARE gl_text(bm25query) AS
+SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Generic scalar matches literal: :same
+Generic scalar matches literal: t
+SET plan_cache_mode = force_custom_plan;
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Custom scalar matches literal: :same
+Custom scalar matches literal: t
+DEALLOCATE gl_text;
+DROP TABLE gl_words;
 RESET plan_cache_mode;
 DROP TABLE gl_docs;
 -- A group of identical text values has no single source partition.

@@ -504,6 +504,17 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
        < -0.5 + count(*) * 0;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- A movable HAVING must not discard individual rows before grouping.
+INSERT INTO ih_parent VALUES (3,'needle','other'), (4,'needle','other');
+SELECT title, count(*) FROM ih_parent GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT count(*) AS n FROM ih_parent GROUP BY title
+HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
+\gset
+\echo Rows in the matching aggregate group: :n
+Rows in the matching aggregate group: 3
 DROP TABLE ih_parent, ih_other CASCADE;
 NOTICE:  drop cascades to table ih_child
 DROP EXTENSION pg_textsearch CASCADE;

@@ -20,6 +20,7 @@
 #include <catalog/indexing.h>
 #include <catalog/namespace.h>
 #include <catalog/partition.h>
+#include <catalog/pg_aggregate.h>
 #include <catalog/pg_am.h>
 #include <catalog/pg_extension.h>
 #include <catalog/pg_index.h>
@@ -43,6 +44,8 @@
 #include <optimizer/plancat.h>
 #include <optimizer/planner.h>
 #include <parser/analyze.h>
+#include <parser/parse_agg.h>
+#include <parser/parse_clause.h>
 #include <parser/parse_coerce.h>
 #include <parser/parse_func.h>
 #include <parser/parse_oper.h>
@@ -1539,6 +1542,9 @@ typedef struct PartitionScoreContext
 	List *ordering_scores;
 	List *ranked_scores;  /* every score a sort clause ranks by */
 	List *unbound_scores; /* run-time scores below opaque sort inputs */
+	List *window_keys;
+	bool  scalar;
+	bool  having;
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
 	/* the followed input is a VALUES entry or function, not a scan */
@@ -2610,11 +2616,115 @@ bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
 		linitial(op->args) = nonnull;
 }
 
+/* PG18+ can name a grouping key through the query's group RTE. */
+static Node *
+group_input(Query *query, Node *node)
+{
+#if PG_VERSION_NUM >= 180000
+	if (IsA(node, Var))
+	{
+		Var *var = (Var *)node;
+
+		if (var->varlevelsup == 0 && var->varno > 0)
+		{
+			RangeTblEntry *rte = rt_fetch(var->varno, query->rtable);
+
+			if (rte->rtekind == RTE_GROUP)
+				return list_nth(rte->groupexprs, var->varattno - 1);
+		}
+	}
+#else
+	(void)query;
+#endif
+	return node;
+}
+
+/* Before planning, only columns present in every grouping set are usable. */
+static Expr *
+grouped_score_column(Query *query, int varno, AttrNumber attno)
+{
+	ListCell *lc;
+
+	foreach (lc, query->groupClause)
+	{
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		Node	 *key	= get_sortgroupclause_expr(sgc, query->targetList);
+		Var		 *input = (Var *)group_input(query, key);
+		ListCell *set;
+		List	 *sets;
+
+		if (!IsA(input, Var) || input->varno != varno ||
+			input->varattno != attno || input->varlevelsup != 0)
+			continue;
+		sets = query->groupingSets == NIL
+					 ? NIL
+					 : expand_grouping_sets(
+							   query->groupingSets, query->groupDistinct, -1);
+		foreach (set, sets)
+			if (!list_member_int(lfirst(set), sgc->tleSortGroupRef))
+				return NULL;
+		return (Expr *)copyObject(key);
+	}
+	return NULL;
+}
+
+static Aggref *
+tableoid_bound(Oid func, Var *tableoid)
+{
+	Aggref *agg = makeNode(Aggref);
+
+	agg->aggfnoid	 = func;
+	agg->aggtype	 = OIDOID;
+	agg->aggargtypes = list_make1_oid(OIDOID);
+	agg->args		 = list_make1(
+			   makeTargetEntry((Expr *)copyObject(tableoid), 1, NULL, false));
+	agg->aggkind = AGGKIND_NORMAL;
+	agg->aggno = agg->aggtransno = -1;
+	agg->location				 = -1;
+	return agg;
+}
+
+/*
+ * Run-time pruning can leave just one leaf. Prove that all contributors
+ * came from it without adding tableoid to GROUP BY (which splits groups).
+ * A mixed group keeps the logical parent, never one arbitrary leaf.
+ */
+static Expr *
+grouped_partition_oid(Query *query, Var *tableoid, Oid parent)
+{
+	CaseExpr *result = makeNode(CaseExpr);
+	CaseWhen *same	 = makeNode(CaseWhen);
+	Aggref	 *lo	 = tableoid_bound(F_MIN_OID, tableoid);
+	Aggref	 *hi	 = tableoid_bound(F_MAX_OID, tableoid);
+
+	same->expr = (Expr *)makeFuncExpr(
+			F_OIDEQ,
+			BOOLOID,
+			list_make2(lo, hi),
+			InvalidOid,
+			InvalidOid,
+			COERCE_EXPLICIT_CALL);
+	same->result	  = (Expr *)copyObject(lo);
+	same->location	  = -1;
+	result->casetype  = OIDOID;
+	result->args	  = list_make1(same);
+	result->defresult = (Expr *)makeConst(
+			OIDOID,
+			-1,
+			InvalidOid,
+			sizeof(Oid),
+			ObjectIdGetDatum(parent),
+			false,
+			true);
+	result->location = -1;
+	query->hasAggs	 = true;
+	return (Expr *)result;
+}
+
 /*
  * Carry one record of named fields for the anchor table's columns that a
  * BM25 index led by the anchor indexes after its first key; the scorer reads
- * the one its clause field names.  A plan node supplies the columns it
- * carries; in a Query they are columns of the anchor's own RTE.
+ * the one its clause field names. Only grouped columns survive grouping.
  */
 static List *
 append_ranked_fields(
@@ -2623,7 +2733,8 @@ append_ranked_fields(
 		AttrNumber anchor_attno,
 		Node	  *anchor,
 		Plan	  *plan,
-		List	  *rtable)
+		List	  *rtable,
+		Query	  *group)
 {
 	List	 *fields = tp_anchor_field_attnos(relid, anchor_attno);
 	ListCell *lc;
@@ -2639,7 +2750,9 @@ append_ranked_fields(
 		Expr		 *input;
 		CoalesceExpr *text;
 
-		if (plan != NULL)
+		if (group != NULL)
+			input = grouped_score_column(group, ((Var *)anchor)->varno, attno);
+		else if (plan != NULL)
 			input = score_plan_attribute(anchor, plan, rtable, attno);
 		else
 		{
@@ -2753,6 +2866,60 @@ score_listed(List *scores, Query *query, Node *node)
 	return false;
 }
 
+static bool
+contains_ranked_score(Node *node, void *arg)
+{
+	PartitionScoreContext *context = arg;
+
+	if (node == NULL || IsA(node, Aggref) || IsA(node, WindowFunc) ||
+		IsA(node, SubLink))
+		return false;
+	if (IsA(node, OpExpr) &&
+		score_listed(context->ranked_scores, context->query, node))
+		return true;
+	return expression_tree_walker(node, contains_ranked_score, arg);
+}
+
+/* The parser can reuse a ranking's target for a scalar window sort key. */
+static void
+separate_window_scores(Query *query, PartitionScoreContext *context)
+{
+	ListCell *lc;
+
+	foreach (lc, query->windowClause)
+	{
+		WindowClause *window = lfirst_node(WindowClause, lc);
+		List		 *keys =
+				list_concat_copy(window->partitionClause, window->orderClause);
+		ListCell *key;
+
+		foreach (key, keys)
+		{
+			SortGroupClause *sgc = lfirst_node(SortGroupClause, key);
+			TargetEntry *tle = get_sortgroupclause_tle(sgc, query->targetList);
+			TargetEntry *scalar;
+
+			if (!contains_ranked_score((Node *)tle->expr, context))
+			{
+				if (is_bm25_score_opexpr((Node *)tle->expr, context->oids))
+					context->window_keys =
+							list_append_unique_ptr(context->window_keys, tle);
+				continue;
+			}
+			scalar = makeTargetEntry(
+					copyObject(tle->expr),
+					list_length(query->targetList) + 1,
+					NULL,
+					true);
+			sgc->tleSortGroupRef =
+					assignSortGroupRef(scalar, query->targetList);
+			query->targetList	 = lappend(query->targetList, scalar);
+			context->window_keys = lappend(context->window_keys, scalar);
+		}
+		list_free(keys);
+	}
+}
+
 static Node *
 bind_partition_score_mutator(Node *node, void *arg)
 {
@@ -2771,7 +2938,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 	Oid					   anchor_relid = InvalidOid;
 	AttrNumber			   anchor_attno = InvalidAttrNumber;
 	Oid					   anchor_func;
-	Oid					   table_oid = InvalidOid;
+	Oid					   table_oid	= InvalidOid;
+	Var					  *group_anchor = NULL;
+	Query				  *group		= NULL;
 
 	if (node == NULL)
 		return NULL;
@@ -2784,19 +2953,47 @@ bind_partition_score_mutator(Node *node, void *arg)
 		/* lcons() extends a list in place, which later siblings would see. */
 		subcontext.query_stack = lcons(query, list_copy(context->query_stack));
 		subcontext.row_level   = false;
-		return (Node *)query_tree_mutator(
+		subcontext.scalar	   = false;
+		subcontext.having	   = false;
+		subcontext.window_keys = NIL;
+		separate_window_scores(query, &subcontext);
+		query = query_tree_mutator(
 				query, bind_partition_score_mutator, &subcontext, 0);
+		query->hasAggs = subcontext.query->hasAggs;
+		return (Node *)query;
 	}
 
+	if (context->query != NULL && !context->scalar &&
+		(IsA(node, Aggref) || IsA(node, WindowFunc) ||
+		 list_member_ptr(context->window_keys, node)))
+	{
+		PartitionScoreContext scalar = *context;
+
+		scalar.scalar = true;
+		scalar.having = false;
+		scalar.row_level |= IsA(node, Aggref);
+		return expression_tree_mutator(
+				node, bind_partition_score_mutator, &scalar);
+	}
+	if (context->query != NULL && !context->having &&
+		node == context->query->havingQual)
+	{
+		PartitionScoreContext having = *context;
+
+		having.having = true;
+		return bind_partition_score_mutator(node, &having);
+	}
 	/*
 	 * Keep ordering operators visible to index path selection.  The tableoid
 	 * carried by tp_carry_partition_tableoid() binds any that a Sort or
 	 * projection ultimately evaluates.
 	 */
-	ordering = score_listed(context->ordering_scores, context->query, node);
-	unbound	 = list_member_ptr(context->unbound_scores, node);
-	ranked	 = unbound ||
-			 score_listed(context->ranked_scores, context->query, node);
+	ordering = !context->scalar &&
+			   score_listed(context->ordering_scores, context->query, node);
+	unbound = list_member_ptr(context->unbound_scores, node);
+	ranked	= unbound ||
+			 (!context->scalar &&
+			  score_listed(context->ranked_scores, context->query, node));
 
 	if (context->query != NULL && !context->row_level &&
 		(IsA(node, Aggref) || node == (Node *)context->query->jointree))
@@ -2805,6 +3002,44 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 		rowcontext.row_level = true;
 		return bind_partition_score_mutator(node, &rowcontext);
+	}
+
+	if (context->query != NULL && !context->row_level &&
+		context->query->groupClause != NIL && (ranked || context->having) &&
+		is_bm25_score_opexpr(node, context->oids) &&
+		score_needs_partition_context((OpExpr *)node, context->oids))
+	{
+		Query	 *owner	 = context->query;
+		Node	 *left	 = strip_relabels(linitial(((OpExpr *)node)->args));
+		Var		 *source = (Var *)group_input(owner, left);
+		ListCell *lc;
+
+		/* A score that is itself grouped runs below aggregation. */
+		foreach (lc, owner->groupClause)
+			if (equal(node,
+					  group_input(
+							  owner,
+							  get_sortgroupclause_expr(
+									  lfirst(lc), owner->targetList))))
+				break;
+		if (lc == NULL && IsA(source, Var) && source->varlevelsup == 0 &&
+			source->varno > 0 && source->varattno > 0)
+		{
+			RangeTblEntry *rte = rt_fetch(source->varno, owner->rtable);
+
+			if (rte->rtekind == RTE_RELATION && rte->inh &&
+				has_subclass(rte->relid) &&
+				!grouped_score_column(
+						owner, source->varno, TableOidAttributeNumber))
+			{
+				/* HAVING can become a scan filter before the rel hook. */
+				if (rte->relkind != RELKIND_PARTITIONED_TABLE)
+					tp_report_cannot_bind_error();
+				group_anchor = source;
+				group		 = owner;
+				ordering	 = false;
+			}
+		}
 	}
 
 	node = expression_tree_mutator(node, bind_partition_score_mutator, arg);
@@ -2860,13 +3095,26 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (context->plan != NULL)
 		bind_empty_first_field(op, query, ranked);
 	if (!needs_context)
+	{
+		/* A typed window scores its operand, not the indexed field. */
+		if (context->scalar && !context->row_level && query != NULL &&
+			tpquery_is_multifield(query))
+			return (Node *)makeFuncExpr(
+					get_opcode(op->opno),
+					FLOAT8OID,
+					op->args,
+					op->opcollid,
+					op->inputcollid,
+					COERCE_EXPLICIT_CALL);
 		return node;
-	if (context->query != NULL && !context->row_level && !unbound &&
+	}
+	if (group == NULL && context->query != NULL && !context->row_level &&
+		!unbound &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 
-	if (query != NULL && tpquery_is_explicit_index(query) && var_anchor &&
-		get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
+	if (group == NULL && query != NULL && tpquery_is_explicit_index(query) &&
+		var_anchor && get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
 		get_rel_relispartition(get_index_table_oid(query->index_oid)))
 	{
 		/* Validate a named leaf only after partition pruning has run. */
@@ -2897,10 +3145,12 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 	if (context->query != NULL)
 	{
-		Var *anchor = (Var *)strip_relabels(linitial(op->args));
+		Var *anchor = group_anchor ? group_anchor
+								   : (Var *)strip_relabels(linitial(op->args));
 
-		table_expr = (Expr *)
-				score_tableoid_var(linitial(op->args), context->query_stack);
+		table_expr = (Expr *)score_tableoid_var(
+				group_anchor ? (Node *)group_anchor : row_source,
+				context->query_stack);
 		if (table_expr != NULL && IsA(anchor, Var) && anchor->varattno > 0)
 		{
 			Var	  *tableoid = (Var *)table_expr;
@@ -2910,6 +3160,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 			anchored	 = true;
 			anchor_relid = rt_fetch(tableoid->varno, owner->rtable)->relid;
 			anchor_attno = anchor->varattno;
+			if (group != NULL)
+				table_expr =
+						grouped_partition_oid(group, tableoid, anchor_relid);
 		}
 	}
 	else
@@ -2942,7 +3195,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		anchor_attno = InvalidAttrNumber;
 	}
 	anchored = anchored && OidIsValid(anchor_func) &&
-			   !IsA(lsecond(op->args), Const);
+			   (group != NULL || !IsA(lsecond(op->args), Const));
 	if (table_expr == NULL)
 	{
 		if (!OidIsValid(table_oid) && !anchored)
@@ -2983,9 +3236,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 					op->args,
 					anchor_relid,
 					anchor_attno,
-					linitial(op->args),
+					group_anchor ? (Node *)group_anchor : row_source,
 					context->plan,
-					context->rtable);
+					context->rtable,
+					group);
 		funcid = anchor_func;
 	}
 	/* The plan-level pass never revisits this call. */

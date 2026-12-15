@@ -392,6 +392,32 @@ GROUP BY title,body ORDER BY s;
 EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field(2,'two')));
 DEALLOCATE gl_hidden;
 DEALLOCATE gl_score;
+-- Run-time pruning can prove the leaf, but must not bless its sibling.
+PREPARE gl_prune(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body ORDER BY s;
+EXECUTE gl_prune(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Pruned leaf: :s
+EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
+DEALLOCATE gl_prune;
+-- Both leaves now contribute to the same group. Never split the group.
+INSERT INTO gl_docs VALUES (2,'same','one');
+SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
+FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
+-- An unranked expression supplies text, not a row of the named leaf.
+CREATE TEMP TABLE gl_words(word text);
+INSERT INTO gl_words VALUES ('SAME');
+SELECT lower(word) <@> to_bm25query('same','gl_one_idx') AS val
+FROM gl_words \gset
+PREPARE gl_text(bm25query) AS
+SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Generic scalar matches literal: :same
+SET plan_cache_mode = force_custom_plan;
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Custom scalar matches literal: :same
+DEALLOCATE gl_text;
+DROP TABLE gl_words;
 RESET plan_cache_mode;
 DROP TABLE gl_docs;
 

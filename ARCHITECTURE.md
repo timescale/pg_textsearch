@@ -394,6 +394,10 @@ The ranking contract:
   statistics, even when the parent contains rows. If no row identity is
   available, a scalar expression naming an empty parent can use a sole
   descendant but cannot choose among several;
+- a grouped partitioned ranking can use a named leaf when all rows in
+  the group come from that leaf, including after run-time pruning. The
+  planner checks the minimum and maximum source `tableoid` without adding
+  a grouping key. A sibling or a mixed group cannot use that leaf;
 - an inheritance child index used in place of the parent index must have the
   parent's key columns in the same order; a child index that only shares the
   first key column is an error, not a different field;
