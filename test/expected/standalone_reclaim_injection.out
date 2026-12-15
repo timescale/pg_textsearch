@@ -183,11 +183,9 @@ SELECT dblink_disconnect('reader');
 dblink_disconnect
 OK
 (1 row)
-SELECT dblink_disconnect('vacuum');
-dblink_disconnect
-OK
-(1 row)
--- Once the scorer is gone, a later VACUUM drains the parked pages.
+-- Unrelated snapshots can still hold the reclaim horizon after the scorer
+-- exits. Retry until they finish, using dblink to VACUUM outside this
+-- transaction. Keep the final exact-zero check and bound the wait.
 SELECT txid_current() IS NOT NULL AS t1;
 t1
 t
@@ -197,10 +195,27 @@ t2
 t
 (1 row)
 VACUUM standalone_reclaim;
+DO $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    WHILE bm25_pending_free_pages('standalone_reclaim_idx') > 0 LOOP
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for standalone reclaim';
+        END IF;
+        PERFORM pg_sleep(0.01);
+        PERFORM dblink_exec('vacuum', 'VACUUM standalone_reclaim');
+    END LOOP;
+END
+$$;
 SELECT bm25_pending_free_pages('standalone_reclaim_idx')
     AS parked_after_scorer;
 parked_after_scorer
 0
+(1 row)
+SELECT dblink_disconnect('vacuum');
+dblink_disconnect
+OK
 (1 row)
 DROP FUNCTION standalone_reclaim_wait(text, text, text);
 DROP FUNCTION standalone_reclaim_gate(int);
