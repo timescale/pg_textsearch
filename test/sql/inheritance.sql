@@ -462,6 +462,20 @@ WHERE title='needle' GROUP BY title,src
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
 ORDER BY s \gset
 \echo Grouped ordered source: :origin score: :s
+-- A materialized row needs its source for both scalar and ordered scores.
+WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
+SELECT :ih_score AS child_scalar FROM v WHERE src='ih_child'::regclass
+\gset
+WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
+SELECT :ih_score AS child_rank FROM v WHERE src='ih_child'::regclass
+ORDER BY child_rank \gset
+WITH v AS MATERIALIZED (SELECT title FROM ONLY ih_child)
+SELECT :ih_score AS fixed_rank FROM v ORDER BY fixed_rank \gset
+\echo Child scores: :child_scalar :child_rank :fixed_rank
+-- An unrelated OID is not evidence of which table supplied the text.
+WITH v AS MATERIALIZED (SELECT title, 'ih_parent'::regclass::oid AS src
+                        FROM ih_parent)
+SELECT :ih_score FROM v;
 -- A projected physical OID cannot replace anchor column validation.
 PREPARE ih_later(bm25query) AS
 WITH v AS (SELECT tableoid AS src, body FROM ih_parent)

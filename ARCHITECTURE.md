@@ -394,7 +394,12 @@ The ranking contract:
   compatibility. Every untyped *ordering* on an uncovered column is an error,
   and so is any typed value on an uncovered column, whatever its source;
 - standalone scoring of inherited rows uses their physical table's index
-  statistics, even when the parent contains rows. If no row identity is
+  statistics, even when the parent contains rows. Across a materialized
+  projection, both scalar and ordered scores use a fixed child or a
+  projected `tableoid` from the same scan. A projection hiding the
+  source of inherited rows cannot substitute the parent's statistics.
+  A data-modifying CTE exposes `RETURNING`, not its assignment list.
+  If no row identity is
   available, a scalar expression naming an empty parent can use a sole
   descendant but cannot choose among several;
 - a grouped partitioned ranking can use a named leaf when all rows in

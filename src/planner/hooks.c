@@ -2017,7 +2017,7 @@ column_followed(PartitionScoreContext *context, void *column)
 }
 
 static List *
-score_subquery_stack(RangeTblEntry *rte, List *stack, bool *recursive)
+score_subquery_stack(RangeTblEntry *rte, List *stack, CommonTableExpr **source)
 {
 	Query	 *owner;
 	ListCell *lc;
@@ -2034,7 +2034,7 @@ score_subquery_stack(RangeTblEntry *rte, List *stack, bool *recursive)
 
 		if (strcmp(cte->ctename, rte->ctename) == 0)
 		{
-			*recursive = cte->cterecursive;
+			*source = cte;
 			return lcons(
 					cte->ctequery, list_copy_tail(stack, rte->ctelevelsup));
 		}
@@ -2050,15 +2050,15 @@ static void
 collect_ordering_score(
 		Node *expr, List *query_stack, PartitionScoreContext *context)
 {
-	Query		  *query = linitial(query_stack);
-	Var			  *var;
-	RangeTblEntry *rte;
-	Query		  *subquery = NULL;
-	List		  *substack = NIL;
-	TargetEntry	  *tle;
-	bool		   preserved = context->rows_preserved;
-	bool		   reject	 = context->reject_field_input;
-	bool		   recursive = false;
+	Query			*query = linitial(query_stack);
+	Var				*var;
+	RangeTblEntry	*rte;
+	Query			*subquery = NULL;
+	List			*substack = NIL;
+	TargetEntry		*tle;
+	bool			 preserved = context->rows_preserved;
+	bool			 reject	   = context->reject_field_input;
+	CommonTableExpr *cte	   = NULL;
 
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
@@ -2186,7 +2186,7 @@ collect_ordering_score(
 #endif
 	if (rte->rtekind == RTE_SUBQUERY || rte->rtekind == RTE_CTE)
 	{
-		substack = score_subquery_stack(rte, query_stack, &recursive);
+		substack = score_subquery_stack(rte, query_stack, &cte);
 		if (substack != NIL)
 			subquery = linitial_node(Query, substack);
 	}
@@ -2257,7 +2257,7 @@ collect_ordering_score(
 	if (subquery->commandType != CMD_SELECT)
 		reject_unbound_score((Node *)tle->expr, context);
 	/* A recursive CTE's rows come from its work table, not a scan. */
-	context->rows_preserved = preserved && !recursive &&
+	context->rows_preserved = preserved && !(cte && cte->cterecursive) &&
 							  (subquery->setOperations != NULL ||
 							   query_preserves_score_rows(subquery));
 	if (!column_followed(context, tle))
@@ -2690,6 +2690,7 @@ typedef struct GroupBinding
 	List *columns;	/* every bare input of a set operation */
 	Expr *tableoid; /* NULL for a fixed source */
 	bool  sourceless;
+	bool  opaque;
 } GroupBinding;
 
 typedef struct GroupSource
@@ -2698,6 +2699,7 @@ typedef struct GroupSource
 	List		 *keys; /* (projected OID Var, key of the outer group) */
 	GroupBinding *binding;
 	bool		  computed;
+	bool		  row_level;
 	Query		 *recursive;
 	AttrNumber	  column;
 	GroupBinding *seed;
@@ -2740,18 +2742,20 @@ ungrouped_score_source(Node *node, void *arg)
 				list_nth(rte->joinaliasvars, var->varattno - 1), arg);
 	if (rte->rtekind == RTE_SUBQUERY || rte->rtekind == RTE_CTE)
 	{
-		bool		 recursive = false;
-		List		*substack  = score_subquery_stack(rte, stack, &recursive);
-		GroupSource	 subinput  = *input;
-		Query		*sub;
-		TargetEntry *tle;
-		bool		 found;
+		CommonTableExpr *cte	  = NULL;
+		List			*substack = score_subquery_stack(rte, stack, &cte);
+		GroupSource		 subinput = *input;
+		Query			*sub;
+		List			*outputs;
+		TargetEntry		*tle;
+		bool			 found;
 
 		if (substack == NIL)
 			return true;
-		sub			   = linitial_node(Query, substack);
-		subinput.stack = substack;
-		subinput.keys  = NIL;
+		sub				   = linitial_node(Query, substack);
+		subinput.stack	   = substack;
+		subinput.keys	   = NIL;
+		subinput.row_level = false;
 		if (rte->self_reference)
 		{
 			/* A pass-through of this same recursive column preserves
@@ -2765,12 +2769,27 @@ ungrouped_score_source(Node *node, void *arg)
 			list_free(substack);
 			return false;
 		}
-		tle = get_tle_by_resno(sub->targetList, var->varattno);
+		outputs = sub->commandType == CMD_SELECT ? sub->targetList
+												 : sub->returningList;
+		tle		= get_tle_by_resno(outputs, var->varattno);
+		/* Across a pull-up barrier the plan can lose even a bare
+		 * column's relation. Bind it before core hides the source. */
+		if (!query_preserves_score_rows(sub) || sub->limitOffset ||
+			sub->limitCount || sub->sortClause || sub->hasWindowFuncs ||
+			sub->hasTargetSRFs || sub->rowMarks || sub->cteList ||
+			rte->security_barrier ||
+			contain_volatile_functions(
+					cte ? (Node *)sub : (Node *)sub->targetList) ||
+			(cte && (cte->ctematerialized == CTEMaterializeAlways ||
+					 (cte->ctematerialized == CTEMaterializeDefault &&
+					  cte->cterefcount > 1) ||
+					 cte->cterecursive)))
+			binding->opaque = true;
 		if (sub->setOperations)
 		{
 			Var column = *var;
 
-			if (recursive)
+			if (cte && cte->cterecursive)
 			{
 				subinput.recursive = sub;
 				subinput.column	   = var->varattno;
@@ -2801,24 +2820,43 @@ ungrouped_score_source(Node *node, void *arg)
 			list_free(substack);
 			return false;
 		}
-		foreach (lc, input->keys)
+		/* A row-level projection can use any output that traces back
+		 * to the same scan's tableoid, not just grouped OID keys. */
+		foreach (lc, input->row_level ? outputs : input->keys)
 		{
-			List		*pair = lfirst(lc);
-			Var			*key  = linitial_node(Var, pair);
+			Expr		*outer;
 			TargetEntry *target;
 			Var			*id;
 
-			if (key->varno != var->varno || key->varattno <= 0)
-				continue;
-			target = get_tle_by_resno(sub->targetList, key->varattno);
-			if (!target || target->resjunk)
-				continue;
+			if (input->row_level)
+			{
+				Var *key;
+
+				target = lfirst_node(TargetEntry, lc);
+				if (target->resjunk ||
+					exprType((Node *)target->expr) != OIDOID)
+					continue;
+				key = makeVarFromTargetEntry(var->varno, target);
+				key->varnullingrels = bms_copy(var->varnullingrels);
+				outer				= (Expr *)key;
+			}
+			else
+			{
+				List *pair = lfirst(lc);
+				Var	 *key  = linitial_node(Var, pair);
+
+				if (key->varno != var->varno || key->varattno <= 0)
+					continue;
+				target = get_tle_by_resno(outputs, key->varattno);
+				if (!target || target->resjunk)
+					continue;
+				outer = lsecond(pair);
+			}
 			id = (Var *)group_input(sub, (Node *)target->expr);
 			if (IsA(id, Var) && id->varlevelsup == 0 &&
 				(!sub->groupingSets ||
 				 grouped_score_column(sub, id->varno, id->varattno)))
-				subinput.keys =
-						lappend(subinput.keys, list_make2(id, lsecond(pair)));
+				subinput.keys = lappend(subinput.keys, list_make2(id, outer));
 		}
 		found = !tle || ungrouped_score_source((Node *)tle->expr, &subinput);
 		list_free(subinput.keys);
@@ -2827,13 +2865,12 @@ ungrouped_score_source(Node *node, void *arg)
 	}
 	if (rte->rtekind != RTE_RELATION)
 		return false;
+	/* An ordinary computed scalar supplies text, not a source row. */
+	if (input->computed && !has_subclass(rte->relid) &&
+		!has_superclass(rte->relid))
+		return false;
 	if (OidIsValid(binding->relid) && binding->relid != rte->relid)
-	{
-		/* Computed text from ordinary tables needs no leaf selection. */
-		return !input->computed || has_subclass(binding->relid) ||
-			   has_superclass(binding->relid) || has_subclass(rte->relid) ||
-			   has_superclass(rte->relid);
-	}
+		return true;
 	binding->relid = rte->relid;
 	if (!input->computed)
 		binding->columns = list_make1_int(var->varattno);
@@ -2854,7 +2891,9 @@ ungrouped_score_source(Node *node, void *arg)
 			return false;
 		}
 	}
-	return true;
+	/* A partitioned parent has no local statistics. The scorer rejects
+	 * it with the partition-specific diagnostic when the OID is hidden. */
+	return !(binding->opaque && rte->relkind == RELKIND_PARTITIONED_TABLE);
 }
 
 /* Inner GROUP BY keys alone cannot identify a regrouped row. A row-level
@@ -2864,8 +2903,9 @@ group_score_binding(Node *left, List *stack, bool grouped)
 {
 	Query		*owner	 = linitial_node(Query, stack);
 	GroupBinding binding = {0};
-	GroupSource	 input	 = {.stack = stack, .binding = &binding};
-	ListCell	*lc;
+	GroupSource	 input =
+			{.stack = stack, .binding = &binding, .row_level = !grouped};
+	ListCell *lc;
 
 	foreach (lc, grouped ? owner->groupClause : NIL)
 	{
@@ -2884,7 +2924,7 @@ group_score_binding(Node *left, List *stack, bool grouped)
 		(binding.sourceless && OidIsValid(binding.relid) &&
 		 (has_subclass(binding.relid) || has_superclass(binding.relid))))
 	{
-		if (grouped)
+		if (grouped || binding.opaque)
 			tp_report_cannot_bind_error();
 		return (GroupBinding){0};
 	}
@@ -3303,7 +3343,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 					   owner->groupClause;
 		bool projected = false;
 
-		if (grouped && !IsA(source, Var))
+		if (!IsA(source, Var))
 		{
 			ScoreSourceContext input = {0};
 
@@ -3341,7 +3381,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 			 * pulled-up subqueries. A rank can only anchor on one key. */
 			if (ranked && list_length(binding.columns) > 1)
 				tp_report_cannot_bind_error();
-			if (ranked && !grouped)
+			if (ranked && !grouped && !binding.opaque)
 			{
 				query = extract_tpquery_from_expr(node, context->oids);
 				if (query && binding.columns &&

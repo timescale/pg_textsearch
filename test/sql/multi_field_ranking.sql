@@ -1973,6 +1973,13 @@ EXECUTE mf_joined(:mf_first) \gset
 EXECUTE mf_joined(to_bm25query('running','mf_rank_fallback_idx')) \gset
 \echo Legacy computed joined text: :n
 DEALLOCATE mf_joined;
+-- Computed text in different arms needs no common physical table.
+SELECT count(*) AS n FROM (
+    SELECT lower(title) AS x FROM mf_rank_fallback
+    UNION ALL SELECT lower(trim(suffix)) FROM mf_suffix
+) u GROUP BY x HAVING x <@> to_bm25query('running','mf_rank_fallback_idx') < 0
+\gset
+\echo Computed union rows: :n
 DROP TABLE mf_suffix;
 ALTER TABLE mf_rank_fallback ADD COLUMN note text DEFAULT 'running';
 WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
@@ -1991,6 +1998,33 @@ SELECT x <@> :mf_first FROM (
 ) u;
 WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
 SELECT note <@> :mf_first FROM v;
+-- Materialization must not hide an uncovered or non-leading rank anchor.
+PREPARE mf_hidden(bm25query) AS
+WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
+SELECT note <@> $1 AS s FROM v ORDER BY s;
+PREPARE mf_nonleading(bm25query) AS
+WITH v AS MATERIALIZED (SELECT body FROM mf_rank_fallback)
+SELECT body <@> $1 AS s FROM v ORDER BY s;
+EXECUTE mf_hidden(:mf_first);
+EXECUTE mf_nonleading(:mf_first);
+SET plan_cache_mode = force_custom_plan;
+EXECUTE mf_hidden(:mf_first);
+EXECUTE mf_nonleading(:mf_first);
+DEALLOCATE mf_hidden;
+DEALLOCATE mf_nonleading;
+SET plan_cache_mode = force_generic_plan;
+-- A modifying CTE exposes RETURNING, not the assignment expression.
+CREATE TEMP TABLE mf_update(title text, note text);
+INSERT INTO mf_update VALUES ('other','running');
+CREATE INDEX mf_update_idx ON mf_update USING bm25(title)
+    WITH (text_config='simple');
+\set mf_update_q 'bm25_query(''mf_update_idx'',bm25_field(1,''running''))'
+WITH v AS (UPDATE mf_update SET title=note RETURNING title)
+SELECT title <@> :mf_update_q AS updated_score FROM v \gset
+\echo Updated title: :updated_score
+WITH v AS (UPDATE mf_update SET title=title RETURNING note)
+SELECT note <@> :mf_update_q FROM v;
+DROP TABLE mf_update;
 ALTER TABLE mf_rank_fallback DROP COLUMN note;
 -- A fixed index can score computed text from a relation-free union.
 SELECT count(*) AS n FROM (
