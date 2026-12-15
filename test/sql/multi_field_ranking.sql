@@ -1980,6 +1980,15 @@ SELECT count(*) AS n FROM (
 ) u GROUP BY x HAVING x <@> to_bm25query('running','mf_rank_fallback_idx') < 0
 \gset
 \echo Computed union rows: :n
+-- A legacy scalar accepts unrelated text; typed queries check both tables.
+PREPARE mf_mixed(bm25query) AS
+SELECT count(x <@> $1) AS n FROM (
+    SELECT title AS x FROM mf_rank_fallback UNION ALL SELECT suffix FROM mf_suffix
+) u;
+EXECUTE mf_mixed(to_bm25query('running','mf_rank_fallback_idx')) \gset
+\echo Mixed scalar rows: :n
+EXECUTE mf_mixed(:mf_first);
+DEALLOCATE mf_mixed;
 DROP TABLE mf_suffix;
 ALTER TABLE mf_rank_fallback ADD COLUMN note text DEFAULT 'running';
 WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
@@ -2005,14 +2014,23 @@ SELECT note <@> $1 AS s FROM v ORDER BY s;
 PREPARE mf_nonleading(bm25query) AS
 WITH v AS MATERIALIZED (SELECT body FROM mf_rank_fallback)
 SELECT body <@> $1 AS s FROM v ORDER BY s;
+PREPARE mf_inline(bm25query) AS
+SELECT note <@> $1 AS s FROM (SELECT note FROM mf_rank_fallback) v ORDER BY s;
 EXECUTE mf_hidden(:mf_first);
 EXECUTE mf_nonleading(:mf_first);
+EXECUTE mf_inline(:mf_first);
 SET plan_cache_mode = force_custom_plan;
 EXECUTE mf_hidden(:mf_first);
 EXECUTE mf_nonleading(:mf_first);
+EXECUTE mf_inline(:mf_first);
+DEALLOCATE mf_inline;
 DEALLOCATE mf_hidden;
 DEALLOCATE mf_nonleading;
 SET plan_cache_mode = force_generic_plan;
+WITH v AS MATERIALIZED (
+    SELECT z.x FROM mf_rank_fallback p CROSS JOIN LATERAL (SELECT p.note AS x) z
+)
+SELECT x <@> :mf_first FROM v;
 -- A modifying CTE exposes RETURNING, not the assignment expression.
 CREATE TEMP TABLE mf_update(title text, note text);
 INSERT INTO mf_update VALUES ('other','running');

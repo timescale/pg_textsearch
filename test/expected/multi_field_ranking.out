@@ -1915,6 +1915,19 @@ SELECT count(*) AS n FROM (
 \gset
 \echo Computed union rows: :n
 Computed union rows: 3
+-- A legacy scalar accepts unrelated text; typed queries check both tables.
+PREPARE mf_mixed(bm25query) AS
+SELECT count(x <@> $1) AS n FROM (
+    SELECT title AS x FROM mf_rank_fallback UNION ALL SELECT suffix FROM mf_suffix
+) u;
+EXECUTE mf_mixed(to_bm25query('running','mf_rank_fallback_idx')) \gset
+\echo Mixed scalar rows: :n
+Mixed scalar rows: 5
+EXECUTE mf_mixed(:mf_first);
+ERROR:  index "mf_rank_fallback_idx" is not on column "suffix"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "suffix" of table "mf_suffix", or omit the index name to use automatic index resolution.
+DEALLOCATE mf_mixed;
 DROP TABLE mf_suffix;
 ALTER TABLE mf_rank_fallback ADD COLUMN note text DEFAULT 'running';
 WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
@@ -1952,6 +1965,8 @@ SELECT note <@> $1 AS s FROM v ORDER BY s;
 PREPARE mf_nonleading(bm25query) AS
 WITH v AS MATERIALIZED (SELECT body FROM mf_rank_fallback)
 SELECT body <@> $1 AS s FROM v ORDER BY s;
+PREPARE mf_inline(bm25query) AS
+SELECT note <@> $1 AS s FROM (SELECT note FROM mf_rank_fallback) v ORDER BY s;
 EXECUTE mf_hidden(:mf_first);
 ERROR:  index "mf_rank_fallback_idx" is not on column "note"
 DETAIL:  The explicitly specified index is not built on the column being searched.
@@ -1960,6 +1975,10 @@ EXECUTE mf_nonleading(:mf_first);
 ERROR:  weighted bm25query on index "mf_rank_fallback_idx" must be ordered by its first key column "title"
 DETAIL:  The ORDER BY is anchored on column "body", but a typed bm25query's field positions are defined relative to the index's first key.
 HINT:  Order by the first key column "title" of index "mf_rank_fallback_idx".
+EXECUTE mf_inline(:mf_first);
+ERROR:  index "mf_rank_fallback_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
 SET plan_cache_mode = force_custom_plan;
 EXECUTE mf_hidden(:mf_first);
 ERROR:  index "mf_rank_fallback_idx" is not on column "note"
@@ -1969,9 +1988,21 @@ EXECUTE mf_nonleading(:mf_first);
 ERROR:  weighted bm25query on index "mf_rank_fallback_idx" must be ordered by its first key column "title"
 DETAIL:  The ORDER BY is anchored on column "body", but a typed bm25query's field positions are defined relative to the index's first key.
 HINT:  Order by the first key column "title" of index "mf_rank_fallback_idx".
+EXECUTE mf_inline(:mf_first);
+ERROR:  index "mf_rank_fallback_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
+DEALLOCATE mf_inline;
 DEALLOCATE mf_hidden;
 DEALLOCATE mf_nonleading;
 SET plan_cache_mode = force_generic_plan;
+WITH v AS MATERIALIZED (
+    SELECT z.x FROM mf_rank_fallback p CROSS JOIN LATERAL (SELECT p.note AS x) z
+)
+SELECT x <@> :mf_first FROM v;
+ERROR:  index "mf_rank_fallback_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
 -- A modifying CTE exposes RETURNING, not the assignment expression.
 CREATE TEMP TABLE mf_update(title text, note text);
 INSERT INTO mf_update VALUES ('other','running');

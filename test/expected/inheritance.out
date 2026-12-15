@@ -632,6 +632,40 @@ WITH v AS MATERIALIZED (SELECT title FROM ONLY ih_child)
 SELECT :ih_score AS fixed_rank FROM v ORDER BY fixed_rank \gset
 \echo Child scores: :child_scalar :child_rank :fixed_rank
 Child scores: -0.28768208622932434 -0.28768208622932434 -0.28768208622932434
+-- Pull-up must not replace the same child's statistics with the parent's.
+WITH v AS NOT MATERIALIZED (SELECT title FROM ONLY ih_child)
+SELECT :ih_score AS inline_rank FROM v ORDER BY inline_rank \gset
+WITH v AS MATERIALIZED (
+    SELECT z.title, p.tableoid AS src FROM ih_parent p
+    CROSS JOIN LATERAL (SELECT p.title) z
+)
+SELECT :ih_score AS lateral_score FROM v WHERE src='ih_child'::regclass
+\gset
+\echo Inline and lateral scores: :inline_rank :lateral_score
+Inline and lateral scores: -0.28768208622932434 -0.28768208622932434
+-- Every arm must establish the same physical identity for the text.
+\set ih_src 'SELECT title, tableoid AS src FROM ih_parent'
+WITH v AS MATERIALIZED (:ih_src UNION ALL :ih_src)
+SELECT :ih_score AS arm_score, count(*) AS n FROM v
+WHERE src='ih_child'::regclass GROUP BY title,src ORDER BY arm_score \gset
+\echo Grouped child arms: :arm_score rows: :n
+Grouped child arms: -0.28768208622932434 rows: 2
+WITH v AS MATERIALIZED (:ih_src UNION ALL
+    SELECT title, 'ih_child'::regclass::oid FROM ih_parent)
+SELECT :ih_score FROM v;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- Null extension of the source OID scores zero, not NULLS FIRST.
+WITH v AS MATERIALIZED (:ih_src)
+SELECT k, :ih_score AS s FROM (VALUES (1),(2)) a(k)
+LEFT JOIN v ON k=2 ORDER BY s NULLS FIRST,k LIMIT 1 \gset
+\echo First joined row: :k score: :s
+First joined row: 2 score: -0.4700036346912384
+WITH v AS MATERIALIZED (:ih_src)
+SELECT :ih_score AS missing_score FROM (VALUES (1)) a(k)
+LEFT JOIN v ON k=2 ORDER BY missing_score \gset
+\echo Missing joined row: :missing_score
+Missing joined row: 0
 -- An unrelated OID is not evidence of which table supplied the text.
 WITH v AS MATERIALIZED (SELECT title, 'ih_parent'::regclass::oid AS src
                         FROM ih_parent)

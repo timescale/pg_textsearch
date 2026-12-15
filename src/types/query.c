@@ -1719,6 +1719,7 @@ validate_and_open_index(
 		FmgrInfo		  *flinfo,
 		TpQuery			  *query,
 		Oid				   table_oid,
+		bool			   null_extended,
 		bool			   row_bound,
 		TpFieldId		   field,
 		Oid				  *index_oid_out,
@@ -1776,9 +1777,10 @@ validate_and_open_index(
 		tpquery_is_explicit_index(query) &&
 		get_rel_relispartition(index_rel->rd_index->indrelid))
 		tp_report_wrong_leaf_error(index_oid, table_oid);
-	if (relkind == RELKIND_PARTITIONED_INDEX ||
-		(OidIsValid(table_oid) && table_oid != index_rel->rd_index->indrelid &&
-		 has_subclass(index_rel->rd_index->indrelid)))
+	if (!null_extended && (relkind == RELKIND_PARTITIONED_INDEX ||
+						   (OidIsValid(table_oid) &&
+							table_oid != index_rel->rd_index->indrelid &&
+							has_subclass(index_rel->rd_index->indrelid))))
 	{
 		Relation   parent_rel = index_rel;
 		LeafScore *leaf		  = lookup_leaf_score(
@@ -1960,12 +1962,12 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	TpFieldId		  score_field_id = 0;
 	float8			  score_weight	 = 1.0;
 	bool			  typed;
-	bool			  binding	  = false;
-	int64			  anchor_desc = 0;
+	bool			  binding		= false;
+	int64			  anchor_desc	= 0;
+	bool			  null_extended = PG_NARGS() >= 4 && PG_ARGISNULL(2);
 
 	/* The anchor overload is not STRICT, so a bound field can be scored. */
-	if (PG_NARGS() >= 4 &&
-		(PG_ARGISNULL(1) || PG_ARGISNULL(2) || PG_ARGISNULL(3)))
+	if (PG_NARGS() >= 4 && (PG_ARGISNULL(1) || PG_ARGISNULL(3)))
 		PG_RETURN_NULL();
 	query	   = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(1));
 	typed	   = tpquery_validated_is_v3(query);
@@ -1998,6 +2000,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		anchor_desc = PG_GETARG_INT64(3);
 	if (typed && (anchor_desc & TP_ANCHOR_LEGACY_ONLY))
 		tp_report_cannot_bind_error();
+	if (null_extended && !(typed && tp_anchor_desc_ranked(anchor_desc)))
+		PG_RETURN_NULL();
 	/* A ranked later field is read from the row's own column of it. */
 	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0;
 	/*
@@ -2014,7 +2018,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	index_rel = validate_and_open_index(
 			fcinfo->flinfo,
 			query,
-			PG_NARGS() >= 3 ? PG_GETARG_OID(2) : InvalidOid,
+			PG_NARGS() >= 3 && !null_extended ? PG_GETARG_OID(2) : InvalidOid,
+			null_extended,
 			PG_NARGS() == 3 || OidIsValid(tp_anchor_desc_relid(anchor_desc)),
 			score_field_id,
 			&index_oid,
@@ -2025,7 +2030,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	 * a heap fallback validate a run-time query value like an index scan.
 	 * One optional record carries the other indexed columns by name,
 	 * without one function argument per candidate column. A scalar set
-	 * operation can instead supply additional anchor column numbers.
+	 * operation can instead supply additional relation/attribute pairs.
 	 */
 	if (PG_NARGS() >= 4)
 	{
@@ -2048,11 +2053,15 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					tp_anchor_desc_ranked(desc));
 			if (!tp_anchor_desc_ranked(desc) && PG_NARGS() == 5)
 			{
-				int2vector *extra = (int2vector *)PG_GETARG_POINTER(4);
+				oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
 
-				for (int i = 0; i < extra->dim1; i++)
+				for (int i = 0; i < extra->dim1; i += 2)
 					tp_validate_anchor(
-							named, relid, extra->values[i], typed, false);
+							named,
+							extra->values[i],
+							extra->values[i + 1],
+							typed,
+							false);
 			}
 			if (binding)
 			{
@@ -2082,6 +2091,13 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			state->anchor_index = named;
 			state->anchor_desc	= desc;
 			state->anchor_field = field;
+		}
+		/* A null-extended row has no physical leaf. Check the logical
+		 * anchor and permissions above, but never read parent statistics. */
+		if (null_extended)
+		{
+			index_close(index_rel, AccessShareLock);
+			PG_RETURN_FLOAT8(0);
 		}
 		if (state->anchor_attr > 0)
 		{

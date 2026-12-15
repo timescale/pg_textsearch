@@ -398,9 +398,11 @@ The ranking contract:
   projection, both scalar and ordered scores use a fixed child or a
   projected `tableoid` from the same scan. A projection hiding the
   source of inherited rows cannot substitute the parent's statistics.
-  A data-modifying CTE exposes `RETURNING`, not its assignment list.
-  If no row identity is
-  available, a scalar expression naming an empty parent can use a sole
+  This also holds for lateral aliases and set operations where every
+  arm projects the same source key. An outer join's missing row has
+  zero typed rank even when its source OID is NULL. A data-modifying
+  CTE exposes `RETURNING`, not its assignment list. If no row identity
+  is available, a scalar expression naming an empty parent can use a sole
   descendant but cannot choose among several;
 - a grouped partitioned ranking can use a named leaf when all rows in
   the group come from that leaf, including after run-time pruning. The
@@ -414,7 +416,7 @@ The ranking contract:
   inside a grouping key runs before grouping, including inside a wrapper
   such as `COALESCE`. When statistics depend on the physical source,
   every set-operation arm must establish it; a literal cannot. Scalar
-  columns from the same table are checked separately even without
+  columns from ordinary tables are checked separately even without
   grouping. Computed text from ordinary tables or literals needs no
   partition identity;
 - an inheritance child index used in place of the parent index must have the

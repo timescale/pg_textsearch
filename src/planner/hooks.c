@@ -2687,7 +2687,7 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 typedef struct GroupBinding
 {
 	Oid	  relid;
-	List *columns;	/* every bare input of a set operation */
+	List *columns;	/* (relation, attribute) pairs for bare set inputs */
 	Expr *tableoid; /* NULL for a fixed source */
 	bool  sourceless;
 	bool  opaque;
@@ -2695,14 +2695,15 @@ typedef struct GroupBinding
 
 typedef struct GroupSource
 {
-	List		 *stack;
-	List		 *keys; /* (projected OID Var, key of the outer group) */
-	GroupBinding *binding;
-	bool		  computed;
-	bool		  row_level;
-	Query		 *recursive;
-	AttrNumber	  column;
-	GroupBinding *seed;
+	struct GroupSource *outer;
+	List			   *stack;
+	List			   *keys; /* (projected OID Var, key of the outer group) */
+	GroupBinding	   *binding;
+	bool				computed;
+	bool				row_level;
+	Query			   *recursive;
+	AttrNumber			column;
+	GroupBinding	   *seed;
 } GroupSource;
 
 /*
@@ -2729,9 +2730,30 @@ ungrouped_score_source(Node *node, void *arg)
 		return expression_tree_walker(node, ungrouped_score_source, arg);
 	}
 	var = (Var *)node;
-	if (var->varlevelsup != 0 || var->varno <= 0 || var->varattno <= 0)
+	if (var->varno <= 0 || var->varattno <= 0)
 		return false;
 	check_stack_depth();
+	if (var->varlevelsup != 0)
+	{
+		GroupSource *outer = input->outer;
+		GroupSource	 correlated;
+		Var			 ref = *var;
+
+		/* A LATERAL output may name an enclosing scan. Resolve it
+		 * with that query's OID mappings, not the lateral RTE's. */
+		if (var->varlevelsup >= (Index)list_length(stack))
+			return true;
+		while (outer &&
+			   linitial(outer->stack) != list_nth(stack, var->varlevelsup))
+			outer = outer->outer;
+		if (!outer)
+			return true;
+		correlated		   = *outer;
+		correlated.binding = binding;
+		correlated.computed |= input->computed;
+		ref.varlevelsup = 0;
+		return ungrouped_score_source((Node *)&ref, &correlated);
+	}
 	rte = rt_fetch(var->varno, query->rtable);
 #if PG_VERSION_NUM >= 180000
 	if (rte->rtekind == RTE_GROUP)
@@ -2753,6 +2775,7 @@ ungrouped_score_source(Node *node, void *arg)
 		if (substack == NIL)
 			return true;
 		sub				   = linitial_node(Query, substack);
+		subinput.outer	   = input;
 		subinput.stack	   = substack;
 		subinput.keys	   = NIL;
 		subinput.row_level = false;
@@ -2778,48 +2801,13 @@ ungrouped_score_source(Node *node, void *arg)
 			sub->limitCount || sub->sortClause || sub->hasWindowFuncs ||
 			sub->hasTargetSRFs || sub->rowMarks || sub->cteList ||
 			rte->security_barrier ||
-			contain_volatile_functions(
-					cte ? (Node *)sub : (Node *)sub->targetList) ||
 			(cte && (cte->ctematerialized == CTEMaterializeAlways ||
 					 (cte->ctematerialized == CTEMaterializeDefault &&
 					  cte->cterefcount > 1) ||
-					 cte->cterecursive)))
+					 cte->cterecursive)) ||
+			contain_volatile_functions(
+					cte ? (Node *)sub : (Node *)sub->targetList))
 			binding->opaque = true;
-		if (sub->setOperations)
-		{
-			Var column = *var;
-
-			if (cte && cte->cterecursive)
-			{
-				subinput.recursive = sub;
-				subinput.column	   = var->varattno;
-				subinput.seed	   = binding;
-			}
-			/* The output Var names just the leftmost arm. Each leaf
-			 * subquery has its own RTE and the same output numbering. */
-			foreach (lc, sub->rtable)
-			{
-				GroupBinding arm = {0};
-
-				if (lfirst_node(RangeTblEntry, lc)->rtekind != RTE_SUBQUERY)
-					continue;
-				subinput.binding = &arm;
-				column.varno	 = foreach_current_index(lc) + 1;
-				if (ungrouped_score_source((Node *)&column, &subinput))
-					return true;
-				binding->sourceless |= arm.sourceless ||
-									   !OidIsValid(arm.relid);
-				if (!OidIsValid(arm.relid))
-					continue;
-				if (OidIsValid(binding->relid) && binding->relid != arm.relid)
-					return true;
-				binding->relid = arm.relid;
-				binding->columns =
-						list_union_int(binding->columns, arm.columns);
-			}
-			list_free(substack);
-			return false;
-		}
 		/* A row-level projection can use any output that traces back
 		 * to the same scan's tableoid, not just grouped OID keys. */
 		foreach (lc, input->row_level ? outputs : input->keys)
@@ -2856,7 +2844,60 @@ ungrouped_score_source(Node *node, void *arg)
 			if (IsA(id, Var) && id->varlevelsup == 0 &&
 				(!sub->groupingSets ||
 				 grouped_score_column(sub, id->varno, id->varattno)))
-				subinput.keys = lappend(subinput.keys, list_make2(id, outer));
+				subinput.keys =
+						lappend(subinput.keys,
+								list_make2(copyObject(id), outer));
+		}
+		if (sub->setOperations)
+		{
+			Var column = *var;
+
+			if (cte && cte->cterecursive)
+			{
+				subinput.recursive = sub;
+				subinput.column	   = var->varattno;
+				subinput.seed	   = binding;
+			}
+			/* Remap both the text and the projected identity to each
+			 * arm. All arms must prove the same outer OID expression. */
+			foreach (lc, sub->rtable)
+			{
+				GroupBinding arm = {0};
+				ListCell	*key;
+
+				if (lfirst_node(RangeTblEntry, lc)->rtekind != RTE_SUBQUERY)
+					continue;
+				subinput.binding = &arm;
+				column.varno	 = foreach_current_index(lc) + 1;
+				foreach (key, subinput.keys)
+					linitial_node(Var, (List *)lfirst(key))->varno =
+							column.varno;
+				if (ungrouped_score_source((Node *)&column, &subinput))
+					return true;
+				binding->sourceless |= arm.sourceless ||
+									   !OidIsValid(arm.relid);
+				if (!OidIsValid(arm.relid))
+					continue;
+				if (OidIsValid(binding->relid))
+				{
+					if (!equal(binding->tableoid, arm.tableoid))
+						return true;
+					if (binding->relid != arm.relid &&
+						(has_subclass(binding->relid) ||
+						 has_superclass(binding->relid) ||
+						 has_subclass(arm.relid) || has_superclass(arm.relid)))
+						return true;
+				}
+				else
+				{
+					binding->relid	  = arm.relid;
+					binding->tableoid = arm.tableoid;
+				}
+				binding->columns = list_union(binding->columns, arm.columns);
+			}
+			list_free(subinput.keys);
+			list_free(substack);
+			return false;
 		}
 		found = !tle || ungrouped_score_source((Node *)tle->expr, &subinput);
 		list_free(subinput.keys);
@@ -2873,7 +2914,8 @@ ungrouped_score_source(Node *node, void *arg)
 		return true;
 	binding->relid = rte->relid;
 	if (!input->computed)
-		binding->columns = list_make1_int(var->varattno);
+		binding->columns = list_make1(
+				list_make2_oid(rte->relid, var->varattno));
 	if (!rte->inh || !has_subclass(rte->relid))
 		return false;
 	foreach (lc, input->keys)
@@ -3383,13 +3425,16 @@ bind_partition_score_mutator(Node *node, void *arg)
 				tp_report_cannot_bind_error();
 			if (ranked && !grouped && !binding.opaque)
 			{
-				query = extract_tpquery_from_expr(node, context->oids);
+				/* Without a base Var yet, a private call would capture
+				 * InvalidOid. Bind after pull-up, just as for a scan. */
+				ordering = true;
+				query	 = extract_tpquery_from_expr(node, context->oids);
 				if (query && binding.columns &&
 					OidIsValid(get_tpquery_index_oid(query)))
 					tp_validate_anchor(
 							get_tpquery_index_oid(query),
 							binding.relid,
-							linitial_int(binding.columns),
+							lsecond_oid((List *)linitial(binding.columns)),
 							tpquery_is_multifield(query),
 							true);
 				binding = (GroupBinding){0};
@@ -3414,7 +3459,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 				if (binding.columns)
 				{
 					anchor_relid = binding.relid;
-					anchor_attno = linitial_int(binding.columns);
+					anchor_attno = lsecond_oid(
+							(List *)linitial(binding.columns));
 				}
 			}
 		}
@@ -3670,17 +3716,22 @@ bind_partition_score_mutator(Node *node, void *arg)
 								get_typbyval(INT8OID)));
 		if (list_length(binding.columns) > 1)
 		{
-			int			n	  = list_length(binding.columns) - 1;
-			int2vector *extra = buildint2vector(NULL, n);
-			ListCell   *lc;
+			int		   n	 = list_length(binding.columns) - 1;
+			oidvector *extra = buildoidvector(NULL, 2 * n);
+			ListCell  *lc;
 
 			for_each_from(lc, binding.columns, 1)
-					extra->values[foreach_current_index(lc) - 1] = lfirst_int(
-					lc);
+			{
+				List *pair = lfirst(lc);
+				int	  pos  = 2 * (foreach_current_index(lc) - 1);
+
+				extra->values[pos]	   = linitial_oid(pair);
+				extra->values[pos + 1] = lsecond_oid(pair);
+			}
 			op->args =
 					lappend(op->args,
 							makeConst(
-									INT2VECTOROID,
+									OIDVECTOROID,
 									-1,
 									InvalidOid,
 									-1,
