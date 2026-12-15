@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797231777509,
+  "lastUpdate": 1797315775900,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -14053,6 +14053,43 @@ window.BENCHMARK_DATA = {
           {
             "name": "cranfield (1.4K docs) - Throughput (avg ms/query)",
             "value": 0.22,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield (1.4K docs) - Index Size",
+            "value": 0.68,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "d5ccd966fe33d5969008027bfbf466a69bf3a918",
+          "message": "Add 1.6.1 to the 1.7.0-dev upgrade chain (#639)\n\nRoute upgrades through `1.6.0 -> 1.6.1 -> 1.7.0-dev`, keeping the\nupgrade chain linear and both install manifests in sync.\n\nIncludes the released 1.6.1 upgrade SQL, release history and upgrade\nnotes. Adds 1.6.1 to the download-based upgrade matrices now that its\nrelease assets are published.",
+          "timestamp": "2026-12-14T17:59:26Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/d5ccd966fe33d5969008027bfbf466a69bf3a918"
+        },
+        "date": 1797315624369,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cranfield (1.4K docs) - Index Build Time",
+            "value": 224.643,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield (1.4K docs) - Throughput (avg ms/query)",
+            "value": 0.33,
             "unit": "ms"
           },
           {
