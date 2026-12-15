@@ -41,6 +41,7 @@
  */
 #define TP_ANCHOR_LEGACY_ONLY 2
 #define TP_ANCHOR_MIXED		  4 /* both bare and computed set inputs */
+#define TP_ANCHOR_FIELD_BOUND 8 /* input is already the requested field */
 
 static inline int64
 tp_anchor_desc_make(Oid relid, AttrNumber attno, bool ranked)

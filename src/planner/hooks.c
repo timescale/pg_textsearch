@@ -60,6 +60,7 @@
 #include <utils/inval.h>
 #include <utils/lsyscache.h>
 #include <utils/memutils.h>
+#include <utils/partcache.h>
 #include <utils/rel.h>
 #include <utils/syscache.h>
 
@@ -1558,7 +1559,7 @@ typedef struct PartitionScoreContext
  * locations and equal() ignores them.
  */
 #define TP_RANKED_SCORE_LOCATION (-0x7b25)
-#define TP_WINDOW_SCORE_LOCATION (-0x7b26)
+#define TP_SCALAR_SCORE_LOCATION (-0x7b26)
 
 /*
  * A fixed leaf can be bound after planning without changing index pathkeys.
@@ -2137,7 +2138,7 @@ collect_ordering_score(
 
 	if (query->setOperations != NULL)
 	{
-		/* The column's Var names the leftmost leaf; every leaf defines it. */
+		/* An EXCEPT exclusion compares values but never supplies the key. */
 		List *pending = list_make1(query->setOperations);
 
 		while (pending != NIL)
@@ -2149,7 +2150,9 @@ collect_ordering_score(
 			{
 				SetOperationStmt *setop = (SetOperationStmt *)node;
 
-				pending = lappend(lappend(pending, setop->larg), setop->rarg);
+				pending = lappend(pending, setop->larg);
+				if (setop->op != SETOP_EXCEPT)
+					pending = lappend(pending, setop->rarg);
 				continue;
 			}
 			rte = rt_fetch(
@@ -2692,8 +2695,9 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 typedef struct GroupBinding
 {
 	Oid	  relid;
-	List *columns;	 /* (relation, attribute) pairs for bare set inputs */
-	List *tableoids; /* outer keys proven to identify every input */
+	List *columns;	  /* (relation, attribute) pairs for bare set inputs */
+	List *partitions; /* bare partition scans and their own restrictions */
+	List *tableoids;  /* outer keys proven to identify every input */
 	bool  sourceless;
 	bool  scalar_arm;
 	bool  opaque;
@@ -2724,7 +2728,7 @@ projected_oid_var(Query *query, Var *id)
 		TargetEntry	  *tle;
 		Var			  *source;
 
-		if (rte->rtekind != RTE_SUBQUERY || !rte->lateral ||
+		if (rte->rtekind != RTE_SUBQUERY ||
 			!query_preserves_score_rows(rte->subquery))
 			break;
 		tle = get_tle_by_resno(rte->subquery->targetList, id->varattno);
@@ -2769,6 +2773,8 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 	GroupBinding	  right = {0};
 	GroupSource		  arm	= *input;
 	SetOperationStmt *op;
+	bool			  left_failed;
+	bool			  right_failed;
 
 	check_stack_depth();
 	if (IsA(node, RangeTblRef))
@@ -2793,21 +2799,34 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 		return false;
 	}
 
-	op = castNode(SetOperationStmt, node);
-	if (set_score_source(op->larg, var, input))
-		return true;
-	if (op->op == SETOP_EXCEPT)
-		return false;
-	arm.binding = &right;
-	if (set_score_source(op->rarg, var, &arm))
-		return true;
-
+	op			= castNode(SetOperationStmt, node);
+	left_failed = set_score_source(op->larg, var, input);
+	if (op->op == SETOP_EXCEPT || (left_failed && op->op != SETOP_INTERSECT))
+		return left_failed;
+	arm.binding	 = &right;
+	right_failed = set_score_source(op->rarg, var, &arm);
 	if (op->op == SETOP_INTERSECT)
-		left->sourceless &= right.sourceless;
+	{
+		/* A matching tuple belongs to both inputs. A filter without
+		 * a usable source cannot invalidate the other input's proof. */
+		if (left_failed || left->sourceless)
+		{
+			if (right_failed || (left_failed && right.sourceless))
+				return true;
+			right.opaque |= left->opaque;
+			*left = right;
+			return false;
+		}
+		if (right_failed || right.sourceless)
+			return false;
+	}
+	else if (right_failed)
+		return true;
 	else
 		left->sourceless |= right.sourceless;
 	left->scalar_arm |= right.scalar_arm;
-	left->columns = list_union(left->columns, right.columns);
+	left->columns	 = list_union(left->columns, right.columns);
+	left->partitions = list_concat_copy(left->partitions, right.partitions);
 	if (!OidIsValid(right.relid))
 		return false;
 	if (!OidIsValid(left->relid))
@@ -2816,7 +2835,10 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 		left->tableoids = right.tableoids;
 		return false;
 	}
-	if (left->tableoids || right.tableoids)
+	if (op->op == SETOP_INTERSECT && left->relid == right.relid &&
+		(!left->tableoids || !right.tableoids))
+		left->tableoids = left->tableoids ? left->tableoids : right.tableoids;
+	else if (left->tableoids || right.tableoids)
 	{
 		left->tableoids = list_intersection(left->tableoids, right.tableoids);
 		return !left->tableoids;
@@ -2943,7 +2965,10 @@ ungrouped_score_source(Node *node, void *arg)
 					return true;
 			}
 			if (input->computed)
-				binding->columns = NIL;
+			{
+				binding->columns	= NIL;
+				binding->partitions = NIL;
+			}
 			list_free(substack);
 			return false;
 		}
@@ -3033,8 +3058,13 @@ ungrouped_score_source(Node *node, void *arg)
 		return true;
 	binding->relid = rte->relid;
 	if (!input->computed)
+	{
 		binding->columns = list_make1(
 				list_make2_oid(rte->relid, var->varattno));
+		if (rte->inh && rte->relkind == RELKIND_PARTITIONED_TABLE)
+			binding->partitions = list_make1(
+					list_make2(query, makeInteger(var->varno)));
+	}
 	{
 		List *keys = projected_oids(input, var, TableOidAttributeNumber);
 
@@ -3090,6 +3120,55 @@ group_score_binding(Node *left, List *stack, bool grouped)
 	}
 	list_free(input.keys);
 	return binding;
+}
+
+/*
+ * In a mixed set, only leaves reachable from a bare column can require
+ * a named-leaf check. The computed arm may scan the very same parent
+ * with different restrictions. Keep a leaf unless its partition bound
+ * contradicts the bare arm's WHERE; unknown parameters prove nothing.
+ */
+static List *
+bare_partition_sources(List *scans)
+{
+	List	 *sources = NIL;
+	ListCell *lc;
+
+	foreach (lc, scans)
+	{
+		List	 *scan	 = lfirst(lc);
+		Query	 *query	 = linitial_node(Query, scan);
+		int		  rti	 = intVal(lsecond(scan));
+		Oid		  relid	 = rt_fetch(rti, query->rtable)->relid;
+		Relation  parent = table_open(relid, NoLock);
+		List	 *quals	 = make_ands_implicit((Expr *)query->jointree->quals);
+		List	 *children = find_all_inheritors(relid, AccessShareLock, NULL);
+		ListCell *child;
+
+		foreach (child, children)
+		{
+			Oid leaf = lfirst_oid(child);
+
+			if (get_rel_relkind(leaf) == RELKIND_PARTITIONED_TABLE)
+				continue;
+			if (quals)
+			{
+				Relation part  = table_open(leaf, NoLock);
+				List	*bound = map_partition_varattnos(
+						   RelationGetPartitionQual(part), 1, parent, part);
+
+				table_close(part, NoLock);
+				ChangeVarNodes((Node *)bound, 1, rti, 0);
+				if (predicate_refuted_by(bound, quals, false))
+					continue;
+			}
+			/* A zero attribute marks a physical source, not a column. */
+			sources =
+					lappend(sources, list_make2_oid(leaf, InvalidAttrNumber));
+		}
+		table_close(parent, NoLock);
+	}
+	return sources;
 }
 
 static Aggref *
@@ -3219,7 +3298,7 @@ append_ranked_fields(
  * still evaluated as scalar expressions after planning need the actual
  * clause field; index-backed projections have already become score stubs.
  */
-static void
+static Expr *
 bind_ranked_field_input(
 		OpExpr *op, TpQuery *query, PartitionScoreContext *context)
 {
@@ -3270,6 +3349,7 @@ bind_ranked_field_input(
 	bound->flags &= ~TPQUERY_FLAG_FIELD_INPUT;
 	right->constvalue = PointerGetDatum(bound);
 	lsecond(op->args) = right;
+	return linitial(nonnull->args);
 }
 
 /*
@@ -3383,6 +3463,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	bool				   unbound;
 	bool				   shared;
 	bool				   anchored = false;
+	bool				   scalar_set;
+	Expr				  *bound_field = NULL;
 	bool				   needs_context;
 	bool				   var_anchor;
 	TpQuery				  *query;
@@ -3396,10 +3478,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 	if (node == NULL)
 		return NULL;
-	/* Core compares expressions without their locations. A window score
+	/* Core compares expressions without their locations. A scalar score
 	 * was kept as the operator's function to distinguish it from a rank. */
 	if (context->plan && IsA(node, FuncExpr) &&
-		((FuncExpr *)node)->location == TP_WINDOW_SCORE_LOCATION)
+		((FuncExpr *)node)->location == TP_SCALAR_SCORE_LOCATION)
 	{
 		FuncExpr *func = (FuncExpr *)node;
 		Oid opno = getBaseType(exprType(linitial(func->args))) == TEXTARRAYOID
@@ -3684,12 +3766,19 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (context->plan != NULL && query != NULL &&
 		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
 		 (ranked && score_needs_field_input(op, context->oids))))
-		bind_ranked_field_input(op, query, context);
+		bound_field = bind_ranked_field_input(op, query, context);
 	if (context->plan != NULL)
 		bind_empty_first_field(op, query, ranked);
-	if (!table_expr && !group_anchor && context->scalar &&
-		!context->row_level &&
-		((!needs_context && query && tpquery_is_multifield(query)) ||
+	/* Core may sort a set input to compare it, even when the user's
+	 * ordering does not rank that input. Keep scalar keys off index paths. */
+	scalar_set = !ranked && !context->row_level &&
+				 list_length(context->query_stack) > 1 &&
+				 lsecond_node(Query, context->query_stack)->setOperations &&
+				 is_bm25_score_opexpr(node, context->oids);
+	if (!table_expr && !group_anchor && !context->row_level &&
+		(context->scalar || scalar_set) &&
+		((!needs_context &&
+		  (scalar_set || (query && tpquery_is_multifield(query)))) ||
 		 (needs_context && context->query->groupClause != NIL)))
 	{
 		FuncExpr *func = makeFuncExpr(
@@ -3699,7 +3788,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 				op->opcollid,
 				op->inputcollid,
 				COERCE_EXPLICIT_CALL);
-		func->location = TP_WINDOW_SCORE_LOCATION;
+		func->location = TP_SCALAR_SCORE_LOCATION;
 		return (Node *)func;
 	}
 	if (!needs_context && !table_expr && !group_anchor)
@@ -3709,7 +3798,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 
-	if (!group_anchor && !table_expr && query != NULL &&
+	if (!scalar_set && !group_anchor && !table_expr && query != NULL &&
 		tpquery_is_explicit_index(query) && var_anchor &&
 		get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
 		get_rel_relispartition(get_index_table_oid(query->index_oid)))
@@ -3799,6 +3888,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 	anchored = anchored && OidIsValid(anchor_func) &&
 			   (group_anchor || OidIsValid(binding.relid) ||
+				(table_expr && query && tpquery_is_multifield(query)) ||
 				!IsA(lsecond(op->args), Const));
 	if (table_expr == NULL)
 	{
@@ -3827,8 +3917,22 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 		if (shared)
 			desc |= TP_ANCHOR_LEGACY_ONLY;
+		/* Only strict operators need an empty-string substitute. The
+		 * anchor scorer distinguishes a missing row from supplied text. */
+		if (bound_field)
+		{
+			desc |= TP_ANCHOR_FIELD_BOUND;
+			linitial(op->args) = bound_field;
+		}
+		else if (context->plan)
+			linitial(op->args) = row_source;
 		if (binding.scalar_arm && binding.columns)
+		{
 			desc |= TP_ANCHOR_MIXED;
+			binding.columns = list_concat(
+					binding.columns,
+					bare_partition_sources(binding.partitions));
+		}
 		op->args =
 				lappend(op->args,
 						makeConst(
@@ -3866,7 +3970,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		}
 		else if (
 				ranked && !binding.columns && !unbound && !shared &&
-				OidIsValid(anchor_relid))
+				(!context->plan || !query) && OidIsValid(anchor_relid))
 			op->args = append_ranked_fields(
 					op->args,
 					anchor_relid,
@@ -3891,26 +3995,6 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (anchored && ranked && list_length(binding.columns) == 1 && !unbound &&
 		!shared)
 		((FuncExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
-	/* The strict three-argument scorer receives non-NULL ranked text,
-	 * but an outer join can still supply a NULL tableoid. */
-	if (!anchored && ranked && query && tpquery_is_multifield(query))
-	{
-		CoalesceExpr *score = makeNode(CoalesceExpr);
-
-		score->coalescetype = FLOAT8OID;
-		score->location		= -1;
-		score->args			= list_make2(
-				node,
-				makeConst(
-						FLOAT8OID,
-						-1,
-						InvalidOid,
-						sizeof(float8),
-						Float8GetDatum(0),
-						false,
-						FLOAT8PASSBYVAL));
-		return (Node *)score;
-	}
 	return node;
 }
 

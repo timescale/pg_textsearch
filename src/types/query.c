@@ -1711,29 +1711,22 @@ lookup_leaf_score(
 static bool
 score_row_bound(FunctionCallInfo fcinfo, int64 desc, Oid table_oid)
 {
-	Oid	  relid = tp_anchor_desc_relid(desc);
-	List *parents;
-	bool  bound;
+	Oid relid = tp_anchor_desc_relid(desc);
 
 	if (!(desc & TP_ANCHOR_MIXED) || !OidIsValid(table_oid))
 		return PG_NARGS() == 3 || OidIsValid(relid);
 	if (relid == table_oid)
 		return true;
-	parents = get_rel_relispartition(table_oid)
-					? get_partition_ancestors(table_oid)
-					: NIL;
-	bound	= list_member_oid(parents, relid);
-	if (!bound && PG_NARGS() == 5 &&
+	if (PG_NARGS() == 5 &&
 		get_fn_expr_argtype(fcinfo->flinfo, 4) == OIDVECTOROID)
 	{
 		oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
 
-		for (int i = 0; i < extra->dim1 && !bound; i += 2)
-			bound = extra->values[i] == table_oid ||
-					list_member_oid(parents, extra->values[i]);
+		for (int i = 0; i < extra->dim1; i += 2)
+			if (extra->values[i] == table_oid)
+				return true;
 	}
-	list_free(parents);
-	return bound;
+	return false;
 }
 
 /*
@@ -2038,7 +2031,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	if (typed && (anchor_desc & TP_ANCHOR_LEGACY_ONLY))
 		tp_report_cannot_bind_error();
 	/* A ranked later field is read from the row's own column of it. */
-	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0;
+	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0 &&
+			  !(anchor_desc & TP_ANCHOR_FIELD_BOUND);
 	/*
 	 * A typed anchor, or a ranked one on a real column, is validated even
 	 * when this row's operand is NULL; any other untyped score stays NULL.
@@ -2094,12 +2088,16 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				if (binding)
 					tp_report_cannot_bind_error();
 				for (int i = 0; i < extra->dim1; i += 2)
+				{
+					if (extra->values[i + 1] == InvalidAttrNumber)
+						continue; /* physical source, not a logical column */
 					tp_validate_anchor(
 							named,
 							extra->values[i],
 							extra->values[i + 1],
 							typed,
 							tp_anchor_desc_ranked(desc));
+				}
 			}
 			if (binding)
 			{

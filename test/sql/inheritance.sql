@@ -505,6 +505,15 @@ WITH v AS MATERIALIZED (
 )
 SELECT :ih_score AS nested_alias FROM v WHERE src='ih_child'::regclass \gset
 \echo Grouped and nested aliases: :grouped_alias :nested_alias
+-- Only the outer subquery needs LATERAL to reference p.
+WITH v AS MATERIALIZED (
+    SELECT p.title,z.src FROM ih_parent p CROSS JOIN LATERAL (
+        SELECT a.src FROM (SELECT p.tableoid AS src) a
+    ) z
+)
+SELECT :ih_score AS outer_alias FROM v WHERE src='ih_child'::regclass
+GROUP BY title,src \gset
+\echo Correlated source: :outer_alias
 -- A recursive pass-through must preserve the text and its source together.
 \set ih_seed 'SELECT title,tableoid,0 FROM ih_parent WHERE id=2'
 WITH RECURSIVE r(title,src,n) AS (
@@ -557,6 +566,17 @@ WITH v AS MATERIALIZED (
 SELECT title <@> to_bm25query('needle','ih_child_idx') AS child_set
 FROM v \gset
 \echo Legacy child set score: :child_set
+-- Either input can prove an INTERSECT row, even without a source key.
+WITH v AS MATERIALIZED (:ih_c INTERSECT :ih_b)
+SELECT :ih_score AS child_left FROM v \gset
+WITH v AS MATERIALIZED (:ih_b INTERSECT :ih_c)
+SELECT :ih_score AS child_right FROM v \gset
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS src FROM ONLY ih_child
+    INTERSECT SELECT title,'ih_child'::regclass::oid FROM ONLY ih_child
+)
+SELECT :ih_score AS child_oid FROM v \gset
+\echo Intersection scores: :child_left :child_right :child_oid
 WITH v AS MATERIALIZED (
     SELECT title,tableoid AS spare,tableoid AS src FROM ih_parent
     UNION ALL SELECT title,'ih_parent'::regclass::oid,tableoid FROM ih_parent
@@ -586,6 +606,17 @@ SELECT k, coalesce(title,'needle') <@> bm25_query(
 FROM (VALUES (1),(2)) a(k) LEFT JOIN v ON k=1 AND title='other'
 ORDER BY fallback_rank,k LIMIT 1 \gset
 \echo Fallback text: :fallback_scalar winner: :k score: :fallback_rank
+-- The scorer must see supplied text even when the scan's OID is NULL.
+\set ih_join 'FROM (VALUES (0),(2)) a(k) LEFT JOIN ih_parent p ON p.id=k'
+\set ih_text 'coalesce(p.title,''other'')'
+\set ih_q 'bm25_query(''ih_parent_idx'',bm25_field(1,''other''))'
+SELECT k AS literal, :ih_text <@> :ih_q AS s :ih_join
+ORDER BY s,k DESC LIMIT 1 \gset
+PREPARE ih_join_score(bm25query) AS
+SELECT k AS prepared, :ih_text <@> $1 AS s :ih_join ORDER BY s,k DESC LIMIT 1;
+EXECUTE ih_join_score(:ih_q) \gset
+DEALLOCATE ih_join_score;
+\echo Supplied text: :literal prepared: :prepared score: :s
 -- An unrelated OID is not evidence of which table supplied the text.
 WITH v AS MATERIALIZED (SELECT title, 'ih_parent'::regclass::oid AS src
                         FROM ih_parent)

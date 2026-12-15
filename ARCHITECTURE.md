@@ -407,11 +407,14 @@ The ranking contract:
   source of inherited rows cannot substitute the parent's statistics.
   This also holds for lateral aliases and set operations. Any output
   position that carries the source OID in every `UNION` arm is sufficient.
-  The right side of `EXCEPT` only excludes rows; a literal in `INTERSECT`
-  must match the other input, including its projected source. Each bare
-  column is checked against its own relation. A computed arm supplies
-  scalar text unless the physical source could also come from a bare
-  arm, in which case the named-leaf check still applies.
+  The right side of `EXCEPT` only excludes rows: the result's `ORDER BY`
+  does not rank a score used for that comparison. An `INTERSECT` can use
+  a source proven by either input because the other must match it.
+  Each bare column is checked against its own relation. A computed arm
+  supplies scalar text unless the physical source could also come from a
+  bare arm, in which case the named-leaf check still applies. `ONLY`
+  excludes partitions, as does a bare arm's `WHERE` clause that provably
+  contradicts a partition bound. Unknown parameters prove no exclusion.
   A recursive pass-through must preserve the
   source key alongside the text. An outer join's missing field has
   zero typed rank even when its source OID is NULL, but a non-NULL

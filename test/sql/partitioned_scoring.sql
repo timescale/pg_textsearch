@@ -414,6 +414,9 @@ DEALLOCATE gl_join;
 SELECT title <@> :gl_q AS missing :gl_from WHERE i=0
 GROUP BY title ORDER BY missing \gset
 \echo Missing row: :winner prepared: :prepared grouped score: :missing
+-- A NULL tableoid cannot bypass the standalone multi-clause error.
+SELECT title <@> bm25_query('gl_parent_idx',bm25_field(1,'same'),
+    bm25_field(2,'one')) AS s :gl_from WHERE i=0 ORDER BY s;
 -- A computed arm supplies scalar text, not a bare column of a sibling.
 \set gl_leaf 'bm25_query(''gl_one_idx'',bm25_field(1,''same''))'
 PREPARE gl_arms(bm25query) AS
@@ -425,6 +428,36 @@ SELECT count(*) AS n, min(x <@> $1)=max(x <@> $1) AS same FROM v;
 EXECUTE gl_arms(:gl_leaf) \gset
 \echo Leaf and scalar: :n rows, scores equal: :same
 DEALLOCATE gl_arms;
+-- A set comparison must not use a named leaf's ranked body score.
+SET enable_seqscan = off;
+SELECT count(*) AS retained FROM (
+    SELECT 0::float8 AS s
+    EXCEPT SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one'))
+           FROM gl_one
+    ORDER BY s
+) v \gset
+RESET enable_seqscan;
+\echo Scalar leaf exclusion: :retained
+-- Neither ONLY nor the pruned bare scan can emit a gl_two row.
+\set gl_lower 'UNION ALL SELECT lower(title),tableoid FROM gl_two'
+WITH v(x,src) AS MATERIALIZED (
+    SELECT title,tableoid FROM ONLY gl_docs :gl_lower
+)
+SELECT x <@> :gl_leaf AS only_score FROM v \gset
+WITH v(x,src) AS MATERIALIZED (
+    SELECT title,tableoid FROM gl_docs WHERE k=1 :gl_lower
+)
+SELECT x <@> :gl_leaf AS pruned_score FROM v WHERE src='gl_two'::regclass
+\gset
+PREPARE gl_split(bm25query) AS
+WITH v(x,src) AS MATERIALIZED (
+    SELECT lower(title),tableoid FROM gl_docs WHERE k=2
+    UNION ALL SELECT title,tableoid FROM gl_docs WHERE k=1
+)
+SELECT x <@> $1 AS split_score FROM v WHERE src='gl_two'::regclass;
+EXECUTE gl_split(:gl_leaf) \gset
+DEALLOCATE gl_split;
+\echo Computed sibling: :only_score pruned: :pruned_score split: :split_score
 WITH v(k,x,src) AS MATERIALIZED (
     SELECT k,lower(title),tableoid FROM gl_two
     UNION ALL SELECT k,title,tableoid FROM gl_docs

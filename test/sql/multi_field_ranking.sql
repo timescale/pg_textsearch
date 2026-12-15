@@ -2084,6 +2084,16 @@ SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS union_bound
 FROM (:mf_left UNION :mf_right ORDER BY s, id) r;
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS intersect_bound
 FROM (:mf_rows INTERSECT :mf_rows ORDER BY s, id) r;
+-- The exclusion compares scalar text; it never supplies the sort key.
+SET enable_indexscan = off;
+SELECT 0::float8 AS kept
+EXCEPT SELECT :mf_score FROM mf_rank_fallback WHERE id=1
+ORDER BY kept \gset
+RESET enable_indexscan;
+SELECT 0::float8 AS kept_default
+EXCEPT SELECT :mf_score FROM mf_rank_fallback WHERE id=1
+ORDER BY kept_default \gset
+\echo Scalar exclusion: :kept :kept_default
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS nested_from_bound
 FROM (SELECT * FROM ((:mf_left UNION :mf_right) INTERSECT :mf_rows) u
       ORDER BY s, id) r;
