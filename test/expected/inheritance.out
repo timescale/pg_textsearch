@@ -531,6 +531,22 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
 \gset
 \echo Grouped source: :origin rows: :n
 Grouped source: ih_parent rows: 2
+-- Regrouping drops the inner source key; HAVING cannot halve the count.
+SELECT title, count(*) FROM (
+    SELECT tableoid, title FROM ih_parent GROUP BY tableoid, title
+) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+-- Follow the grouped OID even when the scorer cannot see the scan.
+WITH v AS MATERIALIZED (
+    SELECT lower(title) AS term, tableoid AS src FROM ih_parent
+), s AS (SELECT term, src FROM v)
+SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY term,src
+HAVING term <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
+\gset
+\echo Grouped projected source: :origin rows: :n
+Grouped projected source: ih_parent rows: 2
 -- A set operation's leftmost arm cannot speak for the other arm.
 \set ih_a 'SELECT title FROM ONLY ih_parent'
 \set ih_b 'SELECT title FROM ih_parent WHERE id=2'
@@ -539,6 +555,12 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 SELECT title, count(*) FROM (:ih_b UNION ALL :ih_a) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT title, count(*) FROM (
+    :ih_a UNION ALL SELECT title FROM ONLY ih_child
+) s GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.

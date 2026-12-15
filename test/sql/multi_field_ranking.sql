@@ -1932,6 +1932,26 @@ EXECUTE mf_gw_key(:mf_gq) \gset
 DEALLOCATE mf_gw_key;
 SELECT :mf_score AS s, row_number() OVER (ORDER BY :mf_score)
 FROM mf_rank_fallback GROUP BY s ORDER BY s;
+-- Only legacy values can reuse the grouped rank without the input text.
+PREPARE mf_shared(bm25query) AS
+SELECT array_agg(pos ORDER BY s) AS positions FROM (
+    SELECT title <@> $1 AS s, row_number() OVER (ORDER BY title <@> $1) pos
+    FROM mf_rank_fallback GROUP BY s ORDER BY s
+) w;
+EXECUTE mf_shared(to_bm25query('running','mf_rank_fallback_idx')) \gset
+\echo Legacy grouped window: :positions
+EXECUTE mf_shared(:mf_gq);
+DEALLOCATE mf_shared;
+-- Every arm has the same source, even when the index is a parameter.
+PREPARE mf_having(bm25query) AS
+SELECT title, count(*) AS n FROM (
+    SELECT title FROM mf_rank_fallback
+    UNION ALL SELECT title FROM mf_rank_fallback
+) u GROUP BY title HAVING title <@> $1 < 0;
+EXECUTE mf_having(bm25_query('mf_rank_fallback_idx',
+    bm25_field(1,'running'))) \gset
+\echo Same-source UNION ALL: :title rows: :n
+DEALLOCATE mf_having;
 RESET enable_indexscan;
 SET enable_seqscan = off;
 RESET plan_cache_mode;

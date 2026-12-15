@@ -392,12 +392,29 @@ SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY title,src
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
 \gset
 \echo Grouped source: :origin rows: :n
+-- Regrouping drops the inner source key; HAVING cannot halve the count.
+SELECT title, count(*) FROM (
+    SELECT tableoid, title FROM ih_parent GROUP BY tableoid, title
+) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+-- Follow the grouped OID even when the scorer cannot see the scan.
+WITH v AS MATERIALIZED (
+    SELECT lower(title) AS term, tableoid AS src FROM ih_parent
+), s AS (SELECT term, src FROM v)
+SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY term,src
+HAVING term <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
+\gset
+\echo Grouped projected source: :origin rows: :n
 -- A set operation's leftmost arm cannot speak for the other arm.
 \set ih_a 'SELECT title FROM ONLY ih_parent'
 \set ih_b 'SELECT title FROM ih_parent WHERE id=2'
 SELECT title, count(*) FROM (:ih_a UNION ALL :ih_b) s GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 SELECT title, count(*) FROM (:ih_b UNION ALL :ih_a) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+SELECT title, count(*) FROM (
+    :ih_a UNION ALL SELECT title FROM ONLY ih_child
+) s GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0

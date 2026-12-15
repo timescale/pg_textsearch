@@ -37,8 +37,10 @@
 
 /*
  * Planner anchor descriptor handed to the scorer: relid << 32 | attno << 16
- * | ranked.  An anchor that is no table column has an invalid relid.
+ * | flags. An anchor that is no table column has an invalid relid.
  */
+#define TP_ANCHOR_LEGACY_ONLY 2
+
 static inline int64
 tp_anchor_desc_make(Oid relid, AttrNumber attno, bool ranked)
 {

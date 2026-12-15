@@ -1996,6 +1996,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 
 	if (PG_NARGS() >= 4)
 		anchor_desc = PG_GETARG_INT64(3);
+	if (typed && (anchor_desc & TP_ANCHOR_LEGACY_ONLY))
+		tp_report_cannot_bind_error();
 	/* A ranked later field is read from the row's own column of it. */
 	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0;
 	/*

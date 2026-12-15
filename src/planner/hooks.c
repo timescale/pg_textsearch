@@ -1543,6 +1543,7 @@ typedef struct PartitionScoreContext
 	List *ranked_scores;  /* every score a sort clause ranks by */
 	List *unbound_scores; /* run-time scores below opaque sort inputs */
 	List *window_keys;
+	List *shared_window_scores; /* grouped rank without grouped scalar text */
 	bool  scalar;
 	bool  having;
 	bool  row_level;
@@ -2675,6 +2676,14 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 	return NULL;
 }
 
+typedef struct HavingSource
+{
+	List  *stack;
+	List  *keys; /* (projected OID Var, key of the group owning HAVING) */
+	Expr **tableoid;
+	Oid	  *common; /* all arms of a set operation must agree */
+} HavingSource;
+
 /*
  * Core can pull up a subquery and then push a movable HAVING below its
  * Append. Check the inputs of computed keys too, before either rewrite.
@@ -2682,10 +2691,12 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 static bool
 ungrouped_score_source(Node *node, void *arg)
 {
-	List		  *stack = arg;
+	HavingSource  *input = arg;
+	List		  *stack = input->stack;
 	Query		  *query = linitial(stack);
 	Var			  *var;
 	RangeTblEntry *rte;
+	ListCell	  *lc;
 
 	if (node == NULL || IsA(node, Aggref) || IsA(node, SubLink))
 		return false;
@@ -2694,60 +2705,127 @@ ungrouped_score_source(Node *node, void *arg)
 	var = (Var *)node;
 	if (var->varlevelsup != 0 || var->varno <= 0 || var->varattno <= 0)
 		return false;
+	check_stack_depth();
 	rte = rt_fetch(var->varno, query->rtable);
 #if PG_VERSION_NUM >= 180000
 	if (rte->rtekind == RTE_GROUP)
-		return ungrouped_score_source(group_input(query, node), stack);
+		return ungrouped_score_source(group_input(query, node), arg);
 #endif
 	if (rte->rtekind == RTE_JOIN)
 		return ungrouped_score_source(
-				list_nth(rte->joinaliasvars, var->varattno - 1), stack);
+				list_nth(rte->joinaliasvars, var->varattno - 1), arg);
 	if (rte->rtekind == RTE_SUBQUERY || rte->rtekind == RTE_CTE)
 	{
-		bool  recursive = false;
-		List *substack	= score_subquery_stack(rte, stack, &recursive);
-		bool  found		= false;
+		bool		 recursive = false;
+		List		*substack  = score_subquery_stack(rte, stack, &recursive);
+		HavingSource subinput =
+				{substack, NIL, input->tableoid, input->common};
+		Query		*sub;
+		TargetEntry *tle;
+		bool		 found;
 
-		check_stack_depth();
-		if (substack != NIL && !recursive)
+		if (substack == NIL || recursive)
+			return true;
+		sub = linitial_node(Query, substack);
+		tle = get_tle_by_resno(sub->targetList, var->varattno);
+		if (sub->setOperations)
 		{
-			Query		*sub = linitial_node(Query, substack);
-			TargetEntry *tle =
-					get_tle_by_resno(sub->targetList, var->varattno);
+			Oid common = InvalidOid;
+			Var column = *var;
 
-			/* A set operation's output Var identifies only its first arm.
-			 * It cannot prove a common physical source for the group. */
-			found = sub->setOperations != NULL ||
-					(tle &&
-					 ungrouped_score_source((Node *)tle->expr, substack));
-			if (found && !sub->setOperations && tle && IsA(tle->expr, Var))
+			/* The output Var names just the leftmost arm. Each leaf
+			 * subquery has its own RTE and the same output numbering. */
+			if (!subinput.common)
+				subinput.common = &common;
+			foreach (lc, sub->rtable)
 			{
-				Var		 *source = (Var *)tle->expr;
-				ListCell *lc;
-
-				/* The outer GROUP BY may name this input's projected OID. */
-				foreach (lc, sub->targetList)
-				{
-					TargetEntry *target = lfirst_node(TargetEntry, lc);
-					Var			*id		= (Var *)target->expr;
-
-					if (!target->resjunk && IsA(id, Var) &&
-						id->varno == source->varno && id->varlevelsup == 0 &&
-						id->varattno == TableOidAttributeNumber &&
-						grouped_score_column(query, var->varno, target->resno))
-					{
-						found = false;
-						break;
-					}
-				}
+				if (lfirst_node(RangeTblEntry, lc)->rtekind != RTE_SUBQUERY)
+					continue;
+				column.varno = foreach_current_index(lc) + 1;
+				if (ungrouped_score_source((Node *)&column, &subinput))
+					return true;
 			}
+			list_free(substack);
+			return false;
 		}
+		foreach (lc, input->keys)
+		{
+			List		*pair = lfirst(lc);
+			Var			*key  = linitial_node(Var, pair);
+			TargetEntry *target;
+			Var			*id;
+
+			if (key->varno != var->varno || key->varattno <= 0)
+				continue;
+			target = get_tle_by_resno(sub->targetList, key->varattno);
+			if (!target || target->resjunk)
+				continue;
+			id = (Var *)group_input(sub, (Node *)target->expr);
+			if (IsA(id, Var) && id->varlevelsup == 0 &&
+				(!sub->groupingSets ||
+				 grouped_score_column(sub, id->varno, id->varattno)))
+				subinput.keys =
+						lappend(subinput.keys, list_make2(id, lsecond(pair)));
+		}
+		found = !tle || ungrouped_score_source((Node *)tle->expr, &subinput);
+		list_free(subinput.keys);
 		list_free(substack);
 		return found;
 	}
-	return rte->rtekind == RTE_RELATION && rte->inh &&
-		   has_subclass(rte->relid) &&
-		   !grouped_score_column(query, var->varno, TableOidAttributeNumber);
+	if (rte->rtekind != RTE_RELATION)
+		return false;
+	if (input->common)
+	{
+		if (OidIsValid(*input->common) && *input->common != rte->relid)
+			return true;
+		*input->common = rte->relid;
+	}
+	if (!rte->inh || !has_subclass(rte->relid))
+		return false;
+	foreach (lc, input->keys)
+	{
+		List *pair = lfirst(lc);
+		Var	 *id   = linitial_node(Var, pair);
+
+		if (id->varno == var->varno && id->varattno == TableOidAttributeNumber)
+		{
+			Expr *key = lsecond(pair);
+
+			if (*input->tableoid && !equal(*input->tableoid, key))
+				return true;
+			*input->tableoid = key;
+			return false;
+		}
+	}
+	return true;
+}
+
+/* Inner GROUP BY keys alone cannot identify a regrouped row. */
+static Expr *
+having_score_tableoid(Node *left, List *stack)
+{
+	Query		*owner	  = linitial_node(Query, stack);
+	Expr		*tableoid = NULL;
+	HavingSource input	  = {stack, NIL, &tableoid, NULL};
+	ListCell	*lc;
+
+	foreach (lc, owner->groupClause)
+	{
+		Var *key = (Var *)group_input(
+				owner,
+				get_sortgroupclause_expr(lfirst(lc), owner->targetList));
+		Expr *grouped;
+
+		if (!IsA(key, Var) || key->vartype != OIDOID || key->varlevelsup != 0)
+			continue;
+		grouped = grouped_score_column(owner, key->varno, key->varattno);
+		if (grouped)
+			input.keys = lappend(input.keys, list_make2(key, grouped));
+	}
+	if (ungrouped_score_source(left, &input))
+		tp_report_cannot_bind_error();
+	list_free(input.keys);
+	return tableoid;
 }
 
 static Aggref *
@@ -2999,11 +3077,19 @@ separate_window_scores(Query *query, PartitionScoreContext *context)
 				TpQuery *value =
 						extract_tpquery_from_expr(expr, context->oids);
 
-				if ((!value || tpquery_is_multifield(value)) &&
-					IsA(input, Var) &&
+				if (IsA(input, Var) &&
 					!grouped_score_column(
 							query, input->varno, input->varattno))
-					tp_report_cannot_bind_error();
+				{
+					/* A legacy score is identical in both roles. Check a
+					 * parameter when its query format becomes known. */
+					if (value && tpquery_is_multifield(value))
+						tp_report_cannot_bind_error();
+					if (!value)
+						context->shared_window_scores =
+								lappend(context->shared_window_scores, expr);
+					continue;
+				}
 			}
 			scalar = makeTargetEntry(
 					(Expr *)copyObject(expr),
@@ -3030,6 +3116,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	bool				   ordering;
 	bool				   ranked;
 	bool				   unbound;
+	bool				   shared;
 	bool				   anchored = false;
 	bool				   needs_context;
 	bool				   var_anchor;
@@ -3075,6 +3162,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		subcontext.scalar	   = false;
 		subcontext.having	   = false;
 		subcontext.window_keys = NIL;
+		subcontext.shared_window_scores = NIL;
 		separate_window_scores(query, &subcontext);
 		query = query_tree_mutator(
 				query, bind_partition_score_mutator, &subcontext, 0);
@@ -3110,7 +3198,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 	ordering = !context->scalar &&
 			   score_listed(context->ordering_scores, context->query, node);
 	unbound = list_member_ptr(context->unbound_scores, node);
-	ranked	= unbound ||
+	shared	= !context->scalar && IsA(node, OpExpr) &&
+			 list_member(context->shared_window_scores, node);
+	ranked = unbound ||
 			 (!context->scalar &&
 			  score_listed(context->ranked_scores, context->query, node));
 
@@ -3169,9 +3259,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 				}
 			}
 		}
-		if (lc == NULL && context->having && !group_anchor &&
-			ungrouped_score_source(left, context->query_stack))
-			tp_report_cannot_bind_error();
+		if (lc == NULL && context->having && !group_anchor)
+			table_expr = having_score_tableoid(left, context->query_stack);
 	}
 
 	node = expression_tree_mutator(node, bind_partition_score_mutator, arg);
@@ -3194,7 +3283,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 	if (ranked && IsA(node, OpExpr))
 		((OpExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
-	if ((ordering && !unbound) || !IsA(node, OpExpr))
+	if ((ordering && !unbound && !shared) || !IsA(node, OpExpr))
 		return node;
 	op		   = (OpExpr *)node;
 	row_source = linitial(op->args);
@@ -3242,13 +3331,14 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 	if (!needs_context)
 		return node;
-	if (!group_anchor && context->query != NULL && !context->row_level &&
-		!unbound &&
+	if (!group_anchor && !table_expr && context->query != NULL &&
+		!context->row_level && !unbound && !shared &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 
-	if (!group_anchor && query != NULL && tpquery_is_explicit_index(query) &&
-		var_anchor && get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
+	if (!group_anchor && !table_expr && query != NULL &&
+		tpquery_is_explicit_index(query) && var_anchor &&
+		get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
 		get_rel_relispartition(get_index_table_oid(query->index_oid)))
 	{
 		/* Validate a named leaf only after partition pruning has run. */
@@ -3277,7 +3367,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (!OidIsValid(funcid))
 		return node;
 
-	if (context->query != NULL)
+	if (context->query != NULL && !table_expr)
 	{
 		Var *anchor = group_anchor ? group_anchor
 								   : (Var *)strip_relabels(linitial(op->args));
@@ -3303,7 +3393,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 			}
 		}
 	}
-	else
+	else if (context->plan)
 	{
 		table_oid = score_expression_table(
 				context->plan, row_source, context->rtable, false);
@@ -3361,6 +3451,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	{
 		int64 desc = tp_anchor_desc_make(anchor_relid, anchor_attno, ranked);
 
+		if (shared)
+			desc |= TP_ANCHOR_LEGACY_ONLY;
 		op->args =
 				lappend(op->args,
 						makeConst(
@@ -3371,7 +3463,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 								Int64GetDatum(desc),
 								false,
 								get_typbyval(INT8OID)));
-		if (ranked && !unbound && OidIsValid(anchor_relid))
+		if (ranked && !unbound && !shared && OidIsValid(anchor_relid))
 			op->args = append_ranked_fields(
 					op->args,
 					anchor_relid,
