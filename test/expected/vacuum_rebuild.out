@@ -122,7 +122,8 @@ DROP TABLE vacuum_allgone;
 -- ================================================================
 -- Test 3: Multi-level segments with deletions
 -- ================================================================
-SET pg_textsearch.memtable_pages_threshold = 1;
+SET pg_textsearch.memtable_pages_threshold = 0;
+SET pg_textsearch.segments_per_level = 2;
 CREATE TABLE vacuum_multilevel (
     id serial PRIMARY KEY,
     content text
@@ -134,21 +135,31 @@ NOTICE:  BM25 index build started for relation vacuum_multilevel_idx
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
--- Insert enough to create L0 segments and trigger compaction to L1
-INSERT INTO vacuum_multilevel (content)
-SELECT 'multilevel test document number ' || i ||
-       ' with keyword searchterm'
-FROM generate_series(1, 2000) AS i;
+-- Spill three L0 segments; inline compaction merges the first two into L1
+-- and leaves the third at L0.
+DO $$
+BEGIN
+    FOR batch IN 0..2 LOOP
+        INSERT INTO vacuum_multilevel (content)
+        SELECT 'multilevel test document number ' || i ||
+               ' with keyword searchterm'
+        FROM generate_series(batch * 700 + 1,
+                             least((batch + 1) * 700, 2000)) AS i;
+        PERFORM bm25_spill_index('vacuum_multilevel_idx');
+    END LOOP;
+END
+$$;
 -- Verify we have segments at multiple levels
-SELECT bm25_summarize_index('vacuum_multilevel_idx') ~ 'L1'
-    AS has_l1_segments;
- has_l1_segments 
------------------
+SELECT bm25_level_counts('vacuum_multilevel_idx'::regclass) =
+           ARRAY[1, 1, 0, 0, 0, 0, 0, 0]
+       AS has_l0_and_l1_segments;
+ has_l0_and_l1_segments 
+------------------------
  t
 (1 row)
 
--- Delete half
-DELETE FROM vacuum_multilevel WHERE id <= 1000;
+-- Delete half, from both levels
+DELETE FROM vacuum_multilevel WHERE id % 2 = 0;
 VACUUM vacuum_multilevel;
 -- Verify remaining docs are searchable via index scan
 SELECT count(*) AS remaining
@@ -164,6 +175,7 @@ FROM (
 (1 row)
 
 RESET pg_textsearch.memtable_pages_threshold;
+RESET pg_textsearch.segments_per_level;
 DROP TABLE vacuum_multilevel;
 -- ================================================================
 -- Test 4: VACUUM with no dead tuples (no-op)
