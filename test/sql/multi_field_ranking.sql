@@ -1952,6 +1952,39 @@ EXECUTE mf_having(bm25_query('mf_rank_fallback_idx',
     bm25_field(1,'running'))) \gset
 \echo Same-source UNION ALL: :title rows: :n
 DEALLOCATE mf_having;
+-- Both columns supply scalar text. Validate every arm, not just the first.
+\set mf_first 'bm25_query(''mf_rank_fallback_idx'',bm25_field(1,''running''))'
+PREPARE mf_columns(bm25query) AS
+SELECT x, count(*) AS n FROM (
+    SELECT title AS x FROM mf_rank_fallback
+    UNION ALL SELECT body FROM mf_rank_fallback
+) u GROUP BY x HAVING x <@> $1 < 0;
+EXECUTE mf_columns(:mf_first) \gset
+\echo Grouped covered columns: :x rows: :n
+EXECUTE mf_columns(to_bm25query('running','mf_rank_fallback_idx'));
+DEALLOCATE mf_columns;
+CREATE TEMP TABLE mf_suffix(suffix text);
+INSERT INTO mf_suffix VALUES (' tail');
+PREPARE mf_joined(bm25query) AS
+SELECT count(*) AS n FROM mf_rank_fallback CROSS JOIN mf_suffix
+GROUP BY title,suffix HAVING (title || suffix) <@> $1 < 0;
+EXECUTE mf_joined(:mf_first) \gset
+\echo Computed joined text: :n
+EXECUTE mf_joined(to_bm25query('running','mf_rank_fallback_idx')) \gset
+\echo Legacy computed joined text: :n
+DEALLOCATE mf_joined;
+DROP TABLE mf_suffix;
+ALTER TABLE mf_rank_fallback ADD COLUMN note text DEFAULT 'running';
+WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
+SELECT note, count(*) FROM v GROUP BY note HAVING note <@> :mf_first < 0;
+PREPARE mf_uncovered(bm25query) AS
+SELECT x, count(*) FROM (
+    SELECT title AS x FROM mf_rank_fallback
+    UNION ALL SELECT note FROM mf_rank_fallback
+) u GROUP BY x HAVING x <@> $1 < 0;
+EXECUTE mf_uncovered(:mf_first);
+DEALLOCATE mf_uncovered;
+ALTER TABLE mf_rank_fallback DROP COLUMN note;
 -- A recursive arm can read the same physical column as its seed.
 PREPARE mf_recursive(bm25query) AS
 WITH RECURSIVE r AS (
@@ -1963,6 +1996,12 @@ EXECUTE mf_recursive(bm25_query('mf_rank_fallback_idx',
     bm25_field(1,'running'))) \gset
 \echo Recursive same-source rows: :n
 DEALLOCATE mf_recursive;
+WITH RECURSIVE r AS (
+    SELECT title,id FROM mf_rank_fallback WHERE id=1
+    UNION ALL SELECT r.title,r.id+1 FROM r WHERE id<2
+) SELECT count(*) AS n FROM r GROUP BY title HAVING title <@> :mf_first < 0
+\gset
+\echo Recursive pass-through rows: :n
 RESET enable_indexscan;
 SET enable_seqscan = off;
 RESET plan_cache_mode;

@@ -430,8 +430,24 @@ SELECT count(*) AS n FROM u GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
 \gset
 \echo Matching rows from the same child: :n
--- A projected physical OID cannot replace anchor column validation.
 SET plan_cache_mode = force_generic_plan;
+-- Projection and HAVING must use the same child's statistics.
+PREPARE ih_projected(bm25query) AS
+WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
+SELECT src::regclass AS origin, count(*) AS n, (title <@> $1 > -0.4) AS ok
+FROM v WHERE title='needle' GROUP BY title,src HAVING title <@> $1 > -0.4;
+EXECUTE ih_projected(bm25_query('ih_parent_idx',bm25_field(1,'needle')))
+\gset
+\echo Grouped score agrees with HAVING: :origin rows: :n match: :ok
+DEALLOCATE ih_projected;
+WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
+SELECT src::regclass AS origin, title <@> bm25_query(
+    'ih_parent_idx',bm25_field(1,'needle')) AS s FROM v
+WHERE title='needle' GROUP BY title,src
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
+ORDER BY s \gset
+\echo Grouped ordered source: :origin score: :s
+-- A projected physical OID cannot replace anchor column validation.
 PREPARE ih_later(bm25query) AS
 WITH v AS (SELECT tableoid AS src, body FROM ih_parent)
 SELECT src, count(*) FROM v GROUP BY src, body HAVING body <@> $1 < 0;

@@ -2024,7 +2024,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	 * A planner-supplied anchor (relid << 32 | attno << 16 | ordering) lets
 	 * a heap fallback validate a run-time query value like an index scan.
 	 * One optional record carries the other indexed columns by name,
-	 * without one function argument per candidate column.
+	 * without one function argument per candidate column. A scalar set
+	 * operation can instead supply additional anchor column numbers.
 	 */
 	if (PG_NARGS() >= 4)
 	{
@@ -2045,6 +2046,14 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					tp_anchor_desc_attno(desc),
 					typed,
 					tp_anchor_desc_ranked(desc));
+			if (!tp_anchor_desc_ranked(desc) && PG_NARGS() == 5)
+			{
+				int2vector *extra = (int2vector *)PG_GETARG_POINTER(4);
+
+				for (int i = 0; i < extra->dim1; i++)
+					tp_validate_anchor(
+							named, relid, extra->values[i], typed, false);
+			}
 			if (binding)
 			{
 				Oid		   index_table;
