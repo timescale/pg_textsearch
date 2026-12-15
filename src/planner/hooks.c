@@ -2288,12 +2288,21 @@ score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
 		return false;
 	foreach (lc, parse->groupClause)
 	{
-		Var *key = (Var *)get_sortgroupclause_expr(
-				lfirst(lc), context->root->processed_tlist);
+		SortGroupClause *sgc = lfirst_node(SortGroupClause, lc);
+		Var				*key = (Var *)
+				get_sortgroupclause_expr(sgc, context->root->processed_tlist);
+		ListCell *set;
 
-		if (equal(key, op) ||
-			(IsA(key, Var) && key->varno == context->relid &&
-			 key->varattno == attno && key->varlevelsup == 0))
+		if (equal(key, op))
+			return false;
+		if (!IsA(key, Var) || key->varno != context->relid ||
+			key->varattno != attno || key->varlevelsup != 0)
+			continue;
+		/* The planner has expanded each set to its grouping-key refs. */
+		foreach (set, parse->groupingSets)
+			if (!list_member_int(lfirst(set), sgc->tleSortGroupRef))
+				break;
+		if (set == NULL)
 			return false;
 	}
 	return true;
@@ -2350,12 +2359,23 @@ rel_field_input_walker(Node *node, void *arg)
 		!(ranked && score_needs_field_input(op, context->oids)))
 		return false;
 	first_attno = tp_index_key_attno(query->index_oid, 1, &table_oid);
-	if (rte->relid != table_oid)
-		return false;
-	if (anchor->varattno != first_attno)
-		tp_report_first_key_error(query->index_oid, anchor->varattno, true);
 	field_attno = tp_index_key_attno(
 			query->index_oid, tpquery_get_clause(query, 0).field_id + 1, NULL);
+	if (rte->relid == table_oid)
+	{
+		if (anchor->varattno != first_attno)
+			tp_report_first_key_error(
+					query->index_oid, anchor->varattno, true);
+	}
+	else
+	{
+		if (field_attno <= 0 ||
+			tp_anchor_key_position(
+					query->index_oid, rte->relid, anchor->varattno) != 1)
+			return false;
+		field_attno = get_attnum(
+				rte->relid, get_attname(table_oid, field_attno, false));
+	}
 	if (field_attno > 0)
 	{
 		if (score_field_ungrouped(context, node, field_attno))
@@ -2686,6 +2706,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 {
 	PartitionScoreContext *context = arg;
 	OpExpr				  *op;
+	Node				  *row_source;
 	Expr				  *table_expr = NULL;
 	Oid					   funcid;
 	bool				   ordering;
@@ -2756,8 +2777,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 		((OpExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
 	if ((ordering && !unbound) || !IsA(node, OpExpr))
 		return node;
-	op	  = (OpExpr *)node;
-	query = extract_tpquery_from_expr(node, context->oids);
+	op		   = (OpExpr *)node;
+	row_source = linitial(op->args);
+	query	   = extract_tpquery_from_expr(node, context->oids);
 	if (context->plan != NULL)
 	{
 		ranked	 = op->location == TP_RANKED_SCORE_LOCATION;
@@ -2851,10 +2873,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 	else
 	{
 		table_oid = score_expression_table(
-				context->plan, linitial(op->args), context->rtable, false);
+				context->plan, row_source, context->rtable, false);
 		if (!OidIsValid(table_oid))
 			table_expr = score_plan_attribute(
-					linitial(op->args),
+					row_source,
 					context->plan,
 					context->rtable,
 					TableOidAttributeNumber);
@@ -2931,21 +2953,32 @@ bind_partition_score_mutator(Node *node, void *arg)
 			COERCE_EXPLICIT_CALL);
 }
 
-/* The executor projects returningLists, not the bound EXPLAIN copy. */
-static bool
-reject_returning_field_walker(Node *node, void *arg)
+/* Only scores still evaluated in RETURNING lack the source row's fields. */
+static Node *
+reject_returning_field_mutator(Node *node, BM25OidCache *oids)
 {
 	TpQuery *query;
 
 	if (node == NULL)
-		return false;
-	query = IsA(node, OpExpr) ? extract_tpquery_from_expr(node, arg) : NULL;
+		return NULL;
+	query = IsA(node, OpExpr) ? extract_tpquery_from_expr(node, oids) : NULL;
 	if (query != NULL &&
 		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
 		 (((OpExpr *)node)->location == TP_RANKED_SCORE_LOCATION &&
-		  score_needs_field_input((OpExpr *)node, arg))))
+		  score_needs_field_input((OpExpr *)node, oids))))
 		tp_report_cannot_bind_error();
-	return expression_tree_walker(node, reject_returning_field_walker, arg);
+	node = expression_tree_mutator(node, reject_returning_field_mutator, oids);
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr *func = (FuncExpr *)node;
+
+		/* A run-time query checks its requested field at execution. */
+		if ((func->funcid == oids->anchor_score_func_oid ||
+			 func->funcid == oids->anchor_array_score_func_oid) &&
+			list_length(func->args) == 5)
+			func->args = list_truncate(func->args, 4);
+	}
+	return node;
 }
 
 static void
@@ -2960,8 +2993,9 @@ bind_partition_scores_in_plan(Plan *plan, List *rtable, BM25OidCache *oids)
 		return;
 
 	if (IsA(plan, ModifyTable))
-		reject_returning_field_walker(
-				(Node *)((ModifyTable *)plan)->returningLists, oids);
+		((ModifyTable *)plan)->returningLists = (List *)
+				reject_returning_field_mutator(
+						(Node *)((ModifyTable *)plan)->returningLists, oids);
 	plan->targetlist = (List *)
 			bind_partition_score_mutator((Node *)plan->targetlist, &context);
 	plan->qual = (List *)

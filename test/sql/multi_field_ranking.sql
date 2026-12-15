@@ -2114,6 +2114,16 @@ WITH u AS (UPDATE mf_rank_fallback t SET id = t.id FROM (:mf_rows) sub
 SELECT * FROM u ORDER BY s, id;
 ROLLBACK;
 BEGIN;
+SET LOCAL plan_cache_mode = force_generic_plan;
+PREPARE mf_return(bm25query) AS
+WITH u AS (UPDATE mf_rank_fallback t SET id = t.id
+           FROM (SELECT id, title <@> $1 AS s FROM mf_rank_fallback) sub
+           WHERE t.id = sub.id RETURNING sub.id, sub.s)
+SELECT * FROM u ORDER BY s, id;
+EXECUTE mf_return(bm25_query('mf_rank_fallback_idx', bm25_field(2,'running')));
+ROLLBACK;
+DEALLOCATE mf_return;
+BEGIN;
 WITH m AS (MERGE INTO mf_rank_fallback t USING (:mf_rows) sub ON t.id = sub.id
            WHEN MATCHED THEN UPDATE SET id = t.id RETURNING sub.id, sub.s)
 SELECT * FROM m ORDER BY s, id;
