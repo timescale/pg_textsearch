@@ -144,6 +144,8 @@ BEGIN
             RAISE EXCEPTION 'timed out waiting for standalone reclaim';
         END IF;
         PERFORM pg_sleep(0.01);
+        -- Release our own xmin so an old XID cannot pin every retry.
+        COMMIT;
         PERFORM dblink_exec('vacuum', 'VACUUM standalone_reclaim');
     END LOOP;
 END
