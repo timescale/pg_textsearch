@@ -445,10 +445,19 @@ WITH v(x,src) AS MATERIALIZED (
 )
 SELECT x <@> :gl_leaf AS only_score FROM v \gset
 WITH v(x,src) AS MATERIALIZED (
-    SELECT title,tableoid FROM gl_docs WHERE k=1 :gl_lower
+    SELECT title,tableoid FROM gl_docs WHERE k=1+0 :gl_lower
 )
 SELECT x <@> :gl_leaf AS pruned_score FROM v WHERE src='gl_two'::regclass
 \gset
+-- Constraint refutation still works without planner pruning.
+SET enable_partition_pruning = off;
+WITH v(x,src) AS MATERIALIZED (
+    SELECT title,tableoid FROM gl_docs WHERE k=1 :gl_lower
+)
+SELECT x <@> :gl_leaf AS constrained FROM v WHERE src='gl_two'::regclass
+\gset
+RESET enable_partition_pruning;
+\echo Constraint-only scalar: :constrained
 PREPARE gl_split(bm25query) AS
 WITH v(x,src) AS MATERIALIZED (
     SELECT lower(title),tableoid FROM gl_docs WHERE k=2
@@ -458,6 +467,24 @@ SELECT x <@> $1 AS split_score FROM v WHERE src='gl_two'::regclass;
 EXECUTE gl_split(:gl_leaf) \gset
 DEALLOCATE gl_split;
 \echo Computed sibling: :only_score pruned: :pruned_score split: :split_score
+-- Hash partition bounds need the partition key's hash support function.
+CREATE TABLE gl_hash(k int, title text) PARTITION BY HASH(k);
+CREATE TABLE gl_h0 PARTITION OF gl_hash
+    FOR VALUES WITH (modulus 2,remainder 0);
+CREATE TABLE gl_h1 PARTITION OF gl_hash
+    FOR VALUES WITH (modulus 2,remainder 1);
+CREATE INDEX gl_hash_idx ON gl_h0 USING bm25(title)
+WITH (text_config='simple');
+INSERT INTO gl_hash SELECT i,'same' FROM generate_series(0,15) i;
+SELECT min(k) AS hkey FROM gl_h0 \gset
+WITH v(x,src) AS MATERIALIZED (
+    SELECT lower(title),tableoid FROM gl_h1
+    UNION ALL SELECT title,tableoid FROM gl_hash WHERE k=:hkey
+)
+SELECT min(x <@> bm25_query('gl_hash_idx',bm25_field(1,'same'))) IS NOT NULL
+    AS hash_ok FROM v WHERE src='gl_h1'::regclass \gset
+\echo Hash-pruned scalar: :hash_ok
+DROP TABLE gl_hash;
 WITH v(k,x,src) AS MATERIALIZED (
     SELECT k,lower(title),tableoid FROM gl_two
     UNION ALL SELECT k,title,tableoid FROM gl_docs

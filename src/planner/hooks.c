@@ -38,6 +38,7 @@
 #include <nodes/nodeFuncs.h>
 #include <nodes/plannodes.h>
 #include <optimizer/clauses.h>
+#include <optimizer/cost.h>
 #include <optimizer/optimizer.h>
 #include <optimizer/pathnode.h>
 #include <optimizer/paths.h>
@@ -51,6 +52,8 @@
 #include <parser/parse_oper.h>
 #include <parser/parse_relation.h>
 #include <parser/parsetree.h>
+#include <partitioning/partdesc.h>
+#include <partitioning/partprune.h>
 #include <rewrite/rewriteManip.h>
 #include <utils/array.h>
 #include <utils/builtins.h>
@@ -1543,9 +1546,11 @@ typedef struct PartitionScoreContext
 	List *ordering_scores;
 	List *ranked_scores;  /* every score a sort clause ranks by */
 	List *unbound_scores; /* run-time scores below opaque sort inputs */
+	List *set_scores;	  /* score projections used for set comparisons */
 	List *window_keys;
 	List *shared_window_scores; /* grouped rank without grouped scalar text */
 	bool  scalar;
+	bool  collecting_set;
 	bool  group_key;
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
@@ -2067,6 +2072,12 @@ collect_ordering_score(
 	{
 		Var *tableoid;
 
+		if (context->collecting_set)
+		{
+			context->set_scores =
+					list_append_unique_ptr(context->set_scores, expr);
+			return;
+		}
 		if (reject)
 		{
 			reject_unbound_score(expr, context);
@@ -2151,7 +2162,7 @@ collect_ordering_score(
 				SetOperationStmt *setop = (SetOperationStmt *)node;
 
 				pending = lappend(pending, setop->larg);
-				if (setop->op != SETOP_EXCEPT)
+				if (context->collecting_set || setop->op != SETOP_EXCEPT)
 					pending = lappend(pending, setop->rarg);
 				continue;
 			}
@@ -2257,7 +2268,7 @@ collect_ordering_score(
 	if (tle == NULL || tle->resjunk)
 		return;
 	/* RETURNING scores the modified row, whose fields are not carried. */
-	if (subquery->commandType != CMD_SELECT)
+	if (!context->collecting_set && subquery->commandType != CMD_SELECT)
 		reject_unbound_score((Node *)tle->expr, context);
 	/* A recursive CTE's rows come from its work table, not a scan. */
 	context->rows_preserved = preserved && !(cte && cte->cterecursive) &&
@@ -2294,6 +2305,22 @@ collect_ordering_scores_walker(Node *node, void *arg)
 							lfirst(lc), query->targetList),
 					context->query_stack,
 					context);
+		/* Core can sort either input for comparison, even through a
+		 * projection or a CTE defined outside this query level. */
+		if (query->setOperations)
+		{
+			context->collecting_set = true;
+			memset(context->followed, 0, sizeof(context->followed));
+			foreach (lc, query->targetList)
+			{
+				TargetEntry *tle = lfirst_node(TargetEntry, lc);
+
+				if (!tle->resjunk)
+					collect_ordering_score(
+							(Node *)tle->expr, context->query_stack, context);
+			}
+			context->collecting_set = false;
+		}
 		result = query_tree_walker(
 				query, collect_ordering_scores_walker, arg, 0);
 		context->query_stack = saved;
@@ -2701,6 +2728,7 @@ typedef struct GroupBinding
 	bool  sourceless;
 	bool  scalar_arm;
 	bool  opaque;
+	bool  variable_source; /* not a single fixed physical relation */
 } GroupBinding;
 
 typedef struct GroupSource
@@ -2819,12 +2847,24 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 		}
 		if (right_failed || right.sourceless)
 			return false;
+		/* Only a genuine tableoid, not a matching OID literal, proves
+		 * which input supplied the projected physical identity. */
+		if ((left->tableoids == NIL) != (right.tableoids == NIL))
+		{
+			if (right.tableoids)
+			{
+				right.opaque |= left->opaque;
+				*left = right;
+			}
+			return false;
+		}
 	}
 	else if (right_failed)
 		return true;
 	else
 		left->sourceless |= right.sourceless;
 	left->scalar_arm |= right.scalar_arm;
+	left->variable_source |= right.variable_source;
 	left->columns	 = list_union(left->columns, right.columns);
 	left->partitions = list_concat_copy(left->partitions, right.partitions);
 	if (!OidIsValid(right.relid))
@@ -2835,9 +2875,11 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 		left->tableoids = right.tableoids;
 		return false;
 	}
-	if (op->op == SETOP_INTERSECT && left->relid == right.relid &&
-		(!left->tableoids || !right.tableoids))
-		left->tableoids = left->tableoids ? left->tableoids : right.tableoids;
+	left->variable_source |= left->relid != right.relid;
+	/* Both positions identify the same fixed table in the result, even
+	 * when neither position carries a tableoid in both inputs. */
+	if (op->op == SETOP_INTERSECT && !left->variable_source)
+		left->tableoids = list_union(left->tableoids, right.tableoids);
 	else if (left->tableoids || right.tableoids)
 	{
 		left->tableoids = list_intersection(left->tableoids, right.tableoids);
@@ -3057,6 +3099,7 @@ ungrouped_score_source(Node *node, void *arg)
 	if (OidIsValid(binding->relid) && binding->relid != rte->relid)
 		return true;
 	binding->relid = rte->relid;
+	binding->variable_source |= rte->inh && has_subclass(rte->relid);
 	if (!input->computed)
 	{
 		binding->columns = list_make1(
@@ -3076,7 +3119,7 @@ ungrouped_score_source(Node *node, void *arg)
 							: keys;
 			return !binding->tableoids;
 		}
-		if (!rte->inh || !has_subclass(rte->relid))
+		if (!binding->variable_source)
 			return false;
 	}
 	/* A partitioned parent has no local statistics. The scorer rejects
@@ -3122,12 +3165,90 @@ group_score_binding(Node *left, List *stack, bool grouped)
 	return binding;
 }
 
-/*
- * In a mixed set, only leaves reachable from a bare column can require
- * a named-leaf check. The computed arm may scan the very same parent
- * with different restrictions. Keep a leaf unless its partition bound
- * contradicts the bare arm's WHERE; unknown parameters prove nothing.
- */
+/* Use core's plan-time pruning for each bare scan, not the union of
+ * partitions in the final plan: a computed arm may scan the same parent
+ * with different restrictions. Match the key expressions in plancat.c. */
+static List *
+bare_partition_leaves(Relation parent, Index rti, List *quals, List *sources)
+{
+	PartitionKey		key	  = RelationGetPartitionKey(parent);
+	PartitionDesc		parts = RelationGetPartitionDesc(parent, true);
+	PartitionSchemeData scheme =
+			{.strategy		= key->strategy,
+			 .partnatts		= key->partnatts,
+			 .partopfamily	= key->partopfamily,
+			 .partopcintype = key->partopcintype,
+			 .partcollation = key->partcollation,
+			 .parttyplen	= key->parttyplen,
+			 .parttypbyval	= key->parttypbyval,
+			 .partsupfunc	= key->partsupfunc};
+	RelOptInfo *rel	 = makeNode(RelOptInfo);
+	ListCell   *expr = list_head(key->partexprs);
+	Bitmapset  *live;
+	int			i = -1;
+
+	check_stack_depth();
+	rel->relid			  = rti;
+	rel->part_scheme	  = &scheme;
+	rel->nparts			  = parts->nparts;
+	rel->boundinfo		  = parts->boundinfo;
+	rel->baserestrictinfo = quals;
+	rel->partexprs		  = palloc(sizeof(List *) * key->partnatts);
+	for (int j = 0; j < key->partnatts; j++)
+	{
+		Expr *col;
+
+		if (key->partattrs[j] != InvalidAttrNumber)
+			col = (Expr *)
+					makeVar(rti,
+							key->partattrs[j],
+							key->parttypid[j],
+							key->parttypmod[j],
+							key->parttypcoll[j],
+							0);
+		else
+		{
+			col = copyObject(lfirst(expr));
+			ChangeVarNodes((Node *)col, 1, rti, 0);
+			expr = lnext(key->partexprs, expr);
+		}
+		rel->partexprs[j] = list_make1(col);
+	}
+	live = prune_append_rel_partitions(rel);
+	while ((i = bms_next_member(live, i)) >= 0)
+	{
+		Oid oid = parts->oids[i];
+
+		if (!parts->is_leaf[i] || (!enable_partition_pruning && quals))
+		{
+			Relation child = try_table_open(oid, AccessShareLock);
+			List	*child_quals;
+			bool	 excluded = false;
+
+			if (child == NULL)
+				continue; /* concurrently detached and dropped */
+			child_quals = map_partition_varattnos(quals, rti, child, parent);
+			if (!parts->is_leaf[i])
+				sources = bare_partition_leaves(
+						child, rti, child_quals, sources);
+			else
+			{
+				/* With pruning disabled, retain the constraint proof. */
+				List *bound = RelationGetPartitionQual(child);
+
+				ChangeVarNodes((Node *)bound, 1, rti, 0);
+				excluded = predicate_refuted_by(bound, child_quals, false);
+			}
+			table_close(child, NoLock);
+			if (!parts->is_leaf[i] || excluded)
+				continue;
+		}
+		/* A zero attribute marks a physical source, not a column. */
+		sources = lappend(sources, list_make2_oid(oid, InvalidAttrNumber));
+	}
+	return sources;
+}
+
 static List *
 bare_partition_sources(List *scans)
 {
@@ -3136,36 +3257,16 @@ bare_partition_sources(List *scans)
 
 	foreach (lc, scans)
 	{
-		List	 *scan	 = lfirst(lc);
-		Query	 *query	 = linitial_node(Query, scan);
-		int		  rti	 = intVal(lsecond(scan));
-		Oid		  relid	 = rt_fetch(rti, query->rtable)->relid;
-		Relation  parent = table_open(relid, NoLock);
-		List	 *quals	 = make_ands_implicit((Expr *)query->jointree->quals);
-		List	 *children = find_all_inheritors(relid, AccessShareLock, NULL);
-		ListCell *child;
+		List	*scan	= lfirst(lc);
+		Query	*query	= linitial_node(Query, scan);
+		int		 rti	= intVal(lsecond(scan));
+		Oid		 relid	= rt_fetch(rti, query->rtable)->relid;
+		Relation parent = table_open(relid, NoLock);
+		Expr	*qual	= (Expr *)
+				eval_const_expressions(NULL, query->jointree->quals);
 
-		foreach (child, children)
-		{
-			Oid leaf = lfirst_oid(child);
-
-			if (get_rel_relkind(leaf) == RELKIND_PARTITIONED_TABLE)
-				continue;
-			if (quals)
-			{
-				Relation part  = table_open(leaf, NoLock);
-				List	*bound = map_partition_varattnos(
-						   RelationGetPartitionQual(part), 1, parent, part);
-
-				table_close(part, NoLock);
-				ChangeVarNodes((Node *)bound, 1, rti, 0);
-				if (predicate_refuted_by(bound, quals, false))
-					continue;
-			}
-			/* A zero attribute marks a physical source, not a column. */
-			sources =
-					lappend(sources, list_make2_oid(leaf, InvalidAttrNumber));
-		}
+		sources = bare_partition_leaves(
+				parent, rti, make_ands_implicit(qual), sources);
 		table_close(parent, NoLock);
 	}
 	return sources;
@@ -3543,6 +3644,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	ranked = unbound ||
 			 (!context->scalar &&
 			  score_listed(context->ranked_scores, context->query, node));
+	scalar_set = !ranked && !context->row_level &&
+				 list_member_ptr(context->set_scores, node);
 
 	if (context->query != NULL && !context->row_level &&
 		(IsA(node, Aggref) || node == (Node *)context->query->jointree))
@@ -3771,10 +3874,6 @@ bind_partition_score_mutator(Node *node, void *arg)
 		bind_empty_first_field(op, query, ranked);
 	/* Core may sort a set input to compare it, even when the user's
 	 * ordering does not rank that input. Keep scalar keys off index paths. */
-	scalar_set = !ranked && !context->row_level &&
-				 list_length(context->query_stack) > 1 &&
-				 lsecond_node(Query, context->query_stack)->setOperations &&
-				 is_bm25_score_opexpr(node, context->oids);
 	if (!table_expr && !group_anchor && !context->row_level &&
 		(context->scalar || scalar_set) &&
 		((!needs_context &&

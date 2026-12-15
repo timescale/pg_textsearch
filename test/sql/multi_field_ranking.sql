@@ -2094,6 +2094,17 @@ SELECT 0::float8 AS kept_default
 EXCEPT SELECT :mf_score FROM mf_rank_fallback WHERE id=1
 ORDER BY kept_default \gset
 \echo Scalar exclusion: :kept :kept_default
+-- Pulling up the projection must not turn the comparison into a rank.
+SET enable_hashagg = off;
+SELECT count(*) AS retained FROM (
+    SELECT 0::float8 AS s EXCEPT SELECT s FROM (:mf_rows) d ORDER BY s
+) e \gset
+WITH d AS NOT MATERIALIZED (:mf_rows)
+SELECT count(*) AS inline_retained FROM (
+    SELECT 0::float8 AS s EXCEPT SELECT s FROM d ORDER BY s
+) e \gset
+RESET enable_hashagg;
+\echo Projected scalar exclusion: :retained inlined: :inline_retained
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS nested_from_bound
 FROM (SELECT * FROM ((:mf_left UNION :mf_right) INTERSECT :mf_rows) u
       ORDER BY s, id) r;

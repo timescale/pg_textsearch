@@ -577,6 +577,20 @@ WITH v AS MATERIALIZED (
 )
 SELECT :ih_score AS child_oid FROM v \gset
 \echo Intersection scores: :child_left :child_right :child_oid
+-- A matching literal can come from a different table. Two projections
+-- of the same fixed source need not even occupy the same position.
+\set ih_oid '''ih_child''::regclass::oid'
+WITH v AS MATERIALIZED (
+    SELECT title,:ih_oid FROM ONLY ih_parent
+    INTERSECT SELECT title,tableoid FROM ONLY ih_child
+)
+SELECT :ih_score AS filtered_child FROM v \gset
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid,:ih_oid FROM ONLY ih_child
+    INTERSECT SELECT title,:ih_oid,tableoid FROM ONLY ih_child
+)
+SELECT :ih_score AS swapped_child FROM v \gset
+\echo Matching source: :filtered_child swapped: :swapped_child
 WITH v AS MATERIALIZED (
     SELECT title,tableoid AS spare,tableoid AS src FROM ih_parent
     UNION ALL SELECT title,'ih_parent'::regclass::oid,tableoid FROM ih_parent
