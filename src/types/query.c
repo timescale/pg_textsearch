@@ -1706,6 +1706,36 @@ lookup_leaf_score(
 	return leaf;
 }
 
+/* A computed set arm supplies scalar text. Only relax the named-leaf
+ * check if no bare input could have supplied this physical partition. */
+static bool
+score_row_bound(FunctionCallInfo fcinfo, int64 desc, Oid table_oid)
+{
+	Oid	  relid = tp_anchor_desc_relid(desc);
+	List *parents;
+	bool  bound;
+
+	if (!(desc & TP_ANCHOR_MIXED) || !OidIsValid(table_oid))
+		return PG_NARGS() == 3 || OidIsValid(relid);
+	if (relid == table_oid)
+		return true;
+	parents = get_rel_relispartition(table_oid)
+					? get_partition_ancestors(table_oid)
+					: NIL;
+	bound	= list_member_oid(parents, relid);
+	if (!bound && PG_NARGS() == 5 &&
+		get_fn_expr_argtype(fcinfo->flinfo, 4) == OIDVECTOROID)
+	{
+		oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
+
+		for (int i = 0; i < extra->dim1 && !bound; i += 2)
+			bound = extra->values[i] == table_oid ||
+					list_member_oid(parents, extra->values[i]);
+	}
+	list_free(parents);
+	return bound;
+}
+
 /*
  * Helper: Validate query and get index
  * Returns opened index relation, sets index_oid_out if provided, and
@@ -1716,15 +1746,16 @@ lookup_leaf_score(
  */
 static Relation
 validate_and_open_index(
-		FmgrInfo		  *flinfo,
+		FunctionCallInfo   fcinfo,
 		TpQuery			  *query,
 		Oid				   table_oid,
 		bool			   null_extended,
-		bool			   row_bound,
+		int64			   anchor_desc,
 		TpFieldId		   field,
 		Oid				  *index_oid_out,
 		QueryScoreCache ***cache_slot_out)
 {
+	FmgrInfo	   *flinfo = fcinfo->flinfo;
 	ScoreCallState *state;
 	Oid				index_oid = get_tpquery_index_oid(query);
 	Relation		index_rel;
@@ -1772,10 +1803,11 @@ validate_and_open_index(
 	 * storage - they're just templates.
 	 */
 	relkind = index_rel->rd_rel->relkind;
-	if (row_bound && relkind == RELKIND_INDEX && OidIsValid(table_oid) &&
+	if (relkind == RELKIND_INDEX && OidIsValid(table_oid) &&
 		table_oid != index_rel->rd_index->indrelid &&
 		tpquery_is_explicit_index(query) &&
-		get_rel_relispartition(index_rel->rd_index->indrelid))
+		get_rel_relispartition(index_rel->rd_index->indrelid) &&
+		score_row_bound(fcinfo, anchor_desc, table_oid))
 		tp_report_wrong_leaf_error(index_oid, table_oid);
 	if (!null_extended && (relkind == RELKIND_PARTITIONED_INDEX ||
 						   (OidIsValid(table_oid) &&
@@ -2019,11 +2051,11 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 
 	/* The planner passes the row's tableoid as an opaque internal Datum. */
 	index_rel = validate_and_open_index(
-			fcinfo->flinfo,
+			fcinfo,
 			query,
 			table_oid,
 			null_extended,
-			PG_NARGS() == 3 || OidIsValid(tp_anchor_desc_relid(anchor_desc)),
+			anchor_desc,
 			score_field_id,
 			&index_oid,
 			&cache_slot);

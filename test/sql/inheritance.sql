@@ -495,6 +495,16 @@ WITH v AS MATERIALIZED (
 )
 SELECT :ih_score AS oid_score FROM v WHERE src='ih_child'::regclass \gset
 \echo Lateral source alone: :oid_score
+SELECT :ih_score AS grouped_alias FROM ih_parent p
+CROSS JOIN LATERAL (SELECT p.tableoid AS src) z
+WHERE p.id=2 GROUP BY p.title,z.src \gset
+WITH v AS MATERIALIZED (
+    SELECT p.title,z.src FROM ih_parent p CROSS JOIN LATERAL (
+        SELECT a.src FROM LATERAL (SELECT p.tableoid AS src) a
+    ) z
+)
+SELECT :ih_score AS nested_alias FROM v WHERE src='ih_child'::regclass \gset
+\echo Grouped and nested aliases: :grouped_alias :nested_alias
 -- A recursive pass-through must preserve the text and its source together.
 \set ih_seed 'SELECT title,tableoid,0 FROM ih_parent WHERE id=2'
 WITH RECURSIVE r(title,src,n) AS (
@@ -537,6 +547,16 @@ WITH v AS MATERIALIZED (
 SELECT :ih_score AS common_src FROM v WHERE src='ih_child'::regclass
 ORDER BY common_src \gset
 \echo Common source: :common_src
+-- The exclusion cannot supply a row; the intersection must match the
+-- child's title and source. Neither literal is a new source of rows.
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS src FROM ONLY ih_child
+    INTERSECT SELECT 'needle','ih_child'::regclass::oid
+    EXCEPT ALL SELECT 'other','ih_child'::regclass::oid
+)
+SELECT title <@> to_bm25query('needle','ih_child_idx') AS child_set
+FROM v \gset
+\echo Legacy child set score: :child_set
 WITH v AS MATERIALIZED (
     SELECT title,tableoid AS spare,tableoid AS src FROM ih_parent
     UNION ALL SELECT title,'ih_parent'::regclass::oid,tableoid FROM ih_parent

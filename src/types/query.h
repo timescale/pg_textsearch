@@ -40,6 +40,7 @@
  * | flags. An anchor that is no table column has an invalid relid.
  */
 #define TP_ANCHOR_LEGACY_ONLY 2
+#define TP_ANCHOR_MIXED		  4 /* both bare and computed set inputs */
 
 static inline int64
 tp_anchor_desc_make(Oid relid, AttrNumber attno, bool ranked)

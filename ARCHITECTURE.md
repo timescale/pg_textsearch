@@ -406,9 +406,13 @@ The ranking contract:
   projected `tableoid` from the same scan. A projection hiding the
   source of inherited rows cannot substitute the parent's statistics.
   This also holds for lateral aliases and set operations. Any output
-  position that carries the source OID in every arm is sufficient.
-  Each bare column is checked against its own relation, even when another
-  arm supplies computed text. A recursive pass-through must preserve the
+  position that carries the source OID in every `UNION` arm is sufficient.
+  The right side of `EXCEPT` only excludes rows; a literal in `INTERSECT`
+  must match the other input, including its projected source. Each bare
+  column is checked against its own relation. A computed arm supplies
+  scalar text unless the physical source could also come from a bare
+  arm, in which case the named-leaf check still applies.
+  A recursive pass-through must preserve the
   source key alongside the text. An outer join's missing field has
   zero typed rank even when its source OID is NULL, but a non-NULL
   expression such as `coalesce(title, 'needle')` still supplies text.
@@ -427,7 +431,7 @@ The ranking contract:
   `HAVING` use the same source even through a materialized CTE. A score
   inside a grouping key runs before grouping, including inside a wrapper
   such as `COALESCE`. When statistics depend on the physical source,
-  every set-operation arm must establish it; a literal cannot. Scalar
+  every `UNION` arm must establish it; a literal cannot. Scalar
   columns from ordinary tables are checked separately even without
   grouping. Computed text from ordinary tables or literals needs no
   partition identity;

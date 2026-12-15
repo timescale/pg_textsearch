@@ -2655,6 +2655,8 @@ group_input(Query *query, Node *node)
 	return node;
 }
 
+static Var *projected_oid_var(Query *query, Var *id);
+
 /* Before planning, only columns present in every grouping set are usable. */
 static Expr *
 grouped_score_column(Query *query, int varno, AttrNumber attno)
@@ -2669,6 +2671,9 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 		ListCell *set;
 		List	 *sets;
 
+		if (attno == TableOidAttributeNumber && IsA(input, Var) &&
+			input->vartype == OIDOID)
+			input = projected_oid_var(query, input);
 		if (!IsA(input, Var) || input->varno != varno ||
 			input->varattno != attno || input->varlevelsup != 0)
 			continue;
@@ -2690,6 +2695,7 @@ typedef struct GroupBinding
 	List *columns;	 /* (relation, attribute) pairs for bare set inputs */
 	List *tableoids; /* outer keys proven to identify every input */
 	bool  sourceless;
+	bool  scalar_arm;
 	bool  opaque;
 } GroupBinding;
 
@@ -2711,6 +2717,7 @@ typedef struct GroupSource
 static Var *
 projected_oid_var(Query *query, Var *id)
 {
+	check_stack_depth();
 	while (!id->varlevelsup && id->varattno > 0 && !id->varnullingrels)
 	{
 		RangeTblEntry *rte = rt_fetch(id->varno, query->rtable);
@@ -2723,7 +2730,7 @@ projected_oid_var(Query *query, Var *id)
 		tle = get_tle_by_resno(rte->subquery->targetList, id->varattno);
 		if (!tle || !IsA(tle->expr, Var))
 			break;
-		source = (Var *)tle->expr;
+		source = projected_oid_var(rte->subquery, (Var *)tle->expr);
 		if (!source->varlevelsup)
 			break;
 		id = copyObject(source);
@@ -2749,6 +2756,74 @@ projected_oids(GroupSource *input, Var *var, AttrNumber attno)
 			keys = lappend(keys, lsecond(pair));
 	}
 	return keys;
+}
+
+static bool ungrouped_score_source(Node *node, void *arg);
+
+/* UNION can emit either input. EXCEPT emits only the left input, and
+ * INTERSECT can use a source proven by either side of the equality. */
+static bool
+set_score_source(Node *node, Var *var, GroupSource *input)
+{
+	GroupBinding	 *left	= input->binding;
+	GroupBinding	  right = {0};
+	GroupSource		  arm	= *input;
+	SetOperationStmt *op;
+
+	check_stack_depth();
+	if (IsA(node, RangeTblRef))
+	{
+		GroupBinding source = *left;
+		Var			 column = *var;
+		ListCell	*lc;
+
+		column.varno = ((RangeTblRef *)node)->rtindex;
+		foreach (lc, arm.keys)
+			linitial_node(Var, (List *)lfirst(lc))->varno = column.varno;
+		/* Each arm must prove its source independently of the outer
+		 * materialization barrier, including the leftmost one. */
+		source.opaque = false;
+		arm.binding	  = &source;
+		if (ungrouped_score_source((Node *)&column, &arm))
+			return true;
+		source.opaque |= left->opaque;
+		*left = source;
+		left->sourceless |= !OidIsValid(left->relid);
+		left->scalar_arm |= OidIsValid(left->relid) && !left->columns;
+		return false;
+	}
+
+	op = castNode(SetOperationStmt, node);
+	if (set_score_source(op->larg, var, input))
+		return true;
+	if (op->op == SETOP_EXCEPT)
+		return false;
+	arm.binding = &right;
+	if (set_score_source(op->rarg, var, &arm))
+		return true;
+
+	if (op->op == SETOP_INTERSECT)
+		left->sourceless &= right.sourceless;
+	else
+		left->sourceless |= right.sourceless;
+	left->scalar_arm |= right.scalar_arm;
+	left->columns = list_union(left->columns, right.columns);
+	if (!OidIsValid(right.relid))
+		return false;
+	if (!OidIsValid(left->relid))
+	{
+		left->relid		= right.relid;
+		left->tableoids = right.tableoids;
+		return false;
+	}
+	if (left->tableoids || right.tableoids)
+	{
+		left->tableoids = list_intersection(left->tableoids, right.tableoids);
+		return !left->tableoids;
+	}
+	return left->relid != right.relid &&
+		   (has_subclass(left->relid) || has_superclass(left->relid) ||
+			has_subclass(right.relid) || has_superclass(right.relid));
 }
 
 /*
@@ -2933,63 +3008,17 @@ ungrouped_score_source(Node *node, void *arg)
 		}
 		if (sub->setOperations)
 		{
-			Var column = *var;
-
 			if (cte && cte->cterecursive)
 			{
 				subinput.recursive = &subinput;
 				subinput.column	   = var->varattno;
 				subinput.seed	   = binding;
 			}
-			/* Remap both the text and the projected identity to each
-			 * arm. All arms must prove the same outer OID expression. */
-			foreach (lc, sub->rtable)
-			{
-				GroupBinding arm = {0};
-				ListCell	*key;
-
-				if (lfirst_node(RangeTblEntry, lc)->rtekind != RTE_SUBQUERY)
-					continue;
-				subinput.binding = &arm;
-				column.varno	 = foreach_current_index(lc) + 1;
-				foreach (key, subinput.keys)
-					linitial_node(Var, (List *)lfirst(key))->varno =
-							column.varno;
-				if (ungrouped_score_source((Node *)&column, &subinput))
-					return true;
-				binding->sourceless |= arm.sourceless ||
-									   !OidIsValid(arm.relid);
-				if (!OidIsValid(arm.relid))
-					continue;
-				if (OidIsValid(binding->relid))
-				{
-					if (binding->tableoids || arm.tableoids)
-					{
-						binding->tableoids = list_intersection(
-								binding->tableoids, arm.tableoids);
-						if (!binding->tableoids)
-							return true;
-					}
-					else if (
-							binding->relid != arm.relid &&
-							(has_subclass(binding->relid) ||
-							 has_superclass(binding->relid) ||
-							 has_subclass(arm.relid) ||
-							 has_superclass(arm.relid)))
-						return true;
-				}
-				else
-				{
-					binding->relid	   = arm.relid;
-					binding->tableoids = arm.tableoids;
-				}
-				binding->columns = list_union(binding->columns, arm.columns);
-			}
-			list_free(subinput.keys);
-			list_free(substack);
-			return false;
+			found = set_score_source(sub->setOperations, var, &subinput);
 		}
-		found = !tle || ungrouped_score_source((Node *)tle->expr, &subinput);
+		else
+			found = !tle ||
+					ungrouped_score_source((Node *)tle->expr, &subinput);
 		list_free(subinput.keys);
 		list_free(substack);
 		return found;
@@ -3083,27 +3112,24 @@ tableoid_bound(Oid func, Var *tableoid)
  * Run-time pruning can leave just one leaf. Prove that all contributors
  * came from it without adding tableoid to GROUP BY (which splits groups).
  * A mixed group keeps the logical parent, never one arbitrary leaf.
+ * If all inputs are null-extended, both bounds stay NULL.
  */
 static Expr *
 grouped_partition_oid(Query *query, Var *tableoid, Oid parent)
 {
 	CaseExpr *result = makeNode(CaseExpr);
-	CaseWhen *same	 = makeNode(CaseWhen);
+	CaseWhen *mixed	 = makeNode(CaseWhen);
 	Aggref	 *lo	 = tableoid_bound(F_MIN_OID, tableoid);
 	Aggref	 *hi	 = tableoid_bound(F_MAX_OID, tableoid);
 
-	same->expr = (Expr *)makeFuncExpr(
-			F_OIDEQ,
+	mixed->expr = (Expr *)makeFuncExpr(
+			F_OIDNE,
 			BOOLOID,
 			list_make2(lo, hi),
 			InvalidOid,
 			InvalidOid,
 			COERCE_EXPLICIT_CALL);
-	same->result	  = (Expr *)copyObject(lo);
-	same->location	  = -1;
-	result->casetype  = OIDOID;
-	result->args	  = list_make1(same);
-	result->defresult = (Expr *)makeConst(
+	mixed->result = (Expr *)makeConst(
 			OIDOID,
 			-1,
 			InvalidOid,
@@ -3111,8 +3137,12 @@ grouped_partition_oid(Query *query, Var *tableoid, Oid parent)
 			ObjectIdGetDatum(parent),
 			false,
 			true);
-	result->location = -1;
-	query->hasAggs	 = true;
+	mixed->location	  = -1;
+	result->casetype  = OIDOID;
+	result->args	  = list_make1(mixed);
+	result->defresult = (Expr *)copyObject(lo);
+	result->location  = -1;
+	query->hasAggs	  = true;
 	return (Expr *)result;
 }
 
@@ -3797,6 +3827,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 		if (shared)
 			desc |= TP_ANCHOR_LEGACY_ONLY;
+		if (binding.scalar_arm && binding.columns)
+			desc |= TP_ANCHOR_MIXED;
 		op->args =
 				lappend(op->args,
 						makeConst(
@@ -3859,6 +3891,26 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (anchored && ranked && list_length(binding.columns) == 1 && !unbound &&
 		!shared)
 		((FuncExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
+	/* The strict three-argument scorer receives non-NULL ranked text,
+	 * but an outer join can still supply a NULL tableoid. */
+	if (!anchored && ranked && query && tpquery_is_multifield(query))
+	{
+		CoalesceExpr *score = makeNode(CoalesceExpr);
+
+		score->coalescetype = FLOAT8OID;
+		score->location		= -1;
+		score->args			= list_make2(
+				node,
+				makeConst(
+						FLOAT8OID,
+						-1,
+						InvalidOid,
+						sizeof(float8),
+						Float8GetDatum(0),
+						false,
+						FLOAT8PASSBYVAL));
+		return (Node *)score;
+	}
 	return node;
 }
 

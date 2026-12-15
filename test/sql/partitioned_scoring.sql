@@ -403,6 +403,33 @@ FROM gl_docs WHERE k=1 GROUP BY title,body ORDER BY s \gset
 DEALLOCATE gl_local;
 CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
 WITH (text_config='simple');
+-- A missing partition row and a non-hit both rank at zero.
+\set gl_q 'bm25_query(''gl_parent_idx'',bm25_field(1,''absent''))'
+\set gl_from 'FROM (VALUES (0),(1)) v(i) LEFT JOIN gl_docs p ON p.k=v.i'
+SELECT i AS winner,title <@> :gl_q AS s :gl_from ORDER BY s,i LIMIT 1 \gset
+PREPARE gl_join(bm25query) AS
+SELECT i AS prepared,title <@> $1 AS s :gl_from ORDER BY s,i LIMIT 1;
+EXECUTE gl_join(:gl_q) \gset
+DEALLOCATE gl_join;
+SELECT title <@> :gl_q AS missing :gl_from WHERE i=0
+GROUP BY title ORDER BY missing \gset
+\echo Missing row: :winner prepared: :prepared grouped score: :missing
+-- A computed arm supplies scalar text, not a bare column of a sibling.
+\set gl_leaf 'bm25_query(''gl_one_idx'',bm25_field(1,''same''))'
+PREPARE gl_arms(bm25query) AS
+WITH v(k,x,src) AS MATERIALIZED (
+    SELECT k,title,tableoid FROM gl_one
+    UNION ALL SELECT k,lower(title),tableoid FROM gl_two
+)
+SELECT count(*) AS n, min(x <@> $1)=max(x <@> $1) AS same FROM v;
+EXECUTE gl_arms(:gl_leaf) \gset
+\echo Leaf and scalar: :n rows, scores equal: :same
+DEALLOCATE gl_arms;
+WITH v(k,x,src) AS MATERIALIZED (
+    SELECT k,lower(title),tableoid FROM gl_two
+    UNION ALL SELECT k,title,tableoid FROM gl_docs
+)
+SELECT x <@> :gl_leaf FROM v;
 PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
 GROUP BY title,body,tableoid ORDER BY s;
 EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
