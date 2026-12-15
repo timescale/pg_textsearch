@@ -1924,7 +1924,28 @@ ERROR:  index "mf_rank_fallback_idx" is not on column "note"
 DETAIL:  The explicitly specified index is not built on the column being searched.
 HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
 DEALLOCATE mf_uncovered;
+-- An Append can hide the same uncovered column even without grouping.
+SELECT x <@> :mf_first FROM (
+    SELECT title AS x FROM mf_rank_fallback
+    UNION ALL SELECT note FROM mf_rank_fallback
+) u;
+ERROR:  index "mf_rank_fallback_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
+WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
+SELECT note <@> :mf_first FROM v;
+ERROR:  index "mf_rank_fallback_idx" is not on column "note"
+DETAIL:  The explicitly specified index is not built on the column being searched.
+HINT:  Use an index that is built on column "note" of table "mf_rank_fallback", or omit the index name to use automatic index resolution.
 ALTER TABLE mf_rank_fallback DROP COLUMN note;
+-- A fixed index can score computed text from a relation-free union.
+SELECT count(*) AS n FROM (
+    SELECT 'running'::text UNION ALL SELECT 'running'::text
+) s(x) GROUP BY x
+HAVING lower(x) <@> to_bm25query('running','mf_rank_fallback_idx') < 0
+\gset
+\echo Literal union rows: :n
+Literal union rows: 2
 -- A recursive arm can read the same physical column as its seed.
 PREPARE mf_recursive(bm25query) AS
 WITH RECURSIVE r AS (

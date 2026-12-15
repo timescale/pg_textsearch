@@ -431,6 +431,21 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
 \gset
 \echo Matching rows from the same child: :n
 SET plan_cache_mode = force_generic_plan;
+-- A score inside a grouping key still runs on individual input rows.
+PREPARE ih_wrapped(bm25query) AS
+SELECT array_agg(n ORDER BY s) AS counts FROM (
+    SELECT coalesce(title <@> $1,0) AS s, count(*) AS n
+    FROM ih_parent GROUP BY s ORDER BY s
+) g;
+EXECUTE ih_wrapped(bm25_query('ih_parent_idx',bm25_field(1,'needle'))) \gset
+\echo Wrapped group counts: :counts
+EXECUTE ih_wrapped(to_bm25query('needle','ih_parent_idx')) \gset
+\echo Legacy wrapped group counts: :counts
+DEALLOCATE ih_wrapped;
+-- The wrapped occurrence does not supply the bare score's row identity.
+\set ih_score 'title <@> bm25_query(''ih_parent_idx'',bm25_field(1,''needle''))'
+SELECT coalesce(:ih_score,0) AS s, :ih_score AS z
+FROM ih_parent GROUP BY title,s ORDER BY z;
 -- Projection and HAVING must use the same child's statistics.
 PREPARE ih_projected(bm25query) AS
 WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)

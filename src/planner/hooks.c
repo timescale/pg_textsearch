@@ -1545,6 +1545,7 @@ typedef struct PartitionScoreContext
 	List *window_keys;
 	List *shared_window_scores; /* grouped rank without grouped scalar text */
 	bool  scalar;
+	bool  group_key;
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
 	/* the followed input is a VALUES entry or function, not a scan */
@@ -2336,10 +2337,18 @@ carry_ranked_field(
 	}
 }
 
-/*
- * Whether a grouped query's score reads its field from an arbitrary group
- * member: neither the score nor the rel's field column is a grouping key.
- */
+/* Only this occurrence is evaluated inside the key. An equal score
+ * outside the wrapper must still prove its own source. */
+static bool
+contains_score_node(Node *node, void *score)
+{
+	if (node == NULL)
+		return false;
+	return node == score ||
+		   expression_tree_walker(node, contains_score_node, score);
+}
+
+/* Does this score need a field from an arbitrary group member? */
 static bool
 score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
 {
@@ -2355,7 +2364,7 @@ score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
 				get_sortgroupclause_expr(sgc, context->root->processed_tlist);
 		ListCell *set;
 
-		if (equal(key, op))
+		if (op && (equal(key, op) || contains_score_node((Node *)key, op)))
 			return false;
 		if (!IsA(key, Var) || key->varno != context->relid ||
 			key->varattno != attno || key->varlevelsup != 0)
@@ -2680,6 +2689,7 @@ typedef struct GroupBinding
 	Oid	  relid;
 	List *columns;	/* every bare input of a set operation */
 	Expr *tableoid; /* NULL for a fixed source */
+	bool  sourceless;
 } GroupBinding;
 
 typedef struct GroupSource
@@ -2776,10 +2786,13 @@ ungrouped_score_source(Node *node, void *arg)
 					continue;
 				subinput.binding = &arm;
 				column.varno	 = foreach_current_index(lc) + 1;
-				if (ungrouped_score_source((Node *)&column, &subinput) ||
-					!OidIsValid(arm.relid) ||
-					(OidIsValid(binding->relid) &&
-					 binding->relid != arm.relid))
+				if (ungrouped_score_source((Node *)&column, &subinput))
+					return true;
+				binding->sourceless |= arm.sourceless ||
+									   !OidIsValid(arm.relid);
+				if (!OidIsValid(arm.relid))
+					continue;
+				if (OidIsValid(binding->relid) && binding->relid != arm.relid)
 					return true;
 				binding->relid = arm.relid;
 				binding->columns =
@@ -2844,30 +2857,37 @@ ungrouped_score_source(Node *node, void *arg)
 	return true;
 }
 
-/* Inner GROUP BY keys alone cannot identify a regrouped row. */
+/* Inner GROUP BY keys alone cannot identify a regrouped row. A row-level
+ * score can still obtain its physical source after subquery pull-up. */
 static GroupBinding
-group_score_binding(Node *left, List *stack)
+group_score_binding(Node *left, List *stack, bool grouped)
 {
 	Query		*owner	 = linitial_node(Query, stack);
 	GroupBinding binding = {0};
 	GroupSource	 input	 = {.stack = stack, .binding = &binding};
 	ListCell	*lc;
 
-	foreach (lc, owner->groupClause)
+	foreach (lc, grouped ? owner->groupClause : NIL)
 	{
 		Var *key = (Var *)group_input(
 				owner,
 				get_sortgroupclause_expr(lfirst(lc), owner->targetList));
-		Expr *grouped;
+		Expr *grouped_key;
 
 		if (!IsA(key, Var) || key->vartype != OIDOID || key->varlevelsup != 0)
 			continue;
-		grouped = grouped_score_column(owner, key->varno, key->varattno);
-		if (grouped)
-			input.keys = lappend(input.keys, list_make2(key, grouped));
+		grouped_key = grouped_score_column(owner, key->varno, key->varattno);
+		if (grouped_key)
+			input.keys = lappend(input.keys, list_make2(key, grouped_key));
 	}
-	if (ungrouped_score_source(left, &input))
-		tp_report_cannot_bind_error();
+	if (ungrouped_score_source(left, &input) ||
+		(binding.sourceless && OidIsValid(binding.relid) &&
+		 (has_subclass(binding.relid) || has_superclass(binding.relid))))
+	{
+		if (grouped)
+			tp_report_cannot_bind_error();
+		return (GroupBinding){0};
+	}
 	list_free(input.keys);
 	return binding;
 }
@@ -3204,6 +3224,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		/* lcons() extends a list in place, which later siblings would see. */
 		subcontext.query_stack = lcons(query, list_copy(context->query_stack));
 		subcontext.row_level   = false;
+		subcontext.group_key   = false;
 		subcontext.scalar	   = false;
 		subcontext.window_keys = NIL;
 		subcontext.shared_window_scores = NIL;
@@ -3249,39 +3270,54 @@ bind_partition_score_mutator(Node *node, void *arg)
 		return bind_partition_score_mutator(node, &rowcontext);
 	}
 
-	if (context->query != NULL && !context->row_level &&
-		context->query->groupClause != NIL &&
-		is_bm25_score_opexpr(node, context->oids))
+	/* The entire grouping expression, including any wrapped scores, is
+	 * evaluated on input rows rather than on the resulting group. */
+	if (context->query && !context->row_level && !context->group_key &&
+		context->query->groupClause && !IsA(node, List) &&
+		!IsA(node, TargetEntry))
 	{
-		Query	 *owner		= context->query;
-		Node	 *left		= strip_relabels(linitial(((OpExpr *)node)->args));
-		Var		 *source	= (Var *)group_input(owner, left);
-		bool	  projected = false;
+		Query	 *owner = context->query;
 		ListCell *lc;
 
-		/* A score that is itself grouped runs below aggregation. */
 		foreach (lc, owner->groupClause)
-			if (equal(node,
-					  group_input(
-							  owner,
-							  get_sortgroupclause_expr(
-									  lfirst(lc), owner->targetList))))
-				break;
-		if (!IsA(source, Var))
+		{
+			Node *key =
+					get_sortgroupclause_expr(lfirst(lc), owner->targetList);
+
+			if (equal(node, group_input(owner, key)))
+			{
+				PartitionScoreContext row = *context;
+
+				row.group_key = true;
+				return bind_partition_score_mutator(node, &row);
+			}
+		}
+	}
+
+	if (context->query && is_bm25_score_opexpr(node, context->oids))
+	{
+		Query *owner   = context->query;
+		Node  *left	   = strip_relabels(linitial(((OpExpr *)node)->args));
+		Var	  *source  = (Var *)group_input(owner, left);
+		bool   grouped = !context->row_level && !context->group_key &&
+					   owner->groupClause;
+		bool projected = false;
+
+		if (grouped && !IsA(source, Var))
 		{
 			ScoreSourceContext input = {0};
 
 			if (!score_source_walker(left, &input) && input.source)
 				source = (Var *)group_input(owner, (Node *)input.source);
 		}
-		if (lc == NULL && IsA(source, Var) && source->varlevelsup == 0 &&
+		if (IsA(source, Var) && source->varlevelsup == 0 &&
 			source->varno > 0 && source->varattno > 0)
 		{
 			RangeTblEntry *rte = rt_fetch(source->varno, owner->rtable);
 
 			projected = rte->rtekind == RTE_SUBQUERY ||
 						rte->rtekind == RTE_CTE;
-			if (rte->rtekind == RTE_RELATION)
+			if (grouped && rte->rtekind == RTE_RELATION)
 			{
 				bool inherited = rte->inh && has_subclass(rte->relid);
 
@@ -3297,9 +3333,27 @@ bind_partition_score_mutator(Node *node, void *arg)
 				}
 			}
 		}
-		if (lc == NULL && (!ranked || projected) && !group_anchor)
+		if (!group_anchor && (projected || (grouped && !ranked)))
 		{
-			binding = group_score_binding(left, context->query_stack);
+			binding = group_score_binding(left, context->query_stack, grouped);
+
+			/* Leave row-level rankings visible for index paths through
+			 * pulled-up subqueries. A rank can only anchor on one key. */
+			if (ranked && list_length(binding.columns) > 1)
+				tp_report_cannot_bind_error();
+			if (ranked && !grouped)
+			{
+				query = extract_tpquery_from_expr(node, context->oids);
+				if (query && binding.columns &&
+					OidIsValid(get_tpquery_index_oid(query)))
+					tp_validate_anchor(
+							get_tpquery_index_oid(query),
+							binding.relid,
+							linitial_int(binding.columns),
+							tpquery_is_multifield(query),
+							true);
+				binding = (GroupBinding){0};
+			}
 
 			/* A CTE scan can hide even a fixed physical table. Keep its
 			 * identity separate from the column used for anchor checks. */
@@ -3321,8 +3375,6 @@ bind_partition_score_mutator(Node *node, void *arg)
 				{
 					anchor_relid = binding.relid;
 					anchor_attno = linitial_int(binding.columns);
-					if (ranked && list_length(binding.columns) > 1)
-						tp_report_cannot_bind_error();
 				}
 			}
 		}

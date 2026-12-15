@@ -405,11 +405,13 @@ The ranking contract:
   grouping and filter only some group members. A projected `tableoid`
   grouped with the text can establish that identity, but the key must
   survive through the grouping that owns `HAVING`. Projection and
-  `HAVING` use the same source even through a materialized CTE. A set
-  operation must establish the same physical source in every arm. A
-  literal cannot establish it. Scalar inputs from different columns of
-  that table are checked against the index separately. Computed text
-  can combine ordinary tables without requiring a partition identity;
+  `HAVING` use the same source even through a materialized CTE. A score
+  inside a grouping key runs before grouping, including inside a wrapper
+  such as `COALESCE`. When statistics depend on the physical source,
+  every set-operation arm must establish it; a literal cannot. Scalar
+  columns from the same table are checked separately even without
+  grouping. Computed text from ordinary tables or literals needs no
+  partition identity;
 - an inheritance child index used in place of the parent index must have the
   parent's key columns in the same order; a child index that only shares the
   first key column is an error, not a different field;

@@ -1984,7 +1984,21 @@ SELECT x, count(*) FROM (
 ) u GROUP BY x HAVING x <@> $1 < 0;
 EXECUTE mf_uncovered(:mf_first);
 DEALLOCATE mf_uncovered;
+-- An Append can hide the same uncovered column even without grouping.
+SELECT x <@> :mf_first FROM (
+    SELECT title AS x FROM mf_rank_fallback
+    UNION ALL SELECT note FROM mf_rank_fallback
+) u;
+WITH v AS MATERIALIZED (SELECT note FROM mf_rank_fallback)
+SELECT note <@> :mf_first FROM v;
 ALTER TABLE mf_rank_fallback DROP COLUMN note;
+-- A fixed index can score computed text from a relation-free union.
+SELECT count(*) AS n FROM (
+    SELECT 'running'::text UNION ALL SELECT 'running'::text
+) s(x) GROUP BY x
+HAVING lower(x) <@> to_bm25query('running','mf_rank_fallback_idx') < 0
+\gset
+\echo Literal union rows: :n
 -- A recursive arm can read the same physical column as its seed.
 PREPARE mf_recursive(bm25query) AS
 WITH RECURSIVE r AS (
