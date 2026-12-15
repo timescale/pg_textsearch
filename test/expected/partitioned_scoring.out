@@ -517,9 +517,36 @@ NOTICE:  BM25 index build started for relation gl_two_idx
 NOTICE:  Using text search configuration: simple
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+-- A named leaf supplies its own keys even without a parent index.
+SET plan_cache_mode = force_generic_plan;
+SET enable_indexscan = off;
+PREPARE gl_heap(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1 ORDER BY s;
+EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Leaf-only heap score: :s
+Leaf-only heap score: -0.28768208622932434
+DEALLOCATE gl_heap;
+RESET enable_indexscan;
+PREPARE gl_local(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body ORDER BY s;
+EXECUTE gl_local(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Leaf-only generic score: :s
+Leaf-only generic score: -0.28768208622932434
+PREPARE gl_by_table(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body,tableoid ORDER BY s;
+EXECUTE gl_by_table(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Grouped by leaf: :s
+Grouped by leaf: -0.28768208622932434
+DEALLOCATE gl_by_table;
+SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
+FROM gl_docs WHERE k=1 GROUP BY title,body ORDER BY s \gset
+\echo Leaf-only literal score: :s
+Leaf-only literal score: -0.28768208622932434
+DEALLOCATE gl_local;
 CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
 WITH (text_config='simple');
-SET plan_cache_mode = force_generic_plan;
 PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
 GROUP BY title,body,tableoid ORDER BY s;
 EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
@@ -558,6 +585,10 @@ HINT:  Restrict the query to that partition, or name the parent index.
 DEALLOCATE gl_prune;
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
+SELECT title, count(*) FROM gl_docs GROUP BY title
+HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < -0.2;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
 FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
 ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
@@ -573,7 +604,13 @@ SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Generic scalar matches literal: :same
 Generic scalar matches literal: t
+EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Typed generic scalar matches literal: :same
+Typed generic scalar matches literal: t
 SET plan_cache_mode = force_custom_plan;
+EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Typed custom scalar matches literal: :same
+Typed custom scalar matches literal: t
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Custom scalar matches literal: :same
 Custom scalar matches literal: t

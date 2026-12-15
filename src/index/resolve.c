@@ -334,7 +334,7 @@ oid_inherits_from(Oid child_oid, Oid ancestor_oid)
 
 /*
  * Return the attnos of relid holding the later key columns of every BM25
- * index, on relid or an ancestor, whose first key is column attno of relid.
+ * index on relid, an ancestor or a partition, led by column attno of relid.
  * Columns match by name, as inherited attribute numbers can differ.  These
  * are the clause fields a run-time typed query anchored on attno can rank.
  */
@@ -349,6 +349,16 @@ tp_anchor_field_attnos(Oid relid, AttrNumber attno)
 	if (anchor == NULL)
 		return NIL;
 	relations = relation_ancestors(relid);
+	/* A run-time query may name a leaf with no matching parent index. */
+	if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+	{
+		List *parts = find_all_inheritors(relid, AccessShareLock, NULL);
+
+		/* find_all_inheritors starts with relid itself. */
+		parts	  = list_delete_first(parts);
+		relations = list_concat(relations, parts);
+		list_free(parts);
+	}
 	foreach (parent, relations)
 	{
 		Oid		  current = lfirst_oid(parent);

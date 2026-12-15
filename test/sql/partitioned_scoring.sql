@@ -377,9 +377,32 @@ CREATE INDEX gl_one_idx ON gl_one USING bm25(title,body)
 WITH (text_config='simple');
 CREATE INDEX gl_two_idx ON gl_two USING bm25(title,body)
 WITH (text_config='simple');
+-- A named leaf supplies its own keys even without a parent index.
+SET plan_cache_mode = force_generic_plan;
+SET enable_indexscan = off;
+PREPARE gl_heap(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1 ORDER BY s;
+EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Leaf-only heap score: :s
+DEALLOCATE gl_heap;
+RESET enable_indexscan;
+PREPARE gl_local(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body ORDER BY s;
+EXECUTE gl_local(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Leaf-only generic score: :s
+PREPARE gl_by_table(int,bm25query) AS
+SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
+GROUP BY title,body,tableoid ORDER BY s;
+EXECUTE gl_by_table(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+\echo Grouped by leaf: :s
+DEALLOCATE gl_by_table;
+SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
+FROM gl_docs WHERE k=1 GROUP BY title,body ORDER BY s \gset
+\echo Leaf-only literal score: :s
+DEALLOCATE gl_local;
 CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
 WITH (text_config='simple');
-SET plan_cache_mode = force_generic_plan;
 PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
 GROUP BY title,body,tableoid ORDER BY s;
 EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
@@ -402,6 +425,8 @@ EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
 DEALLOCATE gl_prune;
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
+SELECT title, count(*) FROM gl_docs GROUP BY title
+HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < -0.2;
 SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
 FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
 -- An unranked expression supplies text, not a row of the named leaf.
@@ -413,7 +438,11 @@ PREPARE gl_text(bm25query) AS
 SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Generic scalar matches literal: :same
+EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Typed generic scalar matches literal: :same
 SET plan_cache_mode = force_custom_plan;
+EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Typed custom scalar matches literal: :same
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Custom scalar matches literal: :same
 DEALLOCATE gl_text;

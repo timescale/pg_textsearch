@@ -1900,6 +1900,19 @@ SELECT array_agg(id ORDER BY pos) AS window_order,
     FROM mf_rank_fallback ORDER BY s,id
 ) r \gset
 \echo Scalar window order: :window_order outer ranking: :rank_order
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_group_window(bm25query) AS
+SELECT array_agg(id ORDER BY pos) AS window_order,
+       array_agg(id ORDER BY s,id) AS rank_order FROM (
+    SELECT id, title <@> $1 AS s,
+           row_number() OVER (ORDER BY title <@> $1,id) pos
+    FROM mf_rank_fallback GROUP BY id,title,body ORDER BY s,id
+) r;
+EXECUTE mf_group_window(bm25_query('mf_rank_fallback_idx',
+    bm25_field(2,'running',2.0))) \gset
+\echo Grouped window order: :window_order outer ranking: :rank_order
+DEALLOCATE mf_group_window;
+RESET plan_cache_mode;
 -- ORDER BY an output score ranks that column in every contributing leaf.
 \set mf_left :mf_rows ' WHERE id <= 2'
 \set mf_right :mf_rows ' WHERE id > 2'

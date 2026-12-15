@@ -510,6 +510,20 @@ SELECT title, count(*) FROM ih_parent GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT title, count(*) FROM ih_parent GROUP BY title
+HAVING lower(title) <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
+       < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+SELECT title, count(*) FROM (SELECT title FROM ih_parent) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+WITH s AS (SELECT title FROM ih_parent)
+SELECT title, count(*) FROM s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
 \gset

@@ -378,6 +378,14 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
 INSERT INTO ih_parent VALUES (3,'needle','other'), (4,'needle','other');
 SELECT title, count(*) FROM ih_parent GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+SELECT title, count(*) FROM ih_parent GROUP BY title
+HAVING lower(title) <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
+       < -0.4;
+SELECT title, count(*) FROM (SELECT title FROM ih_parent) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+WITH s AS (SELECT title FROM ih_parent)
+SELECT title, count(*) FROM s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
 \gset
