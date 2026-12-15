@@ -1964,9 +1964,12 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	TpFieldId		  score_field_id = 0;
 	float8			  score_weight	 = 1.0;
 	bool			  typed;
-	bool			  binding		= false;
-	int64			  anchor_desc	= 0;
-	bool			  null_extended = PG_NARGS() >= 4 && PG_ARGISNULL(2);
+	bool			  binding	  = false;
+	int64			  anchor_desc = 0;
+	Oid table_oid = PG_NARGS() >= 3 && !PG_ARGISNULL(2) ? PG_GETARG_OID(2)
+														: InvalidOid;
+	/* A missing joined row can still supply text through COALESCE. */
+	bool null_extended = PG_NARGS() >= 4 && PG_ARGISNULL(2) && PG_ARGISNULL(0);
 
 	/* The anchor overload is not STRICT, so a bound field can be scored. */
 	if (PG_NARGS() >= 4 && (PG_ARGISNULL(1) || PG_ARGISNULL(3)))
@@ -2002,8 +2005,6 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		anchor_desc = PG_GETARG_INT64(3);
 	if (typed && (anchor_desc & TP_ANCHOR_LEGACY_ONLY))
 		tp_report_cannot_bind_error();
-	if (null_extended && !(typed && tp_anchor_desc_ranked(anchor_desc)))
-		PG_RETURN_NULL();
 	/* A ranked later field is read from the row's own column of it. */
 	binding = tp_anchor_desc_ranked(anchor_desc) && score_field_id != 0;
 	/*
@@ -2020,7 +2021,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	index_rel = validate_and_open_index(
 			fcinfo->flinfo,
 			query,
-			PG_NARGS() >= 3 && !null_extended ? PG_GETARG_OID(2) : InvalidOid,
+			table_oid,
 			null_extended,
 			PG_NARGS() == 3 || OidIsValid(tp_anchor_desc_relid(anchor_desc)),
 			score_field_id,
@@ -2031,7 +2032,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	 * A planner-supplied anchor (relid << 32 | attno << 16 | ordering) lets
 	 * a heap fallback validate a run-time query value like an index scan.
 	 * One optional record carries the other indexed columns by name,
-	 * without one function argument per candidate column. A scalar set
+	 * without one function argument per candidate column. A set
 	 * operation can instead supply additional relation/attribute pairs.
 	 */
 	if (PG_NARGS() >= 4)
@@ -2053,17 +2054,20 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					tp_anchor_desc_attno(desc),
 					typed,
 					tp_anchor_desc_ranked(desc));
-			if (!tp_anchor_desc_ranked(desc) && PG_NARGS() == 5)
+			if (PG_NARGS() == 5 &&
+				get_fn_expr_argtype(fcinfo->flinfo, 4) == OIDVECTOROID)
 			{
 				oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
 
+				if (binding)
+					tp_report_cannot_bind_error();
 				for (int i = 0; i < extra->dim1; i += 2)
 					tp_validate_anchor(
 							named,
 							extra->values[i],
 							extra->values[i + 1],
 							typed,
-							false);
+							tp_anchor_desc_ranked(desc));
 			}
 			if (binding)
 			{
@@ -2096,7 +2100,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		}
 		/* A null-extended row has no physical leaf. Check the logical
 		 * anchor and permissions above, but never read parent statistics. */
-		if (null_extended)
+		if (null_extended && typed && tp_anchor_desc_ranked(desc))
 		{
 			index_close(index_rel, AccessShareLock);
 			PG_RETURN_FLOAT8(0);
@@ -2157,8 +2161,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		 */
 		if (scoring->total_docs == 0 &&
 			index_oid == get_tpquery_index_oid(query) &&
-			(PG_NARGS() < 3 ||
-			 PG_GETARG_OID(2) != index_rel->rd_index->indrelid) &&
+			table_oid != index_rel->rd_index->indrelid &&
 			has_subclass(index_rel->rd_index->indrelid))
 		{
 			List *tables = find_all_inheritors(

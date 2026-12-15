@@ -70,7 +70,7 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 -- Planner-only overloads that also carry the scored column, so a heap
 -- fallback validates a run-time query value's anchor like an index scan.
 -- Their variadic arguments are an int8 anchor descriptor and an optional
--- record of ranked fields or oidvector of scalar relation/attribute pairs.
+-- record of ranked fields or oidvector of set-arm relation/attribute pairs.
 -- SQL cannot construct an internal value, so callers cannot supply one.
 -- Not STRICT: a bound clause field is scored even when the anchor is NULL.
 CREATE FUNCTION @extschema@.bm25_text_bm25query_score(

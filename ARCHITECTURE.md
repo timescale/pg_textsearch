@@ -404,9 +404,12 @@ The ranking contract:
   projected `tableoid` from the same scan. A projection hiding the
   source of inherited rows cannot substitute the parent's statistics.
   This also holds for lateral aliases and set operations where every
-  arm projects the same source key. An outer join's missing row has
-  zero typed rank even when its source OID is NULL. A data-modifying
-  CTE exposes `RETURNING`, not its assignment list. If no row identity
+  arm projects the same source key. A recursive pass-through must preserve
+  the source key alongside the text. An outer join's missing field has
+  zero typed rank even when its source OID is NULL, but a non-NULL
+  expression such as `coalesce(title, 'needle')` still supplies text.
+  A data-modifying CTE exposes `RETURNING`, not its assignment list.
+  If no row identity
   is available, a scalar expression naming an empty parent can use a sole
   descendant but cannot choose among several;
 - a grouped partitioned ranking can use a named leaf when all rows in

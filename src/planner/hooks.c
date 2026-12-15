@@ -2688,7 +2688,7 @@ typedef struct GroupBinding
 {
 	Oid	  relid;
 	List *columns;	/* (relation, attribute) pairs for bare set inputs */
-	Expr *tableoid; /* NULL for a fixed source */
+	Expr *tableoid; /* projected physical source, if proven */
 	bool  sourceless;
 	bool  opaque;
 } GroupBinding;
@@ -2701,10 +2701,28 @@ typedef struct GroupSource
 	GroupBinding	   *binding;
 	bool				computed;
 	bool				row_level;
-	Query			   *recursive;
+	struct GroupSource *recursive;
 	AttrNumber			column;
 	GroupBinding	   *seed;
 } GroupSource;
+
+/* Trace an OID column of the same scan to its outer projection. */
+static Expr *
+projected_oid(GroupSource *input, Var *var, AttrNumber attno)
+{
+	ListCell *lc;
+
+	foreach (lc, input->keys)
+	{
+		List *pair = lfirst(lc);
+		Var	 *id   = linitial_node(Var, pair);
+
+		if (id->varlevelsup == var->varlevelsup && id->varno == var->varno &&
+			id->varattno == attno)
+			return lsecond(pair);
+	}
+	return NULL;
+}
 
 /*
  * Core can pull up a subquery and then push a movable HAVING below its
@@ -2751,6 +2769,22 @@ ungrouped_score_source(Node *node, void *arg)
 		correlated		   = *outer;
 		correlated.binding = binding;
 		correlated.computed |= input->computed;
+		correlated.keys = list_copy(outer->keys);
+		foreach (lc, input->keys)
+		{
+			List *pair = lfirst(lc);
+			Var	 *id   = linitial_node(Var, pair);
+
+			if (id->varlevelsup == var->varlevelsup && id->varno == var->varno)
+			{
+				Var *key = copyObject(id);
+
+				key->varlevelsup = 0;
+				correlated.keys =
+						lappend(correlated.keys,
+								list_make2(key, lsecond(pair)));
+			}
+		}
 		ref.varlevelsup = 0;
 		return ungrouped_score_source((Node *)&ref, &correlated);
 	}
@@ -2781,11 +2815,30 @@ ungrouped_score_source(Node *node, void *arg)
 		subinput.row_level = false;
 		if (rte->self_reference)
 		{
-			/* A pass-through of this same recursive column preserves
-			 * the source established by the non-recursive term. */
-			if (sub != input->recursive || var->varattno != input->column ||
+			/* A recursive pass-through must carry both the seed text
+			 * and its physical identity in their original positions. */
+			if (!input->recursive ||
+				sub != linitial(input->recursive->stack) ||
+				var->varattno != input->column ||
 				!OidIsValid(input->seed->relid))
 				return true;
+			if (input->seed->tableoid)
+			{
+				bool preserved = false;
+
+				foreach (lc, input->recursive->keys)
+				{
+					List *pair = lfirst(lc);
+					Var	 *id   = linitial_node(Var, pair);
+
+					if (equal(lsecond(pair), input->seed->tableoid) &&
+						equal(projected_oid(input, var, id->varattno),
+							  input->seed->tableoid))
+						preserved = true;
+				}
+				if (!preserved)
+					return true;
+			}
 			*binding = *input->seed;
 			if (input->computed)
 				binding->columns = NIL;
@@ -2833,7 +2886,8 @@ ungrouped_score_source(Node *node, void *arg)
 				List *pair = lfirst(lc);
 				Var	 *key  = linitial_node(Var, pair);
 
-				if (key->varno != var->varno || key->varattno <= 0)
+				if (key->varlevelsup || key->varno != var->varno ||
+					key->varattno <= 0)
 					continue;
 				target = get_tle_by_resno(outputs, key->varattno);
 				if (!target || target->resjunk)
@@ -2841,7 +2895,7 @@ ungrouped_score_source(Node *node, void *arg)
 				outer = lsecond(pair);
 			}
 			id = (Var *)group_input(sub, (Node *)target->expr);
-			if (IsA(id, Var) && id->varlevelsup == 0 &&
+			if (IsA(id, Var) &&
 				(!sub->groupingSets ||
 				 grouped_score_column(sub, id->varno, id->varattno)))
 				subinput.keys =
@@ -2854,7 +2908,7 @@ ungrouped_score_source(Node *node, void *arg)
 
 			if (cte && cte->cterecursive)
 			{
-				subinput.recursive = sub;
+				subinput.recursive = &subinput;
 				subinput.column	   = var->varattno;
 				subinput.seed	   = binding;
 			}
@@ -2882,7 +2936,7 @@ ungrouped_score_source(Node *node, void *arg)
 				{
 					if (!equal(binding->tableoid, arm.tableoid))
 						return true;
-					if (binding->relid != arm.relid &&
+					if (!binding->tableoid && binding->relid != arm.relid &&
 						(has_subclass(binding->relid) ||
 						 has_superclass(binding->relid) ||
 						 has_subclass(arm.relid) || has_superclass(arm.relid)))
@@ -2916,22 +2970,18 @@ ungrouped_score_source(Node *node, void *arg)
 	if (!input->computed)
 		binding->columns = list_make1(
 				list_make2_oid(rte->relid, var->varattno));
-	if (!rte->inh || !has_subclass(rte->relid))
-		return false;
-	foreach (lc, input->keys)
 	{
-		List *pair = lfirst(lc);
-		Var	 *id   = linitial_node(Var, pair);
+		Expr *key = projected_oid(input, var, TableOidAttributeNumber);
 
-		if (id->varno == var->varno && id->varattno == TableOidAttributeNumber)
+		if (key)
 		{
-			Expr *key = lsecond(pair);
-
 			if (binding->tableoid && !equal(binding->tableoid, key))
 				return true;
 			binding->tableoid = key;
 			return false;
 		}
+		if (!rte->inh || !has_subclass(rte->relid))
+			return false;
 	}
 	/* A partitioned parent has no local statistics. The scorer rejects
 	 * it with the partition-specific diagnostic when the OID is hidden. */
@@ -3419,9 +3469,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 		{
 			binding = group_score_binding(left, context->query_stack, grouped);
 
-			/* Leave row-level rankings visible for index paths through
-			 * pulled-up subqueries. A rank can only anchor on one key. */
-			if (ranked && list_length(binding.columns) > 1)
+			/* Different set arms need a proven physical source and a
+			 * first-key check for each contributing column. */
+			if (ranked && !binding.tableoid &&
+				list_length(binding.columns) > 1)
 				tp_report_cannot_bind_error();
 			if (ranked && !grouped && !binding.opaque)
 			{
@@ -3753,7 +3804,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		funcid = anchor_func;
 	}
 	/* A private function is no longer recognized as a score operator. */
-	if (context->query != NULL)
+	if (context->query != NULL && !anchored)
 		bind_empty_first_field(op, query, ranked);
 
 	node = (Node *)makeFuncExpr(
@@ -3763,7 +3814,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 			op->opcollid,
 			op->inputcollid,
 			COERCE_EXPLICIT_CALL);
-	if (anchored && ranked && binding.columns && !unbound && !shared)
+	if (anchored && ranked && list_length(binding.columns) == 1 && !unbound &&
+		!shared)
 		((FuncExpr *)node)->location = TP_RANKED_SCORE_LOCATION;
 	return node;
 }
@@ -3791,7 +3843,8 @@ reject_returning_field_mutator(Node *node, void *arg)
 		/* A run-time query checks its requested field at execution. */
 		if ((func->funcid == oids->anchor_score_func_oid ||
 			 func->funcid == oids->anchor_array_score_func_oid) &&
-			list_length(func->args) == 5)
+			list_length(func->args) == 5 &&
+			exprType(llast(func->args)) == RECORDOID)
 			func->args = list_truncate(func->args, 4);
 	}
 	return node;

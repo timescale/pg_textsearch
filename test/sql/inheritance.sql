@@ -482,12 +482,38 @@ WITH v AS MATERIALIZED (
 SELECT :ih_score AS lateral_score FROM v WHERE src='ih_child'::regclass
 \gset
 \echo Inline and lateral scores: :inline_rank :lateral_score
+WITH v AS MATERIALIZED (
+    SELECT z.* FROM ih_parent p
+    CROSS JOIN LATERAL (SELECT p.title, p.tableoid AS src) z
+)
+SELECT :ih_score AS alias_score FROM v WHERE src='ih_child'::regclass
+ORDER BY alias_score \gset
+\echo Lateral alias score: :alias_score
+-- A recursive pass-through must preserve the text and its source together.
+\set ih_seed 'SELECT title,tableoid,0 FROM ih_parent WHERE id=2'
+WITH RECURSIVE r(title,src,n) AS (
+    :ih_seed UNION ALL SELECT title,src,n+1 FROM r WHERE n=0
+)
+SELECT :ih_score AS recursive_score FROM r WHERE n=1 \gset
+\echo Recursive child score: :recursive_score
+WITH RECURSIVE r(title,src,n) AS (
+    :ih_seed UNION ALL SELECT title,'ih_parent'::regclass::oid,n+1
+    FROM r WHERE n=0
+)
+SELECT :ih_score FROM r WHERE n=1;
 -- Every arm must establish the same physical identity for the text.
 \set ih_src 'SELECT title, tableoid AS src FROM ih_parent'
 WITH v AS MATERIALIZED (:ih_src UNION ALL :ih_src)
 SELECT :ih_score AS arm_score, count(*) AS n FROM v
 WHERE src='ih_child'::regclass GROUP BY title,src ORDER BY arm_score \gset
 \echo Grouped child arms: :arm_score rows: :n
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS src FROM ONLY ih_parent
+    UNION ALL SELECT title,tableoid FROM ONLY ih_child
+)
+SELECT :ih_score AS fixed_arm FROM v WHERE src='ih_child'::regclass
+ORDER BY fixed_arm \gset
+\echo Fixed child arm: :fixed_arm
 WITH v AS MATERIALIZED (:ih_src UNION ALL
     SELECT title, 'ih_child'::regclass::oid FROM ih_parent)
 SELECT :ih_score FROM v;
@@ -500,6 +526,17 @@ WITH v AS MATERIALIZED (:ih_src)
 SELECT :ih_score AS missing_score FROM (VALUES (1)) a(k)
 LEFT JOIN v ON k=2 ORDER BY missing_score \gset
 \echo Missing joined row: :missing_score
+-- A missing source OID does not null out the supplied scalar text.
+WITH v AS MATERIALIZED (:ih_src)
+SELECT coalesce(title,'needle') <@> to_bm25query(
+    'needle','ih_child_idx') AS fallback_scalar
+FROM (VALUES (1)) a(k) LEFT JOIN v ON k=2 \gset
+WITH v AS MATERIALIZED (:ih_src)
+SELECT k, coalesce(title,'needle') <@> bm25_query(
+    'ih_child_idx',bm25_field(1,'needle')) AS fallback_rank
+FROM (VALUES (1),(2)) a(k) LEFT JOIN v ON k=1 AND title='other'
+ORDER BY fallback_rank,k LIMIT 1 \gset
+\echo Fallback text: :fallback_scalar winner: :k score: :fallback_rank
 -- An unrelated OID is not evidence of which table supplied the text.
 WITH v AS MATERIALIZED (SELECT title, 'ih_parent'::regclass::oid AS src
                         FROM ih_parent)
@@ -511,6 +548,17 @@ SELECT src, count(*) FROM v GROUP BY src, body HAVING body <@> $1 < 0;
 EXECUTE ih_later(to_bm25query('thread','ih_parent_idx'));
 DEALLOCATE ih_later;
 ALTER TABLE ih_parent ADD COLUMN note text DEFAULT 'needle';
+-- Both null-extended anchors and other set arms still need validation.
+PREPARE ih_missing(bm25query) AS
+WITH v AS MATERIALIZED (SELECT note,tableoid AS src FROM ih_parent)
+SELECT note <@> $1 FROM (VALUES (1)) a(k) LEFT JOIN v ON k=2;
+EXECUTE ih_missing(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+DEALLOCATE ih_missing;
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS src FROM ONLY ih_parent
+    UNION ALL SELECT note,tableoid FROM ONLY ih_child
+)
+SELECT :ih_score AS s FROM v ORDER BY s;
 PREPARE ih_note(bm25query) AS SELECT tableoid, count(*) FROM ih_parent
 GROUP BY tableoid, note HAVING note <@> $1 < 0;
 EXECUTE ih_note(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
