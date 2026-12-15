@@ -489,6 +489,12 @@ WITH v AS MATERIALIZED (
 SELECT :ih_score AS alias_score FROM v WHERE src='ih_child'::regclass
 ORDER BY alias_score \gset
 \echo Lateral alias score: :alias_score
+WITH v AS MATERIALIZED (
+    SELECT p.title, z.src FROM ih_parent p
+    CROSS JOIN LATERAL (SELECT p.tableoid AS src) z
+)
+SELECT :ih_score AS oid_score FROM v WHERE src='ih_child'::regclass \gset
+\echo Lateral source alone: :oid_score
 -- A recursive pass-through must preserve the text and its source together.
 \set ih_seed 'SELECT title,tableoid,0 FROM ih_parent WHERE id=2'
 WITH RECURSIVE r(title,src,n) AS (
@@ -501,6 +507,14 @@ WITH RECURSIVE r(title,src,n) AS (
     FROM r WHERE n=0
 )
 SELECT :ih_score FROM r WHERE n=1;
+-- Only the second copy of tableoid survives the recursive arm.
+WITH RECURSIVE r(title,spare,src,n) AS (
+    SELECT title,tableoid,tableoid,0 FROM ih_parent WHERE id=2
+    UNION ALL SELECT title,'ih_parent'::regclass::oid,src,n+1
+    FROM r WHERE n=0
+)
+SELECT :ih_score AS kept_score FROM r WHERE n=1 \gset
+\echo Preserved recursive source: :kept_score
 -- Every arm must establish the same physical identity for the text.
 \set ih_src 'SELECT title, tableoid AS src FROM ih_parent'
 WITH v AS MATERIALIZED (:ih_src UNION ALL :ih_src)
@@ -514,6 +528,21 @@ WITH v AS MATERIALIZED (
 SELECT :ih_score AS fixed_arm FROM v WHERE src='ih_child'::regclass
 ORDER BY fixed_arm \gset
 \echo Fixed child arm: :fixed_arm
+-- An earlier spare OID need not agree when src still proves both arms.
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS spare,tableoid AS src FROM ONLY ih_parent
+    UNION ALL SELECT title,'ih_parent'::regclass::oid,tableoid
+    FROM ONLY ih_child
+)
+SELECT :ih_score AS common_src FROM v WHERE src='ih_child'::regclass
+ORDER BY common_src \gset
+\echo Common source: :common_src
+WITH v AS MATERIALIZED (
+    SELECT title,tableoid AS spare,tableoid AS src FROM ih_parent
+    UNION ALL SELECT title,'ih_parent'::regclass::oid,tableoid FROM ih_parent
+    UNION ALL SELECT title,tableoid,'ih_parent'::regclass::oid FROM ih_parent
+)
+SELECT :ih_score FROM v;
 WITH v AS MATERIALIZED (:ih_src UNION ALL
     SELECT title, 'ih_child'::regclass::oid FROM ih_parent)
 SELECT :ih_score FROM v;
@@ -559,6 +588,23 @@ WITH v AS MATERIALIZED (
     UNION ALL SELECT note,tableoid FROM ONLY ih_child
 )
 SELECT :ih_score AS s FROM v ORDER BY s;
+-- A computed arm contributes no attnum. Validate the other arm against
+-- its own table, where title is column 3 rather than column 2.
+WITH v(title,src) AS MATERIALIZED (
+    SELECT lower(title),tableoid FROM ONLY ih_parent
+    UNION ALL SELECT title,tableoid FROM ONLY ih_child
+)
+SELECT :ih_score AS mixed_score FROM v WHERE src='ih_child'::regclass
+ORDER BY mixed_score \gset
+\echo Computed and bare arms: :mixed_score
+PREPARE ih_mixed(bm25query) AS
+WITH v(title,src) AS MATERIALIZED (
+    SELECT lower(title),tableoid FROM ONLY ih_child
+    UNION ALL SELECT note,tableoid FROM ONLY ih_parent
+)
+SELECT title <@> $1 FROM v;
+EXECUTE ih_mixed(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+DEALLOCATE ih_mixed;
 PREPARE ih_note(bm25query) AS SELECT tableoid, count(*) FROM ih_parent
 GROUP BY tableoid, note HAVING note <@> $1 < 0;
 EXECUTE ih_note(bm25_query('ih_parent_idx',bm25_field(1,'needle')));

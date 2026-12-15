@@ -2687,8 +2687,8 @@ grouped_score_column(Query *query, int varno, AttrNumber attno)
 typedef struct GroupBinding
 {
 	Oid	  relid;
-	List *columns;	/* (relation, attribute) pairs for bare set inputs */
-	Expr *tableoid; /* projected physical source, if proven */
+	List *columns;	 /* (relation, attribute) pairs for bare set inputs */
+	List *tableoids; /* outer keys proven to identify every input */
 	bool  sourceless;
 	bool  opaque;
 } GroupBinding;
@@ -2706,11 +2706,38 @@ typedef struct GroupSource
 	GroupBinding	   *seed;
 } GroupSource;
 
-/* Trace an OID column of the same scan to its outer projection. */
-static Expr *
-projected_oid(GroupSource *input, Var *var, AttrNumber attno)
+/* A LATERAL alias can project the OID even if the text stays outside.
+ * Do not trace an independently null-extended alias back to the scan. */
+static Var *
+projected_oid_var(Query *query, Var *id)
+{
+	while (!id->varlevelsup && id->varattno > 0 && !id->varnullingrels)
+	{
+		RangeTblEntry *rte = rt_fetch(id->varno, query->rtable);
+		TargetEntry	  *tle;
+		Var			  *source;
+
+		if (rte->rtekind != RTE_SUBQUERY || !rte->lateral ||
+			!query_preserves_score_rows(rte->subquery))
+			break;
+		tle = get_tle_by_resno(rte->subquery->targetList, id->varattno);
+		if (!tle || !IsA(tle->expr, Var))
+			break;
+		source = (Var *)tle->expr;
+		if (!source->varlevelsup)
+			break;
+		id = copyObject(source);
+		id->varlevelsup--;
+	}
+	return id;
+}
+
+/* Keep all copies until every set arm has proved the same projection. */
+static List *
+projected_oids(GroupSource *input, Var *var, AttrNumber attno)
 {
 	ListCell *lc;
+	List	 *keys = NIL;
 
 	foreach (lc, input->keys)
 	{
@@ -2719,9 +2746,9 @@ projected_oid(GroupSource *input, Var *var, AttrNumber attno)
 
 		if (id->varlevelsup == var->varlevelsup && id->varno == var->varno &&
 			id->varattno == attno)
-			return lsecond(pair);
+			keys = lappend(keys, lsecond(pair));
 	}
-	return NULL;
+	return keys;
 }
 
 /*
@@ -2822,24 +2849,24 @@ ungrouped_score_source(Node *node, void *arg)
 				var->varattno != input->column ||
 				!OidIsValid(input->seed->relid))
 				return true;
-			if (input->seed->tableoid)
+			*binding = *input->seed;
+			if (input->seed->tableoids)
 			{
-				bool preserved = false;
-
+				binding->tableoids = NIL;
 				foreach (lc, input->recursive->keys)
 				{
 					List *pair = lfirst(lc);
 					Var	 *id   = linitial_node(Var, pair);
+					Expr *key  = lsecond(pair);
 
-					if (equal(lsecond(pair), input->seed->tableoid) &&
-						equal(projected_oid(input, var, id->varattno),
-							  input->seed->tableoid))
-						preserved = true;
+					if (list_member(input->seed->tableoids, key) &&
+						list_member(
+								projected_oids(input, var, id->varattno), key))
+						binding->tableoids = lappend(binding->tableoids, key);
 				}
-				if (!preserved)
+				if (!binding->tableoids)
 					return true;
 			}
-			*binding = *input->seed;
 			if (input->computed)
 				binding->columns = NIL;
 			list_free(substack);
@@ -2900,7 +2927,9 @@ ungrouped_score_source(Node *node, void *arg)
 				 grouped_score_column(sub, id->varno, id->varattno)))
 				subinput.keys =
 						lappend(subinput.keys,
-								list_make2(copyObject(id), outer));
+								list_make2(
+										projected_oid_var(sub, copyObject(id)),
+										outer));
 		}
 		if (sub->setOperations)
 		{
@@ -2934,18 +2963,25 @@ ungrouped_score_source(Node *node, void *arg)
 					continue;
 				if (OidIsValid(binding->relid))
 				{
-					if (!equal(binding->tableoid, arm.tableoid))
-						return true;
-					if (!binding->tableoid && binding->relid != arm.relid &&
-						(has_subclass(binding->relid) ||
-						 has_superclass(binding->relid) ||
-						 has_subclass(arm.relid) || has_superclass(arm.relid)))
+					if (binding->tableoids || arm.tableoids)
+					{
+						binding->tableoids = list_intersection(
+								binding->tableoids, arm.tableoids);
+						if (!binding->tableoids)
+							return true;
+					}
+					else if (
+							binding->relid != arm.relid &&
+							(has_subclass(binding->relid) ||
+							 has_superclass(binding->relid) ||
+							 has_subclass(arm.relid) ||
+							 has_superclass(arm.relid)))
 						return true;
 				}
 				else
 				{
-					binding->relid	  = arm.relid;
-					binding->tableoid = arm.tableoid;
+					binding->relid	   = arm.relid;
+					binding->tableoids = arm.tableoids;
 				}
 				binding->columns = list_union(binding->columns, arm.columns);
 			}
@@ -2971,14 +3007,15 @@ ungrouped_score_source(Node *node, void *arg)
 		binding->columns = list_make1(
 				list_make2_oid(rte->relid, var->varattno));
 	{
-		Expr *key = projected_oid(input, var, TableOidAttributeNumber);
+		List *keys = projected_oids(input, var, TableOidAttributeNumber);
 
-		if (key)
+		if (keys)
 		{
-			if (binding->tableoid && !equal(binding->tableoid, key))
-				return true;
-			binding->tableoid = key;
-			return false;
+			binding->tableoids =
+					binding->tableoids
+							? list_intersection(binding->tableoids, keys)
+							: keys;
+			return !binding->tableoids;
 		}
 		if (!rte->inh || !has_subclass(rte->relid))
 			return false;
@@ -3010,7 +3047,9 @@ group_score_binding(Node *left, List *stack, bool grouped)
 			continue;
 		grouped_key = grouped_score_column(owner, key->varno, key->varattno);
 		if (grouped_key)
-			input.keys = lappend(input.keys, list_make2(key, grouped_key));
+			input.keys = lappend(
+					input.keys,
+					list_make2(projected_oid_var(owner, key), grouped_key));
 	}
 	if (ungrouped_score_source(left, &input) ||
 		(binding.sourceless && OidIsValid(binding.relid) &&
@@ -3467,11 +3506,14 @@ bind_partition_score_mutator(Node *node, void *arg)
 		}
 		if (!group_anchor && (projected || (grouped && !ranked)))
 		{
+			List *column;
+
 			binding = group_score_binding(left, context->query_stack, grouped);
+			column	= binding.columns ? linitial(binding.columns) : NIL;
 
 			/* Different set arms need a proven physical source and a
 			 * first-key check for each contributing column. */
-			if (ranked && !binding.tableoid &&
+			if (ranked && !binding.tableoids &&
 				list_length(binding.columns) > 1)
 				tp_report_cannot_bind_error();
 			if (ranked && !grouped && !binding.opaque)
@@ -3480,12 +3522,12 @@ bind_partition_score_mutator(Node *node, void *arg)
 				 * InvalidOid. Bind after pull-up, just as for a scan. */
 				ordering = true;
 				query	 = extract_tpquery_from_expr(node, context->oids);
-				if (query && binding.columns &&
+				if (query && column &&
 					OidIsValid(get_tpquery_index_oid(query)))
 					tp_validate_anchor(
 							get_tpquery_index_oid(query),
-							binding.relid,
-							lsecond_oid((List *)linitial(binding.columns)),
+							linitial_oid(column),
+							lsecond_oid(column),
 							tpquery_is_multifield(query),
 							true);
 				binding = (GroupBinding){0};
@@ -3495,9 +3537,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 			 * identity separate from the column used for anchor checks. */
 			if (OidIsValid(binding.relid))
 			{
-				ordering   = false;
-				table_expr = binding.tableoid;
-				if (!table_expr)
+				ordering = false;
+				if (binding.tableoids)
+					table_expr = linitial(binding.tableoids);
+				else
 					table_expr = (Expr *)makeConst(
 							OIDOID,
 							-1,
@@ -3507,11 +3550,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 							false,
 							true);
 				anchored = true;
-				if (binding.columns)
+				if (column)
 				{
-					anchor_relid = binding.relid;
-					anchor_attno = lsecond_oid(
-							(List *)linitial(binding.columns));
+					anchor_relid = linitial_oid(column);
+					anchor_attno = lsecond_oid(column);
 				}
 			}
 		}

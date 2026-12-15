@@ -405,9 +405,11 @@ The ranking contract:
   projection, both scalar and ordered scores use a fixed child or a
   projected `tableoid` from the same scan. A projection hiding the
   source of inherited rows cannot substitute the parent's statistics.
-  This also holds for lateral aliases and set operations where every
-  arm projects the same source key. A recursive pass-through must preserve
-  the source key alongside the text. An outer join's missing field has
+  This also holds for lateral aliases and set operations. Any output
+  position that carries the source OID in every arm is sufficient.
+  Each bare column is checked against its own relation, even when another
+  arm supplies computed text. A recursive pass-through must preserve the
+  source key alongside the text. An outer join's missing field has
   zero typed rank even when its source OID is NULL, but a non-NULL
   expression such as `coalesce(title, 'needle')` still supplies text.
   A data-modifying CTE exposes `RETURNING`, not its assignment list.
