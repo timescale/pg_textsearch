@@ -150,6 +150,8 @@ LIMIT 10;
 `bm25_field(position, query_text [, weight])` returns a typed `bm25field`;
 `bm25_query(index_name, clause, ...)` returns a typed `bm25query`. Positions
 are **one-based**, following index key order, not table column order.
+A BM25 index supports up to 32 keys on a standard PostgreSQL build, or
+25 with 4 KiB blocks because the field metadata must fit on one page.
 The index name is required and may be schema-qualified. Weight defaults to
 1.0; finite, nonnegative weights are accepted, including zero. A weight of a
 type whose cast to `double precision` is volatile, stable or not parallel

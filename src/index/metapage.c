@@ -233,7 +233,7 @@ tp_metapage_copy_from_page(Relation index, Page page)
 		 * GenericXLog replays only up to pd_lower, so a page whose used area
 		 * stops short of the struct has an unreliable tail.
 		 */
-		if (metap->field_count == 0 || metap->field_count > INDEX_MAX_KEYS)
+		if (metap->field_count == 0 || metap->field_count > TP_MAX_FIELDS)
 			ereport(ERROR,
 					(errcode(ERRCODE_INDEX_CORRUPTED),
 					 errmsg("corrupt pg_textsearch metapage for \"%s\": %s",
@@ -586,7 +586,7 @@ bm25_test_metapage_corruption(PG_FUNCTION_ARGS)
 	if (strcmp(case_name, "field_count_zero") == 0)
 		corrupt.field_count = 0;
 	else if (strcmp(case_name, "field_count_overflow") == 0)
-		corrupt.field_count = (uint16)INDEX_MAX_KEYS + 1;
+		corrupt.field_count = TP_MAX_FIELDS + 1;
 	else if (strcmp(case_name, "truncated_fields") == 0)
 		corrupt_pd_lower = SizeOfPageHeaderData + sizeof(TpIndexMetaPageData) -
 						   1;

@@ -102,11 +102,11 @@ tp_index_field_count(Relation index)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("bm25 indexes must define at least one key column")));
 
-	if (field_count > INDEX_MAX_KEYS)
+	if (field_count > TP_MAX_FIELDS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("bm25 indexes cannot use more than %d key columns",
-						INDEX_MAX_KEYS)));
+						TP_MAX_FIELDS)));
 
 	return field_count;
 }
@@ -167,13 +167,10 @@ tp_index_field_text_config(Relation index, AttrNumber index_attno)
 }
 
 void
-tp_index_load_fields(
-		Relation index, TpFieldDescriptor descriptors[INDEX_MAX_KEYS])
+tp_index_load_fields(Relation index, TpFieldDescriptor *descriptors)
 {
 	uint16 field_count = tp_index_field_count(index);
 	uint16 i;
-
-	memset(descriptors, 0, sizeof(*descriptors) * INDEX_MAX_KEYS);
 
 	for (i = 0; i < field_count; i++)
 	{

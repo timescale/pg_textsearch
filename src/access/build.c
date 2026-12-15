@@ -2005,7 +2005,7 @@ tp_insert(
 		ereport(ERROR,
 				(errcode(ERRCODE_INDEX_CORRUPTED),
 				 errmsg("bm25 index field count does not match metapage")));
-	memcpy(descriptors, metap->fields, sizeof(descriptors));
+	memcpy(descriptors, metap->fields, field_count * sizeof(*descriptors));
 	for (int i = 0; i < field_count; i++)
 		descriptors[i].text_config_oid =
 				tp_resolve_index_text_config(index, metap, i, false);

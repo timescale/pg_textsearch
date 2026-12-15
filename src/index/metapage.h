@@ -22,6 +22,14 @@ typedef struct TpTextConfigIdentity
 	NameData name;
 } TpTextConfigIdentity;
 
+/* The v9 prefix plus the v10 count and padding occupy 128 bytes.
+ * Small-block builds must fit all three per-key arrays on block zero. */
+#define TP_MAX_FIELDS                                                     \
+	Min(INDEX_MAX_KEYS,                                                   \
+		(int)((BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - 128) /           \
+			  (sizeof(TpTextConfigIdentity) + sizeof(TpFieldDescriptor) + \
+			   sizeof(TpFieldStats))))
+
 /*
  * Tapir Index Metapage Structure
  *
@@ -123,11 +131,11 @@ typedef struct TpIndexMetaPageData
 	uint32 capabilities;
 
 	/* Named v9 pages already store the first pair at this offset. */
-	TpTextConfigIdentity configs[INDEX_MAX_KEYS];
+	TpTextConfigIdentity configs[TP_MAX_FIELDS];
 	uint16				 field_count;
 	uint16				 _field_padding;
-	TpFieldDescriptor	 fields[INDEX_MAX_KEYS];
-	TpFieldStats		 field_stats[INDEX_MAX_KEYS];
+	TpFieldDescriptor	 fields[TP_MAX_FIELDS];
+	TpFieldStats		 field_stats[TP_MAX_FIELDS];
 } TpIndexMetaPageData;
 
 typedef TpIndexMetaPageData *TpIndexMetaPage;
@@ -204,24 +212,26 @@ StaticAssertDecl(
 StaticAssertDecl(
 		offsetof(TpIndexMetaPageData, fields) ==
 				TP_INDEX_METAPAGE_DATA_SIZE_V9 +
-						INDEX_MAX_KEYS * sizeof(TpTextConfigIdentity) +
+						TP_MAX_FIELDS * sizeof(TpTextConfigIdentity) +
 						2 * sizeof(uint16),
 		"v10 field descriptors no longer follow configuration names");
 
 StaticAssertDecl(
 		offsetof(TpIndexMetaPageData, field_stats) ==
 				offsetof(TpIndexMetaPageData, fields) +
-						INDEX_MAX_KEYS * sizeof(TpFieldDescriptor),
+						TP_MAX_FIELDS * sizeof(TpFieldDescriptor),
 		"v10 field statistics are not packed behind the descriptors");
 
 StaticAssertDecl(
 		sizeof(TpIndexMetaPageData) ==
 				offsetof(TpIndexMetaPageData, field_stats) +
-						INDEX_MAX_KEYS * sizeof(TpFieldStats),
+						TP_MAX_FIELDS * sizeof(TpFieldStats),
 		"v10 metapage gained unexpected trailing padding");
 
 StaticAssertDecl(
-		SizeOfPageHeaderData + sizeof(TpIndexMetaPageData) <= BLCKSZ,
+		TP_MAX_FIELDS > 0 &&
+				MAXALIGN(SizeOfPageHeaderData) + sizeof(TpIndexMetaPageData) <=
+						BLCKSZ,
 		"v10 metapage no longer fits in one block");
 
 /*
