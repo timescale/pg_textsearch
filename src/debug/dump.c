@@ -215,7 +215,11 @@ dump_index_has_dead_docs(Relation index_rel, TpSegmentGraphSnapshot *snapshot)
  * label the mode instead of implying a configured field.
  */
 static void
-dump_field_metadata(DumpOutput *out, TpIndexMetaPage metap, bool stats_stale)
+dump_field_metadata(
+		DumpOutput	   *out,
+		Relation		index,
+		TpIndexMetaPage metap,
+		bool			stats_stale)
 {
 	bool   legacy_dense;
 	uint16 i;
@@ -243,7 +247,8 @@ dump_field_metadata(DumpOutput *out, TpIndexMetaPage metap, bool stats_stale)
 		type_name	= format_type_be(metap->fields[i].input_type);
 		config_name = DatumGetCString(DirectFunctionCall1(
 				regconfigout,
-				ObjectIdGetDatum(metap->fields[i].text_config_oid)));
+				ObjectIdGetDatum(
+						tp_resolve_index_text_config(index, metap, i, true))));
 
 		if (stats->populated_docs > 0)
 			avg_tokens = (double)stats->total_tokens /
@@ -322,6 +327,18 @@ tp_summarize_index_to_output(const char *index_name, DumpOutput *out)
 	}
 	snapshot = tp_segment_graph_snapshot_create(index_rel);
 	metap	 = &snapshot->metapage;
+	if (metap->configs[0].name.data[0] != '\0')
+		dump_printf(
+				out,
+				"text_config: %.*s.%.*s (oid %u)\n",
+				NAMEDATALEN,
+				NameStr(metap->configs[0].schema),
+				NAMEDATALEN,
+				NameStr(metap->configs[0].name),
+				metap->text_config_oid);
+	else
+		dump_printf(
+				out, "text_config: legacy (oid %u)\n", metap->text_config_oid);
 	/*
 	 * Corpus statistics.
 	 *
@@ -382,7 +399,10 @@ tp_summarize_index_to_output(const char *index_name, DumpOutput *out)
 	/* Field metadata */
 	dump_printf(out, "\n");
 	dump_field_metadata(
-			out, metap, dump_index_has_dead_docs(index_rel, snapshot));
+			out,
+			index_rel,
+			metap,
+			dump_index_has_dead_docs(index_rel, snapshot));
 
 	/* Memory usage */
 	if (index_state->dsa)
@@ -690,7 +710,10 @@ tp_dump_index_to_output(const char *index_name, DumpOutput *out)
 
 	/* Field metadata */
 	dump_field_metadata(
-			out, metap, dump_index_has_dead_docs(index_rel, snapshot));
+			out,
+			index_rel,
+			metap,
+			dump_index_has_dead_docs(index_rel, snapshot));
 
 	/* Memtable contents */
 	dump_memtable(out, index_state, index_rel);

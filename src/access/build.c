@@ -41,6 +41,7 @@
 #include "index/freepage.h"
 #include "index/metapage.h"
 #include "index/registry.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/chain_source.h"
 #include "memtable/log.h"
@@ -1091,29 +1092,31 @@ tp_build_extract_options(
  * Helper: Initialize metapage for new index
  */
 static void
-tp_build_init_metapage(Relation index, double k1, double b)
+tp_build_init_metapage(Relation index, ForkNumber forknum, double k1, double b)
 {
 	Buffer			  metabuf;
 	GenericXLogState *state;
-	Page			  metapage;
+	Page			  metapage = palloc(BLCKSZ);
 	TpIndexMetaPage	  metap;
 
-	/* Initialize metapage */
-	metabuf = ReadBuffer(index, P_NEW);
-	Assert(BufferGetBlockNumber(metabuf) == TP_METAPAGE_BLKNO);
-	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
-
-	state = GenericXLogStart(index);
-	metapage =
-			GenericXLogRegisterBuffer(state, metabuf, GENERIC_XLOG_FULL_IMAGE);
-
+	/* Resolve every key's catalog identity before locking the buffer. */
 	tp_init_metapage(index, metapage);
 	metap	  = (TpIndexMetaPage)PageGetContents(metapage);
 	metap->k1 = k1;
 	metap->b  = b;
 
+	metabuf = ReadBufferExtended(index, forknum, P_NEW, RBM_NORMAL, NULL);
+	Assert(BufferGetBlockNumber(metabuf) == TP_METAPAGE_BLKNO);
+	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
+
+	state = GenericXLogStart(index);
+	memcpy(GenericXLogRegisterBuffer(state, metabuf, GENERIC_XLOG_FULL_IMAGE),
+		   metapage,
+		   BLCKSZ);
+
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(metabuf);
+	pfree(metapage);
 }
 
 /*
@@ -1708,7 +1711,7 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 			   index->rd_id, heap->rd_id, index_create_subid);
 
 	/* Initialize metapage */
-	tp_build_init_metapage(index, k1, b);
+	tp_build_init_metapage(index, MAIN_FORKNUM, k1, b);
 
 	/*
 	 * Check if parallel build is possible and beneficial.
@@ -1946,40 +1949,15 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 void
 tp_buildempty(Relation index)
 {
-	Buffer			metabuf;
-	Page			metapage;
-	TpIndexMetaPage metap;
-	char		   *text_config_name = NULL;
-	double			k1;
-	double			b;
+	char  *text_config_name = NULL;
+	double k1;
+	double b;
 
 	tp_build_extract_options(index, &text_config_name, &k1, &b);
 	if (text_config_name != NULL)
 		pfree(text_config_name);
 
-	/* Create and initialize the metapage */
-	metabuf = ReadBufferExtended(index, INIT_FORKNUM, P_NEW, RBM_NORMAL, NULL);
-	Assert(BufferGetBlockNumber(metabuf) == TP_METAPAGE_BLKNO);
-	LockBuffer(metabuf, BUFFER_LOCK_EXCLUSIVE);
-
-	{
-		GenericXLogState *state;
-
-		state	 = GenericXLogStart(index);
-		metapage = GenericXLogRegisterBuffer(
-				state, metabuf, GENERIC_XLOG_FULL_IMAGE);
-
-		tp_init_metapage(index, metapage);
-
-		/* Set additional parameters after init */
-		metap	  = (TpIndexMetaPage)PageGetContents(metapage);
-		metap->k1 = k1;
-		metap->b  = b;
-
-		GenericXLogFinish(state);
-	}
-
-	UnlockReleaseBuffer(metabuf);
+	tp_build_init_metapage(index, INIT_FORKNUM, k1, b);
 }
 
 /*
@@ -2028,6 +2006,9 @@ tp_insert(
 				(errcode(ERRCODE_INDEX_CORRUPTED),
 				 errmsg("bm25 index field count does not match metapage")));
 	memcpy(descriptors, metap->fields, sizeof(descriptors));
+	for (int i = 0; i < field_count; i++)
+		descriptors[i].text_config_oid =
+				tp_resolve_index_text_config(index, metap, i, false);
 	pfree(metap);
 
 	/* Preserve the legacy single-field NULL behavior and record format. */

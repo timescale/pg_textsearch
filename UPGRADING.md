@@ -273,3 +273,52 @@ earlier releases receive, while typed values use a v3 layout they reject.
 A binary value names its index by OID, which is meaningful only in the
 database that produced it, so binary transfer is not a general downgrade
 path either.
+
+### v1.7.0: text search configuration OIDs after `pg_upgrade`
+
+Indexes built with v1.7.0 or later retain the schema-qualified name of each
+key's text search configuration. After `pg_upgrade`, they resolve that name
+instead of trusting a built-in OID that PostgreSQL may have reassigned.
+These indexes do not need REINDEX solely because PostgreSQL was upgraded.
+
+Indexes built before v1.7.0 must be REINDEXed after `pg_upgrade` and before
+allowing writes, except indexes using the built-in `simple` configuration.
+Until rebuilt, queries and inserts fail with a REINDEX hint rather than
+silently using a different configuration. VACUUM also fails if it needs to
+rebuild a pre-V5 segment in an affected index.
+
+Find older indexes with:
+
+```sql
+SELECT bm25_summarize_index('public.docs_bm25');
+```
+
+The output includes `text_config: legacy (oid N)` for an index built before
+v1.7.0. Rebuilding every BM25 index that existed before the extension upgrade
+is also safe.
+
+For custom configurations, use a schema-qualified `text_config`. During
+`pg_upgrade`, PostgreSQL restores `CREATE INDEX` with an empty `search_path`,
+so an unqualified custom configuration name cannot be resolved. If a custom
+configuration or its schema was renamed, update the reloption and REINDEX
+before `pg_upgrade`. After the database upgrade, indexes with a saved
+configuration name resolve by that name until they are next rebuilt.
+
+Renaming a built-in configuration can make an index fail even on the same
+cluster: built-in configurations are resolved by their saved name, not their
+OID. Update the index's `text_config` reloption to the new qualified name and
+REINDEX it after the rename.
+
+The reader also preserves the saved identity on single-key v9 pages
+written by development builds. Promoting an unnamed page to v10 does not
+recover its original name. Recreate an index to change an opclass-level
+configuration name; changing the index-level default cannot override it.
+The v10/V6 replica and rollback restrictions above still apply.
+
+REINDEX to avoid the remaining identity edge cases: recreating a configuration
+under the same name rebinds a named index; changing or resetting
+`text_config` does not update an existing index; an older index whose
+reloption was changed without REINDEX may still match the remapped OID;
+PostgreSQL major versions may change stemming behavior; and OID wraparound
+could make a stale custom OID appear valid again. A legacy built-in index
+whose `text_config` was changed or reset now fails until it is rebuilt.

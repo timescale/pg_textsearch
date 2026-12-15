@@ -27,6 +27,7 @@
 #include "access/boolean.h"
 #include "constants.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "planner/cost.h"
 #include "planner/hooks.h"
 #include "types/query.h"
@@ -72,17 +73,22 @@ tp_boolean_get_constant_query(IndexPath *path, TSQuery *query)
  * rejected at execution time instead of falling back to a seq scan.
  */
 static bool
-tp_boolean_field_config_matches(IndexPath *path, TpIndexMetaPage metap)
+tp_boolean_field_config_matches(
+		IndexPath *path, Relation index, TpIndexMetaPage metap)
 {
 	ListCell *lc;
+	Oid		  current = getTSCurrentConfig(true);
+
+	if (!OidIsValid(current))
+		return false;
 
 	foreach (lc, path->indexclauses)
 	{
 		int indexcol = lfirst_node(IndexClause, lc)->indexcol;
 
 		if (indexcol < 0 || indexcol >= (int)metap->field_count ||
-			metap->fields[indexcol].text_config_oid !=
-					getTSCurrentConfig(true))
+			tp_resolve_index_text_config(index, metap, indexcol, true) !=
+					current)
 			return false;
 	}
 
@@ -94,7 +100,7 @@ tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
 {
 	Relation		index_rel = index_open(indexoid, AccessShareLock);
 	TpIndexMetaPage metap	  = tp_get_metapage(index_rel);
-	bool			matches	  = tp_boolean_field_config_matches(path, metap);
+	bool matches = tp_boolean_field_config_matches(path, index_rel, metap);
 
 	pfree(metap);
 	index_close(index_rel, AccessShareLock);
@@ -402,10 +408,10 @@ tp_costestimate(
 		{
 			metap = tp_get_metapage(index_rel);
 			if (has_boolean &&
-				(!tp_boolean_field_config_matches(path, metap) ||
+				(!tp_boolean_field_config_matches(path, index_rel, metap) ||
 				 (has_orderby &&
 				  !tp_boolean_ranked_path_is_complete(
-						  path, boolean_query, metap->text_config_oid))))
+						  path, boolean_query, getTSCurrentConfig(true)))))
 			{
 				pfree(metap);
 				index_close(index_rel, AccessShareLock);

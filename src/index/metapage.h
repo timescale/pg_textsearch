@@ -16,6 +16,12 @@
 #include "constants.h"
 #include "index/fields.h"
 
+typedef struct TpTextConfigIdentity
+{
+	NameData schema;
+	NameData name;
+} TpTextConfigIdentity;
+
 /*
  * Tapir Index Metapage Structure
  *
@@ -116,10 +122,12 @@ typedef struct TpIndexMetaPageData
 	 */
 	uint32 capabilities;
 
-	uint16			  field_count;
-	uint16			  _field_padding;
-	TpFieldDescriptor fields[INDEX_MAX_KEYS];
-	TpFieldStats	  field_stats[INDEX_MAX_KEYS];
+	/* Named v9 pages already store the first pair at this offset. */
+	TpTextConfigIdentity configs[INDEX_MAX_KEYS];
+	uint16				 field_count;
+	uint16				 _field_padding;
+	TpFieldDescriptor	 fields[INDEX_MAX_KEYS];
+	TpFieldStats		 field_stats[INDEX_MAX_KEYS];
 } TpIndexMetaPageData;
 
 typedef TpIndexMetaPageData *TpIndexMetaPage;
@@ -170,8 +178,9 @@ StaticAssertDecl(
 		"v8 metapage prefix layout changed - "
 		"backward-compat is broken");
 
-#define TP_INDEX_METAPAGE_DATA_SIZE_V9 \
-	offsetof(TpIndexMetaPageData, field_count)
+#define TP_INDEX_METAPAGE_DATA_SIZE_V9 offsetof(TpIndexMetaPageData, configs)
+#define TP_INDEX_METAPAGE_DATA_SIZE_V9_NAMED \
+	(TP_INDEX_METAPAGE_DATA_SIZE_V9 + sizeof(TpTextConfigIdentity))
 
 StaticAssertDecl(
 		TP_INDEX_METAPAGE_DATA_SIZE_V9 == 124,
@@ -179,8 +188,8 @@ StaticAssertDecl(
 		"backward-compat is broken");
 
 /*
- * v10 appends the field descriptor and statistics arrays after the v9
- * prefix.  A v10 reader locates both by struct offset, and
+ * v10 extends the v9 name pair to one per key and appends the descriptor
+ * and statistics arrays. A v10 reader locates both by struct offset, and
  * tp_get_metapage() rejects a page whose pd_lower does not cover the
  * whole struct, so any drift in this tail silently reinterprets
  * on-disk field metadata.  Pin the tail relative to the v9 prefix
@@ -188,9 +197,16 @@ StaticAssertDecl(
  * inside one block.
  */
 StaticAssertDecl(
+		offsetof(TpTextConfigIdentity, name) == NAMEDATALEN &&
+				sizeof(TpTextConfigIdentity) == 2 * NAMEDATALEN,
+		"v9 configuration identity layout changed");
+
+StaticAssertDecl(
 		offsetof(TpIndexMetaPageData, fields) ==
-				TP_INDEX_METAPAGE_DATA_SIZE_V9 + 2 * sizeof(uint16),
-		"v10 field descriptors no longer follow the v9 prefix");
+				TP_INDEX_METAPAGE_DATA_SIZE_V9 +
+						INDEX_MAX_KEYS * sizeof(TpTextConfigIdentity) +
+						2 * sizeof(uint16),
+		"v10 field descriptors no longer follow configuration names");
 
 StaticAssertDecl(
 		offsetof(TpIndexMetaPageData, field_stats) ==

@@ -26,6 +26,20 @@
 #include "index/resolve.h"
 #include "segment/segment.h"
 
+static Size
+tp_legacy_config_size(Page page)
+{
+	/* Only the named v9 variant logged a complete schema/name pair.
+	 * Never promote unlogged bytes from the free-space hole. */
+	TpIndexMetaPage metap = (TpIndexMetaPage)PageGetContents(page);
+
+	if (metap->version == TP_METAPAGE_VERSION_V9 &&
+		((PageHeader)page)->pd_lower >=
+				SizeOfPageHeaderData + TP_INDEX_METAPAGE_DATA_SIZE_V9_NAMED)
+		return TP_INDEX_METAPAGE_DATA_SIZE_V9_NAMED;
+	return TP_INDEX_METAPAGE_DATA_SIZE_V9;
+}
+
 static void
 tp_metapage_init_legacy_dense(Relation index, TpIndexMetaPage metap)
 {
@@ -92,6 +106,11 @@ tp_init_metapage(Relation index, Page page)
 	metap->capabilities		   = TP_METAPAGE_ALL_DOCUMENTS_INDEXED;
 	field_count				   = tp_index_field_count(index);
 	tp_index_load_fields(index, metap->fields);
+	for (i = 0; i < field_count; i++)
+		tp_text_config_qualified_name(
+				metap->fields[i].text_config_oid,
+				&metap->configs[i].schema,
+				&metap->configs[i].name);
 	metap->field_count	   = field_count;
 	metap->_field_padding  = 0;
 	metap->text_config_oid = metap->fields[0].text_config_oid;
@@ -235,7 +254,7 @@ tp_metapage_copy_from_page(Relation index, Page page)
 	}
 	else if (metap->version == TP_METAPAGE_VERSION_V9)
 	{
-		memcpy(result, metap, TP_INDEX_METAPAGE_DATA_SIZE_V9);
+		memcpy(result, metap, tp_legacy_config_size(page));
 		tp_metapage_init_legacy_dense(index, result);
 	}
 	else if (metap->version == TP_METAPAGE_VERSION_V8)
@@ -398,6 +417,11 @@ tp_metapage_upgrade_to_current(Relation index, Page page)
 	if (metap->version < TP_METAPAGE_VERSION_V9)
 		metap->capabilities = 0;
 
+	{
+		Size prefix = tp_legacy_config_size(page);
+
+		memset((char *)metap + prefix, 0, sizeof(*metap) - prefix);
+	}
 	tp_metapage_init_legacy_dense(index, metap);
 
 	metap->version = TP_METAPAGE_VERSION;

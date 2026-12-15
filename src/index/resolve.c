@@ -11,6 +11,7 @@
 #include <access/htup_details.h>
 #include <access/sysattr.h>
 #include <access/table.h>
+#include <access/transam.h>
 #include <catalog/index.h>
 #include <catalog/namespace.h>
 #include <catalog/objectaddress.h>
@@ -18,9 +19,11 @@
 #include <catalog/pg_index.h>
 #include <catalog/pg_inherits.h>
 #include <catalog/pg_namespace.h>
+#include <catalog/pg_ts_config.h>
 #include <commands/defrem.h>
 #include <miscadmin.h>
 #include <nodes/bitmapset.h>
+#include <nodes/miscnodes.h>
 #include <optimizer/optimizer.h>
 #include <rewrite/rewriteManip.h>
 #include <storage/bufmgr.h>
@@ -32,6 +35,7 @@
 #include <utils/rel.h>
 #include <utils/syscache.h>
 
+#include "access/am.h"
 #include "index/metapage.h"
 #include "index/resolve.h"
 
@@ -510,8 +514,13 @@ tp_indexes_match_by_attribute(Oid scan_index_oid, Oid query_index_oid)
 		TpIndexMetaPage sm = tp_get_metapage(scan_index);
 
 		for (int i = 0; result && i < key_count; i++)
-			result = qm->fields[i].text_config_oid ==
-					 sm->fields[i].text_config_oid;
+		{
+			Oid config = tp_resolve_index_text_config(leaf, qm, i, true);
+
+			result = OidIsValid(config) &&
+					 config == tp_resolve_index_text_config(
+									   scan_index, sm, i, true);
+		}
 		result = result && qm->k1 == sm->k1 && qm->b == sm->b;
 		pfree(qm);
 		pfree(sm);
@@ -790,4 +799,217 @@ tp_validate_query_index(Oid query_index_oid, Relation indexRelation)
 					 query_index_oid,
 					 RelationGetRelationName(indexRelation),
 					 scan_index_oid)));
+}
+
+void
+tp_text_config_qualified_name(Oid config_oid, NameData *schema, NameData *name)
+{
+	HeapTuple		  tuple;
+	Form_pg_ts_config config;
+	char			 *schema_name;
+
+	tuple = SearchSysCache1(TSCONFIGOID, ObjectIdGetDatum(config_oid));
+	if (!HeapTupleIsValid(tuple))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("cache lookup failed for text search configuration %u",
+						config_oid)));
+
+	config		= (Form_pg_ts_config)GETSTRUCT(tuple);
+	schema_name = get_namespace_name(config->cfgnamespace);
+	if (schema_name == NULL)
+	{
+		ReleaseSysCache(tuple);
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_SCHEMA),
+				 errmsg("schema for text search configuration %u does not "
+						"exist",
+						config_oid)));
+	}
+
+	memset(schema, 0, sizeof(*schema));
+	memset(name, 0, sizeof(*name));
+	namestrcpy(schema, schema_name);
+	*name = config->cfgname;
+	pfree(schema_name);
+	ReleaseSysCache(tuple);
+}
+
+static bool
+tp_text_config_names_valid(const TpTextConfigIdentity *identity)
+{
+	return memchr(identity->schema.data, '\0', NAMEDATALEN) != NULL &&
+		   memchr(identity->name.data, '\0', NAMEDATALEN) != NULL;
+}
+
+static bool
+tp_legacy_text_config_matches(const char *reloption, Form_pg_ts_config config)
+{
+	ErrorSaveContext escontext = {.type = T_ErrorSaveContext};
+	List			*names;
+	char			*schema_name = NULL;
+	bool			 matches	 = false;
+
+	names = stringToQualifiedNameList(reloption, (Node *)&escontext);
+	if (SOFT_ERROR_OCCURRED(&escontext) || names == NIL ||
+		list_length(names) > 2)
+		goto done;
+
+	if (strcmp(strVal(llast(names)), NameStr(config->cfgname)) != 0)
+		goto done;
+
+	if (list_length(names) == 2)
+	{
+		schema_name = get_namespace_name(config->cfgnamespace);
+		matches		= schema_name != NULL &&
+				  strcmp(strVal(linitial(names)), schema_name) == 0;
+	}
+	else
+		matches = true;
+
+done:
+	if (schema_name != NULL)
+		pfree(schema_name);
+	if (names != NIL)
+		list_free_deep(names);
+	return matches;
+}
+
+static void
+tp_missing_index_text_config(
+		Relation					index,
+		const TpTextConfigIdentity *identity,
+		TpFieldId					field_id)
+{
+	char *index_name = tp_get_qualified_index_name(index);
+
+	if (identity->name.data[0] != '\0' && tp_text_config_names_valid(identity))
+	{
+		TpOpclassOptions *options =
+				index->rd_opcoptions == NULL
+						? NULL
+						: (TpOpclassOptions *)index->rd_opcoptions[field_id];
+
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("text search configuration \"%s.%s\" used by index "
+						"\"%s\" does not exist",
+						NameStr(identity->schema),
+						NameStr(identity->name),
+						RelationGetRelationName(index)),
+				 options && options->text_config_offset > 0
+						 ? errhint("Recreate index %s with an existing "
+								   "text_config "
+								   "for key %u.",
+								   index_name,
+								   field_id + 1)
+						 : errhint("REINDEX INDEX %s. If the configuration "
+								   "was "
+								   "renamed or dropped, first point "
+								   "text_config at an "
+								   "existing configuration: ALTER INDEX %s "
+								   "SET "
+								   "(text_config = "
+								   "'<schema>.<configuration>').",
+								   index_name,
+								   index_name)));
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_UNDEFINED_OBJECT),
+			 errmsg("index \"%s\" was built with a text search "
+					"configuration that no longer matches its text_config "
+					"setting",
+					RelationGetRelationName(index)),
+			 errdetail(
+					 "Indexes built before pg_textsearch 1.7.0 must be "
+					 "rebuilt after pg_upgrade."),
+			 errhint("REINDEX INDEX %s", index_name)));
+}
+
+Oid
+tp_resolve_index_text_config(
+		Relation		index,
+		TpIndexMetaPage metap,
+		TpFieldId		field_id,
+		bool			missing_ok)
+{
+	TpTextConfigIdentity *identity;
+	Oid					  saved;
+	HeapTuple			  tuple;
+	Form_pg_ts_config	  config;
+	Oid					  config_oid = InvalidOid;
+	bool				  named;
+	bool				  matches;
+	char				 *reloption = NULL;
+
+	if (field_id >= metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("bm25 index field count does not match metapage")));
+	identity = &metap->configs[field_id];
+	saved	 = metap->fields[field_id].text_config_oid;
+	named	 = identity->name.data[0] != '\0';
+
+	/*
+	 * Custom OIDs are stable within a cluster. Built-in OIDs are not stable
+	 * across pg_upgrade, so named indexes resolve those by their saved name.
+	 */
+	if (saved >= FirstNormalObjectId)
+	{
+		tuple = SearchSysCache1(TSCONFIGOID, ObjectIdGetDatum(saved));
+		if (HeapTupleIsValid(tuple))
+		{
+			ReleaseSysCache(tuple);
+			return saved;
+		}
+	}
+
+	if (named && tp_text_config_names_valid(identity))
+	{
+		Oid namespace_oid = get_namespace_oid(NameStr(identity->schema), true);
+
+		if (OidIsValid(namespace_oid))
+		{
+			tuple = SearchSysCache2(
+					TSCONFIGNAMENSP,
+					NameGetDatum(&identity->name),
+					ObjectIdGetDatum(namespace_oid));
+			if (HeapTupleIsValid(tuple))
+			{
+				config_oid = ((Form_pg_ts_config)GETSTRUCT(tuple))->oid;
+				ReleaseSysCache(tuple);
+				return config_oid;
+			}
+		}
+	}
+	else if (!named && saved < FirstNormalObjectId && metap->field_count == 1)
+	{
+		TpOptions *options = (TpOptions *)index->rd_options;
+
+		if (options != NULL && options->text_config_offset > 0)
+			reloption = pstrdup((char *)options + options->text_config_offset);
+
+		tuple = SearchSysCache1(TSCONFIGOID, ObjectIdGetDatum(saved));
+		if (HeapTupleIsValid(tuple))
+		{
+			config	= (Form_pg_ts_config)GETSTRUCT(tuple);
+			matches = reloption != NULL &&
+					  tp_legacy_text_config_matches(reloption, config);
+			ReleaseSysCache(tuple);
+		}
+		else
+			matches = false;
+
+		if (reloption != NULL)
+			pfree(reloption);
+		if (matches)
+			return saved;
+	}
+
+	if (missing_ok)
+		return InvalidOid;
+
+	tp_missing_index_text_config(index, identity, field_id);
+	pg_unreachable();
 }

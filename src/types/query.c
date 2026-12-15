@@ -1864,6 +1864,7 @@ tp_standalone_prepare_cache(
 		MemoryContext	   parent_context,
 		Oid				   index_oid,
 		TpFieldId		   field_id,
+		Relation		   index_rel,
 		TpScoringSnapshot *snapshot,
 		TpIndexMetaPage	  *metap_out,
 		Oid				  *text_config_oid,
@@ -1886,9 +1887,10 @@ tp_standalone_prepare_cache(
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("bm25query field position out of range for index")));
-	*text_config_oid = metap->fields[field_id].text_config_oid;
-	*total_docs		 = snapshot->total_docs;
-	*avg_doc_len	 = snapshot->field_avg_doc_lens[field_id];
+	*text_config_oid =
+			tp_resolve_index_text_config(index_rel, metap, field_id, false);
+	*total_docs	 = snapshot->total_docs;
+	*avg_doc_len = snapshot->field_avg_doc_lens[field_id];
 
 	cache = *slot;
 	if (!cache_is_valid(cache, index_oid, snapshot->serial) ||
@@ -2192,6 +2194,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				fcinfo->flinfo->fn_mcxt,
 				index_oid,
 				score_field_id,
+				index_rel,
 				scoring,
 				&metap,
 				&text_config_oid,

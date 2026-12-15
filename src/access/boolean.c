@@ -16,6 +16,7 @@
 
 #include "access/am.h"
 #include "access/boolean.h"
+#include "index/resolve.h"
 #include "memtable/chain_source.h"
 #include "memtable/chain_walker.h"
 #include "memtable/page.h"
@@ -181,7 +182,7 @@ tp_boolean_check_config(
 						field_id,
 						metap->field_count)));
 
-	field_config = metap->fields[field_id].text_config_oid;
+	field_config = tp_resolve_index_text_config(index, metap, field_id, false);
 
 	if (field_config != current_config)
 	{

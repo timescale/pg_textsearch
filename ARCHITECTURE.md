@@ -177,7 +177,12 @@ support function, which the install script registers inside
 `ALTER OPERATOR FAMILY ... ADD FUNCTION 10`. Field descriptors are written
 into the v10 metapage when the index is built. `ALTER INDEX ... SET
 (text_config = ...)` does not rewrite them, so changing a key's analyzer means
-rebuilding the index.
+rebuilding the index. Each key also retains its configuration's schema and
+name. Built-in OIDs can change across `pg_upgrade`, so scans and inserts
+resolve the saved names. A still-valid custom OID survives a rename. The
+first name pair occupies the same bytes as on named v9 pages; older v9
+pages lack the pair and retain the legacy checks described in
+[UPGRADING.md](UPGRADING.md).
 
 One heap row is one CTID and one document, regardless of how many keys it
 populates. A row whose indexed keys are all NULL, empty, or stopword-only

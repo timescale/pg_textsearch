@@ -241,7 +241,7 @@ tp_bind_multifield_filter(TpScanOpaque so)
  */
 static void
 tp_build_multifield_scoring_query(
-		TpScanOpaque so, TpQuery *query, TpIndexMetaPage metap, Oid index_oid)
+		TpScanOpaque so, TpQuery *query, TpIndexMetaPage metap, Relation index)
 {
 	TpScoringQuery *ranking = &so->multifield_query.ranking;
 	uint16			clause_count;
@@ -254,7 +254,7 @@ tp_build_multifield_scoring_query(
 	query_text	 = get_tpquery_text(query);
 	oldcontext	 = MemoryContextSwitchTo(so->multifield_context);
 
-	ranking->index_oid	  = index_oid;
+	ranking->index_oid	  = RelationGetRelid(index);
 	ranking->clauses	  = palloc0_array(TpScoringClause, clause_count);
 	ranking->clause_count = clause_count;
 
@@ -276,7 +276,8 @@ tp_build_multifield_scoring_query(
 		(void)tpquery_analyze_clause(
 				query_text,
 				clause,
-				metap->fields[clause.field_id].text_config_oid,
+				tp_resolve_index_text_config(
+						index, metap, clause.field_id, false),
 				&scoring_clause->terms,
 				&scoring_clause->query_frequencies,
 				&scoring_clause->term_count);
@@ -471,10 +472,7 @@ tp_rescan_process_orderby(
 				{
 					tp_check_ranked_field_privileges(scan, query);
 					tp_build_multifield_scoring_query(
-							so,
-							query,
-							metap,
-							RelationGetRelid(scan->indexRelation));
+							so, query, metap, scan->indexRelation);
 				}
 			}
 

@@ -231,7 +231,8 @@ bm25_test_metapage_fields(PG_FUNCTION_ARGS)
 		input_type_name	 = format_type_be(metap->fields[i].input_type);
 		text_config_name = DatumGetCString(DirectFunctionCall1(
 				regconfigout,
-				ObjectIdGetDatum(metap->fields[i].text_config_oid)));
+				ObjectIdGetDatum(tp_resolve_index_text_config(
+						index_rel, metap, i, false))));
 
 		values[0] = Int32GetDatum((int32)metap->version);
 		values[1] = Int32GetDatum((int32)metap->field_count);
