@@ -1557,6 +1557,7 @@ typedef struct PartitionScoreContext
  * locations and equal() ignores them.
  */
 #define TP_RANKED_SCORE_LOCATION (-0x7b25)
+#define TP_WINDOW_SCORE_LOCATION (-0x7b26)
 
 /*
  * A fixed leaf can be bound after planning without changing index pathkeys.
@@ -2714,8 +2715,32 @@ ungrouped_score_source(Node *node, void *arg)
 			TargetEntry *tle =
 					get_tle_by_resno(sub->targetList, var->varattno);
 
-			found = tle != NULL &&
-					ungrouped_score_source((Node *)tle->expr, substack);
+			/* A set operation's output Var identifies only its first arm.
+			 * It cannot prove a common physical source for the group. */
+			found = sub->setOperations != NULL ||
+					(tle &&
+					 ungrouped_score_source((Node *)tle->expr, substack));
+			if (found && !sub->setOperations && tle && IsA(tle->expr, Var))
+			{
+				Var		 *source = (Var *)tle->expr;
+				ListCell *lc;
+
+				/* The outer GROUP BY may name this input's projected OID. */
+				foreach (lc, sub->targetList)
+				{
+					TargetEntry *target = lfirst_node(TargetEntry, lc);
+					Var			*id		= (Var *)target->expr;
+
+					if (!target->resjunk && IsA(id, Var) &&
+						id->varno == source->varno && id->varlevelsup == 0 &&
+						id->varattno == TableOidAttributeNumber &&
+						grouped_score_column(query, var->varno, target->resno))
+					{
+						found = false;
+						break;
+					}
+				}
+			}
 		}
 		list_free(substack);
 		return found;
@@ -2955,16 +2980,33 @@ separate_window_scores(Query *query, PartitionScoreContext *context)
 			SortGroupClause *sgc = lfirst_node(SortGroupClause, key);
 			TargetEntry *tle = get_sortgroupclause_tle(sgc, query->targetList);
 			TargetEntry *scalar;
+			Node		*expr = group_input(query, (Node *)tle->expr);
 
-			if (!contains_ranked_score((Node *)tle->expr, context))
+			if (!contains_ranked_score(expr, context))
 			{
 				if (is_bm25_score_opexpr((Node *)tle->expr, context->oids))
 					context->window_keys =
 							list_append_unique_ptr(context->window_keys, tle);
 				continue;
 			}
+			/* Grouping by the rank alone doesn't supply the scalar text. */
+			if (is_bm25_score_opexpr(expr, context->oids) &&
+				get_sortgroupref_clause_noerr(
+						tle->ressortgroupref, query->groupClause))
+			{
+				OpExpr	*score = (OpExpr *)expr;
+				Var		*input = (Var *)strip_relabels(linitial(score->args));
+				TpQuery *value =
+						extract_tpquery_from_expr(expr, context->oids);
+
+				if ((!value || tpquery_is_multifield(value)) &&
+					IsA(input, Var) &&
+					!grouped_score_column(
+							query, input->varno, input->varattno))
+					tp_report_cannot_bind_error();
+			}
 			scalar = makeTargetEntry(
-					copyObject(tle->expr),
+					(Expr *)copyObject(expr),
 					list_length(query->targetList) + 1,
 					NULL,
 					true);
@@ -3001,6 +3043,26 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 	if (node == NULL)
 		return NULL;
+	/* Core compares expressions without their locations. A window score
+	 * was kept as the operator's function to distinguish it from a rank. */
+	if (context->plan && IsA(node, FuncExpr) &&
+		((FuncExpr *)node)->location == TP_WINDOW_SCORE_LOCATION)
+	{
+		FuncExpr *func = (FuncExpr *)node;
+		Oid opno = getBaseType(exprType(linitial(func->args))) == TEXTARRAYOID
+						 ? context->oids->textarray_tpquery_operator_oid
+						 : context->oids->text_tpquery_operator_oid;
+
+		node = (Node *)make_opclause(
+				opno,
+				FLOAT8OID,
+				false,
+				linitial(func->args),
+				lsecond(func->args),
+				func->funccollid,
+				func->inputcollid);
+		((OpExpr *)node)->opfuncid = func->funcid;
+	}
 	if (IsA(node, Query))
 	{
 		PartitionScoreContext subcontext = *context;
@@ -3062,8 +3124,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	}
 
 	if (context->query != NULL && !context->row_level &&
-		context->query->groupClause != NIL &&
-		(ranked || context->having || context->scalar) &&
+		context->query->groupClause != NIL && (ranked || context->having) &&
 		is_bm25_score_opexpr(node, context->oids) &&
 		score_needs_partition_context((OpExpr *)node, context->oids))
 	{
@@ -3080,6 +3141,13 @@ bind_partition_score_mutator(Node *node, void *arg)
 							  get_sortgroupclause_expr(
 									  lfirst(lc), owner->targetList))))
 				break;
+		if (context->having && !IsA(source, Var))
+		{
+			ScoreSourceContext input = {0};
+
+			if (!score_source_walker(left, &input) && input.source)
+				source = (Var *)group_input(owner, (Node *)input.source);
+		}
 		if (lc == NULL && IsA(source, Var) && source->varlevelsup == 0 &&
 			source->varno > 0 && source->varattno > 0)
 		{
@@ -3094,14 +3162,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 				if (inherited && group_table == NULL &&
 					rte->relkind != RELKIND_PARTITIONED_TABLE)
 					tp_report_cannot_bind_error();
-				/* Bind scalar window inputs before core merges equal keys. */
-				if (context->scalar ||
-					(inherited && rte->relkind == RELKIND_PARTITIONED_TABLE))
+				if (inherited && rte->relkind == RELKIND_PARTITIONED_TABLE)
 				{
 					group_anchor = source;
 					ordering	 = false;
-					if (!inherited)
-						table_oid = rte->relid;
 				}
 			}
 		}
@@ -3162,20 +3226,22 @@ bind_partition_score_mutator(Node *node, void *arg)
 		bind_ranked_field_input(op, query, context);
 	if (context->plan != NULL)
 		bind_empty_first_field(op, query, ranked);
-	if (!needs_context)
+	if (context->scalar && !context->row_level &&
+		((!needs_context && query && tpquery_is_multifield(query)) ||
+		 (needs_context && context->query->groupClause != NIL)))
 	{
-		/* A typed window scores its operand, not the indexed field. */
-		if (context->scalar && !context->row_level && query != NULL &&
-			tpquery_is_multifield(query))
-			return (Node *)makeFuncExpr(
-					get_opcode(op->opno),
-					FLOAT8OID,
-					op->args,
-					op->opcollid,
-					op->inputcollid,
-					COERCE_EXPLICIT_CALL);
-		return node;
+		FuncExpr *func = makeFuncExpr(
+				get_opcode(op->opno),
+				FLOAT8OID,
+				op->args,
+				op->opcollid,
+				op->inputcollid,
+				COERCE_EXPLICIT_CALL);
+		func->location = TP_WINDOW_SCORE_LOCATION;
+		return (Node *)func;
 	}
+	if (!needs_context)
+		return node;
 	if (!group_anchor && context->query != NULL && !context->row_level &&
 		!unbound &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
@@ -3225,13 +3291,13 @@ bind_partition_score_mutator(Node *node, void *arg)
 			Query *owner =
 					list_nth(context->query_stack, tableoid->varlevelsup);
 
-			anchored	 = true;
+			anchored	 = var_anchor;
 			anchor_relid = rt_fetch(tableoid->varno, owner->rtable)->relid;
 			anchor_attno = anchor->varattno;
 			if (group_anchor)
 			{
 				table_expr = group_table;
-				if (!table_expr && !OidIsValid(table_oid))
+				if (!table_expr)
 					table_expr = grouped_partition_oid(
 							owner, tableoid, anchor_relid);
 			}

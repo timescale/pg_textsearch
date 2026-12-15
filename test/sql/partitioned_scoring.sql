@@ -423,6 +423,10 @@ EXECUTE gl_prune(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
 \echo Pruned leaf: :s
 EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
 DEALLOCATE gl_prune;
+SELECT count(*) AS n FROM gl_docs WHERE k=1 GROUP BY title
+HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < 0
+\gset
+\echo Pruned computed HAVING rows: :n
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
 SELECT title, count(*) FROM gl_docs GROUP BY title
@@ -440,6 +444,14 @@ EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Generic scalar matches literal: :same
 EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
 \echo Typed generic scalar matches literal: :same
+PREPARE gl_rank_text(bm25query) AS
+SELECT lower(word) <@> $1 AS s FROM gl_words ORDER BY s;
+EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Ranked computed text: :s
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Ranked computed first field: :s
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(2,'one')));
+DEALLOCATE gl_rank_text;
 SET plan_cache_mode = force_custom_plan;
 EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
 \echo Typed custom scalar matches literal: :same

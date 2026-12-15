@@ -2013,8 +2013,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			fcinfo->flinfo,
 			query,
 			PG_NARGS() >= 3 ? PG_GETARG_OID(2) : InvalidOid,
-			PG_NARGS() == 3 || tp_anchor_desc_ranked(anchor_desc) ||
-					OidIsValid(tp_anchor_desc_relid(anchor_desc)),
+			PG_NARGS() == 3 || OidIsValid(tp_anchor_desc_relid(anchor_desc)),
 			score_field_id,
 			&index_oid,
 			&cache_slot);

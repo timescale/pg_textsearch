@@ -386,6 +386,19 @@ HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 WITH s AS (SELECT title FROM ih_parent)
 SELECT title, count(*) FROM s GROUP BY title
 HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+-- Only the outer query knows that the source OID is grouped.
+WITH s AS (SELECT title, tableoid AS src FROM ih_parent)
+SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY title,src
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
+\gset
+\echo Grouped source: :origin rows: :n
+-- A set operation's leftmost arm cannot speak for the other arm.
+\set ih_a 'SELECT title FROM ONLY ih_parent'
+\set ih_b 'SELECT title FROM ih_parent WHERE id=2'
+SELECT title, count(*) FROM (:ih_a UNION ALL :ih_b) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+SELECT title, count(*) FROM (:ih_b UNION ALL :ih_a) s GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
 HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
 \gset

@@ -583,12 +583,17 @@ ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
 DEALLOCATE gl_prune;
+SELECT count(*) AS n FROM gl_docs WHERE k=1 GROUP BY title
+HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < 0
+\gset
+\echo Pruned computed HAVING rows: :n
+Pruned computed HAVING rows: 1
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
 SELECT title, count(*) FROM gl_docs GROUP BY title
 HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < -0.2;
-ERROR:  ranked BM25 fallback cannot bind the requested field
-HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+ERROR:  partitioned BM25 scoring requires a row's partition
+HINT:  Score rows where the partitioned table is scanned, before grouping or set operations, or name a leaf partition's index.
 SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
 FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
 ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
@@ -607,6 +612,18 @@ Generic scalar matches literal: t
 EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
 \echo Typed generic scalar matches literal: :same
 Typed generic scalar matches literal: t
+PREPARE gl_rank_text(bm25query) AS
+SELECT lower(word) <@> $1 AS s FROM gl_words ORDER BY s;
+EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Ranked computed text: :s
+Ranked computed text: -0.28768208622932434
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+\echo Ranked computed first field: :s
+Ranked computed first field: -0.28768208622932434
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(2,'one')));
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+DEALLOCATE gl_rank_text;
 SET plan_cache_mode = force_custom_plan;
 EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
 \echo Typed custom scalar matches literal: :same

@@ -375,7 +375,9 @@ The ranking contract:
   requested field's analyzer, statistics and weight. For a typed
   later field anchored on the first key, that is the first key's text, not
   the requested field's column, so the result can differ from the same
-  expression used as the query's `ORDER BY`;
+  expression used as the query's `ORDER BY`. A window sharing a grouped
+  rank needs the scalar input grouped too: a group of equal ranks need
+  not contain equal text;
 - the legacy `to_bm25query(text, index_name)` form remains supported and
   resolves key ordinal zero. Untyped queries, including `text <@> text`, must
   likewise be anchored on the first key; anchoring one on a later key is an
@@ -397,7 +399,11 @@ The ranking contract:
 - a grouped partitioned ranking can use a named leaf when all rows in
   the group come from that leaf, including after run-time pruning. The
   planner checks the minimum and maximum source `tableoid` without adding
-  a grouping key. A sibling or a mixed group cannot use that leaf;
+  a grouping key. A sibling or a mixed group cannot use that leaf. A
+  `HAVING` score requiring physical row identity must not move below
+  grouping and filter only some group members. A projected `tableoid`
+  grouped with the text can establish that identity; the first arm of a
+  set operation cannot establish it for the other arms;
 - an inheritance child index used in place of the parent index must have the
   parent's key columns in the same order; a child index that only shares the
   first key column is an error, not a different field;

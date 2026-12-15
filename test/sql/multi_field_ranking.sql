@@ -1912,6 +1912,28 @@ EXECUTE mf_group_window(bm25_query('mf_rank_fallback_idx',
     bm25_field(2,'running',2.0))) \gset
 \echo Grouped window order: :window_order outer ranking: :rank_order
 DEALLOCATE mf_group_window;
+-- Pull-up and grouping the score itself must not merge the two uses.
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+\set mf_gw 'SELECT id, title <@> $1 AS s, row_number() OVER (ORDER BY title <@> $1,id) pos'
+\set mf_gq 'bm25_query(''mf_rank_fallback_idx'',bm25_field(2,''running'',2.0))'
+PREPARE mf_gw_cte(bm25query) AS
+WITH v AS (SELECT * FROM mf_rank_fallback)
+SELECT array_agg(id ORDER BY pos) AS w, array_agg(id ORDER BY s,id) AS r
+FROM (:mf_gw FROM v GROUP BY id,title,body ORDER BY s) g;
+EXECUTE mf_gw_cte(:mf_gq) \gset
+\echo Grouped CTE window: :w ranking: :r
+DEALLOCATE mf_gw_cte;
+PREPARE mf_gw_key(bm25query) AS
+SELECT array_agg(id ORDER BY pos) AS w, array_agg(id ORDER BY s,id) AS r
+FROM (:mf_gw FROM mf_rank_fallback GROUP BY id,title,body,s ORDER BY s) g;
+EXECUTE mf_gw_key(:mf_gq) \gset
+\echo Grouped score window: :w ranking: :r
+DEALLOCATE mf_gw_key;
+SELECT :mf_score AS s, row_number() OVER (ORDER BY :mf_score)
+FROM mf_rank_fallback GROUP BY s ORDER BY s;
+RESET enable_indexscan;
+SET enable_seqscan = off;
 RESET plan_cache_mode;
 -- ORDER BY an output score ranks that column in every contributing leaf.
 \set mf_left :mf_rows ' WHERE id <= 2'
