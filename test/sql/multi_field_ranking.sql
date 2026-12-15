@@ -2035,6 +2035,14 @@ ORDER BY s, title;
 EXECUTE mf_group(bm25_query('mf_rank_fallback_idx',
                             bm25_field(2, 'running', 2.0)));
 DEALLOCATE mf_group;
+PREPARE mf_sets(bm25query) AS
+SELECT count(*) FROM (SELECT body, title <@> $1 AS s FROM mf_rank_fallback
+GROUP BY GROUPING SETS ((title,body),(title)) ORDER BY s, body) sub
+WHERE s IS NOT NULL;
+EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(2,'running')));
+EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(1,'running'))) \gset
+\echo Groups scored with the common field: :count
+DEALLOCATE mf_sets;
 RESET plan_cache_mode;
 -- VALUES and RETURNING cannot carry the requested field.
 SET enable_seqscan = on;

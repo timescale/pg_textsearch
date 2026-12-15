@@ -33,6 +33,7 @@ extern void
 tp_report_not_on_column_error(Oid index_oid, Oid relid, AttrNumber attno);
 extern void tp_report_incomplete_index_error(Oid index_oid, Oid relid);
 extern void tp_report_cannot_bind_error(void);
+extern void tp_report_wrong_leaf_error(Oid index_oid, Oid table_oid);
 extern int	tp_anchor_key_position(Oid index_oid, Oid relid, AttrNumber attno);
 extern void tp_validate_anchor(
 		Oid index_oid, Oid relid, AttrNumber attno, bool typed, bool ordering);

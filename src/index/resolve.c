@@ -649,6 +649,21 @@ tp_report_incomplete_index_error(Oid index_oid, Oid relid)
 }
 
 void
+tp_report_wrong_leaf_error(Oid index_oid, Oid table_oid)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("index \"%s\" cannot score rows from table \"%s\"",
+					get_rel_name(index_oid),
+					get_rel_name(table_oid)),
+			 errdetail(
+					 "An explicitly named leaf index can only score rows "
+					 "from its own partition."),
+			 errhint("Restrict the query to that partition, or name the "
+					 "parent index.")));
+}
+
+void
 tp_report_cannot_bind_error(void)
 {
 	ereport(ERROR,

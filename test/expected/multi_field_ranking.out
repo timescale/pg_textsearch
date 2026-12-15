@@ -2116,6 +2116,17 @@ EXECUTE mf_group(bm25_query('mf_rank_fallback_idx',
 ERROR:  ranked BM25 fallback cannot bind the requested field
 HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
 DEALLOCATE mf_group;
+PREPARE mf_sets(bm25query) AS
+SELECT count(*) FROM (SELECT body, title <@> $1 AS s FROM mf_rank_fallback
+GROUP BY GROUPING SETS ((title,body),(title)) ORDER BY s, body) sub
+WHERE s IS NOT NULL;
+EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(2,'running')));
+ERROR:  ranked BM25 fallback cannot bind the requested field
+HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(1,'running'))) \gset
+\echo Groups scored with the common field: :count
+Groups scored with the common field: 6
+DEALLOCATE mf_sets;
 RESET plan_cache_mode;
 -- VALUES and RETURNING cannot carry the requested field.
 SET enable_seqscan = on;

@@ -368,6 +368,33 @@ SELECT body <@> (SELECT to_bm25query('apple', 'tenant_bm25'))
 FROM unrelated_docs;
 DROP TABLE unrelated_docs;
 
+-- A grouped row still belongs to one physical leaf, also for generic queries.
+CREATE TABLE gl_docs(k int, title text, body text) PARTITION BY LIST(k);
+CREATE TABLE gl_one PARTITION OF gl_docs FOR VALUES IN (1);
+CREATE TABLE gl_two PARTITION OF gl_docs FOR VALUES IN (2);
+INSERT INTO gl_docs VALUES (1,'same','one'),(2,'same','two');
+CREATE INDEX gl_one_idx ON gl_one USING bm25(title,body)
+WITH (text_config='simple');
+CREATE INDEX gl_two_idx ON gl_two USING bm25(title,body)
+WITH (text_config='simple');
+CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
+WITH (text_config='simple');
+SET plan_cache_mode = force_generic_plan;
+PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
+GROUP BY title,body,tableoid ORDER BY s;
+EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
+SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
+FROM gl_docs GROUP BY title,body,tableoid ORDER BY s;
+SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
+FROM gl_docs GROUP BY title,body ORDER BY s;
+PREPARE gl_hidden(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
+GROUP BY title,body ORDER BY s;
+EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field(2,'two')));
+DEALLOCATE gl_hidden;
+DEALLOCATE gl_score;
+RESET plan_cache_mode;
+DROP TABLE gl_docs;
+
 -- A group of identical text values has no single source partition.
 SELECT body, body <@> to_bm25query('apple', 'tenant_bm25')
 FROM tenant_docs GROUP BY body;

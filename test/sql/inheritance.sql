@@ -291,7 +291,7 @@ CREATE TABLE ih_parent(id int, title text, body text);
 CREATE TABLE ih_other(extra int);
 CREATE TABLE ih_child() INHERITS (ih_other, ih_parent);
 INSERT INTO ih_parent VALUES (1, 'other', 'other');
-INSERT INTO ih_child(id, title, body) VALUES (2, 'needle', 'needle');
+INSERT INTO ih_child(id, title, body) VALUES (2, 'needle', 'thread');
 CREATE INDEX ih_parent_idx ON ih_parent USING bm25(title, body)
 WITH (text_config = 'simple');
 CREATE INDEX ih_child_idx ON ih_child USING bm25(title, body)
@@ -340,14 +340,14 @@ BEGIN
         RAISE EXCEPTION 'grouped tableoid lost its physical score';
     END IF;
     SELECT tableoid, title <@> bm25_query(
-        'ih_parent_idx', bm25_field(2, 'needle')) AS s
+        'ih_parent_idx', bm25_field(2, 'thread')) AS s
     INTO group_table, heap_score FROM ih_parent
     GROUP BY title, body, tableoid ORDER BY s LIMIT 1;
     IF group_table IS DISTINCT FROM 'ih_child'::regclass OR
        heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'grouped later field used parent statistics';
     END IF;
-    SELECT title <@> bm25_query('ih_parent_idx', bm25_field(2, 'needle')) AS s
+    SELECT title <@> bm25_query('ih_parent_idx', bm25_field(2, 'thread')) AS s
     INTO heap_score FROM ONLY ih_child ORDER BY s LIMIT 1;
     IF heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'direct child did not carry its later field';
@@ -371,5 +371,8 @@ FROM ih_parent GROUP BY 1,2 ORDER BY k;
 -- Subtotals without a physical table cannot choose its statistics.
 SELECT title, title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) AS s
 FROM ih_parent GROUP BY GROUPING SETS ((title,tableoid),(title)) ORDER BY s;
+SELECT title FROM ih_parent GROUP BY title
+HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
+       < -0.5 + count(*) * 0;
 DROP TABLE ih_parent, ih_other CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

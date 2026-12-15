@@ -1537,7 +1537,8 @@ find_partition_index(Oid parent_index_oid, Oid table_oid)
 	List *ancestors;
 	bool  found_parent = false;
 
-	if (!OidIsValid(table_oid))
+	if (!OidIsValid(table_oid) ||
+		get_rel_relkind(table_oid) == RELKIND_PARTITIONED_TABLE)
 	{
 		if (!tp_partition_scoring_available())
 			ereport(ERROR,
@@ -1769,6 +1770,11 @@ validate_and_open_index(
 	 * storage - they're just templates.
 	 */
 	relkind = index_rel->rd_rel->relkind;
+	if (relkind == RELKIND_INDEX && OidIsValid(table_oid) &&
+		table_oid != index_rel->rd_index->indrelid &&
+		tpquery_is_explicit_index(query) &&
+		get_rel_relispartition(index_rel->rd_index->indrelid))
+		tp_report_wrong_leaf_error(index_oid, table_oid);
 	if (relkind == RELKIND_PARTITIONED_INDEX ||
 		(OidIsValid(table_oid) && table_oid != index_rel->rd_index->indrelid &&
 		 has_subclass(index_rel->rd_index->indrelid)))

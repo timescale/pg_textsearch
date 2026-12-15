@@ -1823,6 +1823,53 @@ score_tableoid_var(Node *expr, List *query_stack)
 	return result;
 }
 
+/*
+ * An output Var may denote a grouping-set subtotal's synthetic NULL, not a
+ * nullable field of the ranked row. Each Agg phase groups by a prefix of
+ * grpColIdx for each set (as in ExecInitAgg).
+ */
+static bool
+score_slot_survives_grouping(Plan *plan, Var *var)
+{
+	while (var->varno == OUTER_VAR || var->varno == INNER_VAR)
+	{
+		TargetEntry *input;
+
+		if (IsA(plan, Agg) && ((Agg *)plan)->groupingSets != NIL)
+		{
+			Agg		 *agg	= (Agg *)plan;
+			ListCell *phase = list_head(agg->chain);
+
+			for (;;)
+			{
+				ListCell *set;
+				int		  col = 0;
+
+				while (col < agg->numCols &&
+					   agg->grpColIdx[col] != var->varattno)
+					col++;
+				if (col == agg->numCols)
+					return false;
+				foreach (set, agg->groupingSets)
+					if (col >= list_length(lfirst(set)))
+						return false;
+				if (phase == NULL)
+					break;
+				agg	  = lfirst_node(Agg, phase);
+				phase = lnext(((Agg *)plan)->chain, phase);
+			}
+		}
+		plan = var->varno == OUTER_VAR ? plan->lefttree : plan->righttree;
+		if (plan == NULL)
+			break;
+		input = get_tle_by_resno(plan->targetlist, var->varattno);
+		if (input == NULL || !IsA(input->expr, Var))
+			break;
+		var = (Var *)input->expr;
+	}
+	return true;
+}
+
 static Expr *
 score_plan_attribute(Node *expr, Plan *plan, List *rtable, AttrNumber attnum)
 {
@@ -1879,7 +1926,9 @@ score_plan_attribute(Node *expr, Plan *plan, List *rtable, AttrNumber attnum)
 			if ((origin->varnosyn == source &&
 				 origin->varattnosyn == attnum) ||
 				(origin->varno == (int)source && origin->varattno == attnum))
-				return (Expr *)copyObject(var);
+				return score_slot_survives_grouping(plan, var)
+							 ? (Expr *)copyObject(var)
+							 : NULL;
 		}
 	}
 	return NULL;
@@ -2446,11 +2495,14 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 	rte = planner_rt_fetch(rel->relid, root);
 	if (rte->rtekind != RTE_RELATION || !rte->inh ||
 		(rte->relkind == RELKIND_PARTITIONED_TABLE
-				 ? !query_preserves_score_rows(root->parse)
+				 ? !query_preserves_score_rows(root->parse) &&
+						   score_field_ungrouped(
+								   &context, NULL, TableOidAttributeNumber)
 				 : !has_subclass(rte->relid)))
 		return;
 
 	rel_score_walker((Node *)root->processed_tlist, &context);
+	rel_score_walker(root->parse->havingQual, &context);
 	if (!context.needs_tableoid)
 		return;
 
@@ -2799,12 +2851,12 @@ bind_partition_score_mutator(Node *node, void *arg)
 					tpquery_is_multifield(query),
 					ranked);
 	}
+	needs_context = score_needs_partition_context(op, context->oids);
+	var_anchor	  = IsA(strip_relabels(row_source), Var);
 	if (context->plan != NULL && query != NULL &&
 		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
 		 (ranked && score_needs_field_input(op, context->oids))))
 		bind_ranked_field_input(op, query, context);
-	needs_context = score_needs_partition_context(op, context->oids);
-	var_anchor	  = IsA(strip_relabels(linitial(op->args)), Var);
 	if (context->plan != NULL)
 		bind_empty_first_field(op, query, ranked);
 	if (!needs_context)
@@ -2822,25 +2874,15 @@ bind_partition_score_mutator(Node *node, void *arg)
 			return node;
 
 		table_oid = score_expression_table(
-				context->plan, linitial(op->args), context->rtable, true);
+				context->plan, row_source, context->rtable, false);
 
 		/* An unranked untyped score trusts a coerced column, as before. */
 		if (OidIsValid(table_oid) &&
 			table_oid != get_index_table_oid(query->index_oid) &&
-			(ranked || tpquery_is_multifield(query) ||
-			 IsA(linitial(op->args), Var)))
-			ereport(ERROR,
-					(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-					 errmsg("index \"%s\" cannot score rows from table "
-							"\"%s\"",
-							get_rel_name(query->index_oid),
-							get_rel_name(table_oid)),
-					 errdetail(
-							 "An explicitly named leaf index can only "
-							 "score rows from its own partition."),
-					 errhint("Restrict the query to that partition, or "
-							 "name the parent index.")));
-		return node;
+			(ranked || tpquery_is_multifield(query) || IsA(row_source, Var)))
+			tp_report_wrong_leaf_error(query->index_oid, table_oid);
+		if (OidIsValid(table_oid))
+			return node;
 	}
 
 	funcid		= op->opno == context->oids->textarray_tpquery_operator_oid
@@ -2875,11 +2917,17 @@ bind_partition_score_mutator(Node *node, void *arg)
 		table_oid = score_expression_table(
 				context->plan, row_source, context->rtable, false);
 		if (!OidIsValid(table_oid))
+		{
 			table_expr = score_plan_attribute(
 					row_source,
 					context->plan,
 					context->rtable,
 					TableOidAttributeNumber);
+			/* A logical parent cannot stand in for a named physical leaf. */
+			if (table_expr == NULL && OidIsValid(anchor_relid) &&
+				get_rel_relkind(anchor_relid) == RELKIND_PARTITIONED_TABLE)
+				table_oid = anchor_relid;
+		}
 	}
 
 	/*
@@ -2955,9 +3003,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 /* Only scores still evaluated in RETURNING lack the source row's fields. */
 static Node *
-reject_returning_field_mutator(Node *node, BM25OidCache *oids)
+reject_returning_field_mutator(Node *node, void *arg)
 {
-	TpQuery *query;
+	BM25OidCache *oids = arg;
+	TpQuery		 *query;
 
 	if (node == NULL)
 		return NULL;
