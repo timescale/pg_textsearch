@@ -345,23 +345,6 @@ SELECT bm25_test_segment_format('legacy_dense_idx', 'legacy_v3_v5_normalization'
 
 DROP FUNCTION bm25_test_segment_format(text, text);
 
-\set VERBOSITY terse
-CREATE FUNCTION bm25_test_compaction(case_name text)
-RETURNS text
-AS '$libdir/pg_textsearch', 'bm25_test_compaction'
-LANGUAGE C STRICT;
-\set VERBOSITY default
-
-\a
-\t
-
-SELECT bm25_test_compaction('legacy_v3_v5_string_overhead');
-
-\a
-\t
-
-DROP FUNCTION bm25_test_compaction(text);
-
 --------------------------------------------------------------------------------
 -- Test 5: Legacy dense v9 normalization
 --------------------------------------------------------------------------------

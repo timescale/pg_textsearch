@@ -30,8 +30,8 @@
 # catalog matches a fresh one, which test/scripts/upgrade_verify.sh
 # diffs; they remain REVOKEd from PUBLIC and unsupported. Most of the
 # repository's test-only C functions are instead declared ad hoc inside
-# the test SQL file itself (see `bm25_test_segment_format`,
-# `bm25_test_compaction` and `bm25_test_metapage_corruption` in
+# the test SQL file itself (see `bm25_test_segment_format` and
+# `bm25_test_metapage_corruption` in
 # test/sql/segment_integrity.sql), then dropped again.
 
 set -euo pipefail

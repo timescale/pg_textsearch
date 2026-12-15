@@ -134,6 +134,7 @@ tp_write_parallel_build_merge(
 	char			   *copy_buffer;
 	TpSegmentHeader		header;
 	TpSegmentFieldStats field_stats[INDEX_MAX_KEYS] = {0};
+	TpFieldTermStarts	fields						= {0};
 	TpDictionary		dict;
 	uint64				source_docs		   = 0;
 	uint64				source_tokens	   = 0;
@@ -269,7 +270,6 @@ tp_write_parallel_build_merge(
 		uint64		term_blocks;
 		uint32		dict_offset;
 		uint32		string_offset;
-		uint16		padding = 0;
 
 		min_idx = merge_find_min_source(sources, num_sources);
 		if (min_idx < 0)
@@ -300,8 +300,7 @@ tp_write_parallel_build_merge(
 		dict_offset	  = (uint32)((uint64)num_terms * sizeof(TpDictEntry));
 		BufFileWrite(
 				string_offsets_file, &string_offset, sizeof(string_offset));
-		BufFileWrite(strings_file, &field_id, sizeof(field_id));
-		BufFileWrite(strings_file, &padding, sizeof(padding));
+		tp_record_field_start(&fields, field_id, num_terms);
 		BufFileWrite(strings_file, &term_len, sizeof(term_len));
 		BufFileWrite(strings_file, term, term_len);
 		BufFileWrite(strings_file, &dict_offset, sizeof(dict_offset));
@@ -492,6 +491,10 @@ tp_write_parallel_build_merge(
 	header.field_stats_offset = sink->current_offset;
 	merge_sink_write(
 			sink, field_stats, field_count * sizeof(TpSegmentFieldStats));
+	merge_sink_write(
+			sink,
+			tp_finish_field_starts(&fields, &header),
+			field_count * sizeof(uint32));
 
 	/* Preserve the document-base mapping within each field's norm block. */
 	header.fieldnorm_offset = sink->current_offset;

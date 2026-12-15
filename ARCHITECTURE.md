@@ -154,7 +154,11 @@ including on errors and nested execution.
 
 A bm25 index may cover several index keys. Durable field identity is the
 zero-based index key ordinal, capped by PostgreSQL's `INDEX_MAX_KEYS`. Field
-identifiers are stored as `uint16`.
+identifiers use `uint16`. V6 segment dictionaries sort terms by field, then
+lexeme. Instead of tagging each string, each segment stores one `uint32`
+starting term ordinal per field immediately after the field statistics.
+The next start (or the segment's term count) ends the range, so an empty
+field has equal bounds. V3-V5 dictionaries belong entirely to field zero.
 
 Each key carries its own analyzer, configured through the native
 operator-class option `text_config`. The index-level `WITH (text_config = ...)`

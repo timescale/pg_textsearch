@@ -177,6 +177,8 @@ typedef struct TpSegmentHeader
 	/* V6 append-only tail */
 	uint16 field_count;
 	uint16 _field_padding;
+	/* TpSegmentFieldStats[field_count], then uint32 term starts[field_count].
+	 */
 	uint64 field_stats_offset;
 } TpSegmentHeader;
 
@@ -186,7 +188,10 @@ typedef struct TpSegmentHeader
 /*
  * Dictionary structure for fast term lookup
  *
- * The dictionary is a sorted array of string offsets, enabling binary search.
+ * String offsets are sorted by (field, lexeme). V6 stores each field's
+ * first term ordinal after the field statistics. The next start (or
+ * num_terms) is the exclusive end; equal bounds denote an empty field.
+ * V3-V5 have one implicit field starting at zero.
  * Each string is stored as:
  * [length:uint32][text:char*][dict_entry_offset:uint32] This allows us to
  * quickly find a term and jump to its TpDictEntry.
@@ -215,15 +220,6 @@ typedef struct TpStringEntry
 	char   text[FLEXIBLE_ARRAY_MEMBER]; /* String text (variable length) */
 	/* Immediately after text: uint32 dict_entry_offset */
 } TpStringEntry;
-
-typedef struct TpStringEntryV6
-{
-	TpFieldId field_id;
-	uint16	  _padding;
-	uint32	  length;
-	char	  text[FLEXIBLE_ARRAY_MEMBER];
-	/* Immediately after text: uint32 dict_entry_offset */
-} TpStringEntryV6;
 
 /*
  * V3 legacy dictionary entry - 12 bytes

@@ -181,6 +181,9 @@ StaticAssertDecl(
 StaticAssertDecl(
 		sizeof(TpSegmentFieldStats) == 16, "TpSegmentFieldStats size");
 StaticAssertDecl(
+		sizeof(TpStringEntry) == 4 && offsetof(TpStringEntry, text) == 4,
+		"String pool entries start with only a uint32 length");
+StaticAssertDecl(
 		offsetof(TpSegmentFieldStats, populated_docs) == 0,
 		"TpSegmentFieldStats.populated_docs");
 StaticAssertDecl(

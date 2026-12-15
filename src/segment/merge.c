@@ -285,9 +285,9 @@ merge_source_advance(TpMergeSource *source)
 	/* Read the term at current index */
 	source->current_term = tp_segment_read_term_key_at_index(
 			source->reader,
-			source->reader->header,
-			source->string_offsets,
-			source->current_idx - source->string_offsets_start,
+			source->current_idx,
+			&source->string_offsets
+					 [source->current_idx - source->string_offsets_start],
 			&key);
 	source->field_id = key.field_id;
 
@@ -1310,6 +1310,7 @@ write_merged_segment_to_sink(
 {
 	TpSegmentHeader		header;
 	TpDictionary		dict;
+	TpFieldTermStarts	fields = {0};
 	TpDocMapBuilder	   *docmap;
 	TpMergeDocMapping	doc_mapping;
 	MergeTermBlockInfo *term_blocks;
@@ -1394,13 +1395,10 @@ write_merged_segment_to_sink(
 	header.strings_offset = sink->current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		TpFieldId field_id	  = terms[i].field_id;
-		uint16	  padding	  = 0;
-		uint32	  length	  = terms[i].term_len;
-		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		uint32 length	   = terms[i].term_len;
+		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
-		merge_sink_write(sink, &field_id, sizeof(field_id));
-		merge_sink_write(sink, &padding, sizeof(padding));
+		tp_record_field_start(&fields, terms[i].field_id, i);
 		merge_sink_write(sink, &length, sizeof(uint32));
 		merge_sink_write(sink, terms[i].term, length);
 		merge_sink_write(sink, &dict_offset, sizeof(uint32));
@@ -1609,6 +1607,10 @@ write_merged_segment_to_sink(
 			sink,
 			docmap->field_stats,
 			docmap->field_count * sizeof(TpSegmentFieldStats));
+	merge_sink_write(
+			sink,
+			tp_finish_field_starts(&fields, &header),
+			docmap->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table (field-major: one num_docs-byte block/field) */
 	header.fieldnorm_offset = sink->current_offset;

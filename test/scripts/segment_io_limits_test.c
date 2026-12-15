@@ -20,6 +20,7 @@ main(void)
 	uint64 matrix_bytes = 0;
 
 	assert(TP_SEGMENT_FORMAT_VERSION == 6);
+	assert(tp_string_pool_entry_size(max) == max + 8);
 	assert(!tp_string_pool_offset_overflows(0, max + 1));
 	assert(tp_string_pool_offset_overflows(0, max + 2));
 	assert(!tp_string_pool_offset_overflows(max, 1));

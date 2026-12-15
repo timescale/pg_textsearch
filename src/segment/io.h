@@ -21,8 +21,35 @@
 static inline uint64
 tp_string_pool_entry_size(uint32 term_len)
 {
-	return (uint64)sizeof(TpFieldId) + sizeof(uint16) + sizeof(uint32) +
-		   term_len + sizeof(uint32);
+	return (uint64)sizeof(TpStringEntry) + term_len + sizeof(uint32);
+}
+
+/* Fill skipped fields at the same ordinal as the next nonempty field. */
+typedef struct TpFieldTermStarts
+{
+	uint32 start[INDEX_MAX_KEYS];
+	uint16 next;
+} TpFieldTermStarts;
+
+static inline void
+tp_record_field_start(
+		TpFieldTermStarts *fields, TpFieldId field, uint32 ordinal)
+{
+	if (field >= INDEX_MAX_KEYS || field + 1 < fields->next)
+		elog(ERROR,
+			 "invalid segment dictionary field order at term %u",
+			 ordinal);
+	while (fields->next <= field)
+		fields->start[fields->next++] = ordinal;
+}
+
+static inline uint32 *
+tp_finish_field_starts(
+		TpFieldTermStarts *fields, const TpSegmentHeader *header)
+{
+	/* Trailing empty fields, including a completely empty dictionary. */
+	tp_record_field_start(fields, header->field_count - 1, header->num_terms);
+	return fields->start;
 }
 
 #define TP_MAX_STRING_POOL_BYTES ((uint64)PG_UINT32_MAX + 1)
@@ -99,6 +126,7 @@ typedef struct TpSegmentReader
 	/* Cached header */
 	TpSegmentHeader *header;
 	Buffer			 header_buffer;
+	uint32			 field_term_start[INDEX_MAX_KEYS + 1]; /* incl. end */
 
 	/* Cached page map loaded from page index */
 	BlockNumber *page_map;

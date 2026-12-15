@@ -146,11 +146,12 @@ tp_segment_validate_v6_layout(TpSegmentHeader *header)
 
 	if (pg_add_u64_overflow(
 				header->field_stats_offset,
-				(uint64)header->field_count * sizeof(TpSegmentFieldStats),
+				(uint64)header->field_count *
+						(sizeof(TpSegmentFieldStats) + sizeof(uint32)),
 				&end_offset) ||
 		end_offset > header->fieldnorm_offset)
 		tp_segment_error_corrupted(
-				"field statistics section overruns the fieldnorm matrix");
+				"field metadata overruns the fieldnorm matrix");
 
 	if (!tp_fieldnorm_matrix_bytes(
 				header->field_count, header->num_docs, &fieldnorm_bytes) ||
@@ -186,6 +187,30 @@ tp_segment_validate_v6_layout(TpSegmentHeader *header)
 				&end_offset) ||
 		end_offset > header->data_size)
 		tp_segment_error_corrupted("alive bitset overruns segment data");
+}
+
+static void
+tp_segment_load_term_starts(TpSegmentReader *reader)
+{
+	TpSegmentHeader *header = reader->header;
+	uint32			*starts = reader->field_term_start;
+
+	/* Legacy segments have one implicit range [0, num_terms). */
+	starts[header->field_count] = header->num_terms;
+	if (reader->segment_version < TP_SEGMENT_FORMAT_VERSION_6)
+		return;
+
+	tp_segment_read(
+			reader,
+			header->field_stats_offset +
+					header->field_count * sizeof(TpSegmentFieldStats),
+			starts,
+			header->field_count * sizeof(uint32));
+	if (starts[0] != 0)
+		tp_segment_error_corrupted("first field does not start at term zero");
+	for (uint16 i = 0; i < header->field_count; i++)
+		if (starts[i] > starts[i + 1])
+			tp_segment_error_corrupted("invalid field term range");
 }
 
 /* On-disk header size for a segment version, or 0 if unsupported */
@@ -514,6 +539,8 @@ tp_segment_open_internal(
 				 errhint("The index may be corrupted and should be rebuilt")));
 	}
 
+	tp_segment_load_term_starts(reader);
+
 	/*
 	 * Optionally preload CTID arrays into memory for result lookup.
 	 * When load_ctids is false, callers should use tp_segment_lookup_ctid
@@ -653,6 +680,7 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 
 	reader->header			= header;
 	reader->segment_version = raw_version;
+	tp_segment_load_term_starts(reader);
 
 	/* No CTID caches for temp file segments */
 	reader->cached_ctid_pages	= NULL;
@@ -728,7 +756,7 @@ tp_test_open_index(const char *index_name)
 	return index_open(oid, RowExclusiveLock);
 }
 
-TpSegmentReader *
+static TpSegmentReader *
 tp_test_open_segment_bytes(const char *bytes, uint64 size, BufFile **file_out)
 {
 	BufFile *file = BufFileCreateTemp(false);
@@ -995,8 +1023,8 @@ tp_test_verify_sample_segment(
 }
 
 /*
- * Fill a legacy header for a one-term, one-document image: 9 string
- * bytes, then the dictionary entry, then the document's fieldnorm, CTID
+ * Fill a legacy header for a one-term, one-document image: a dictionary
+ * and string, then the dictionary entry, then the document's fieldnorm, CTID
  * page and CTID offset.
  */
 #define TP_TEST_FILL_LEGACY(h, e)                                            \
@@ -1008,8 +1036,8 @@ tp_test_verify_sample_segment(
 		(h).data_size			= data_size;                                 \
 		(h).next_segment		= InvalidBlockNumber;                        \
 		(h).dictionary_offset	= header_size;                               \
-		(h).strings_offset		= header_size;                               \
-		(h).entries_offset		= header_size + string_bytes;                \
+		(h).strings_offset		= header_size + sizeof(dict);                \
+		(h).entries_offset		= (h).strings_offset + string_bytes;         \
 		(h).postings_offset		= (h).entries_offset + sizeof(e);            \
 		(h).skip_index_offset	= (h).postings_offset;                       \
 		(h).fieldnorm_offset	= (h).postings_offset;                       \
@@ -1027,10 +1055,12 @@ tp_test_verify_sample_segment(
 		doc_offset = (h).fieldnorm_offset;                                   \
 	} while (0)
 
-void
+static void
 tp_test_build_legacy_segment(
 		uint32 version, char **bytes_out, uint64 *size_out)
 {
+	const uint32 dict[]		  = {1, 0}; /* One term at string offset zero. */
+	const uint32 length		  = 1;
 	const uint32 string_bytes = 9;
 	BlockNumber	 ctid_page	  = 42;
 	OffsetNumber ctid_offset  = 7;
@@ -1048,7 +1078,7 @@ tp_test_build_legacy_segment(
 	else
 		header_size = sizeof(TpSegmentHeaderV5);
 
-	data_size = header_size + string_bytes +
+	data_size = header_size + sizeof(dict) + string_bytes +
 				((version == TP_SEGMENT_FORMAT_VERSION_3)
 						 ? sizeof(TpDictEntryV3)
 						 : sizeof(TpDictEntry)) +
@@ -1083,6 +1113,9 @@ tp_test_build_legacy_segment(
 		memcpy(bytes, &header, sizeof(header));
 	}
 
+	memcpy(bytes + header_size, dict, sizeof(dict));
+	memcpy(bytes + header_size + sizeof(dict), &length, sizeof(length));
+	bytes[header_size + sizeof(dict) + sizeof(length)] = 'x';
 	memcpy(bytes + doc_offset, &fieldnorm, sizeof(fieldnorm));
 	memcpy(bytes + doc_offset + sizeof(fieldnorm),
 		   &ctid_page,
@@ -1129,6 +1162,9 @@ tp_test_legacy_v3_v5_normalization(void)
 					"FAIL: legacy v%u field_count=%u, expected 1",
 					version,
 					reader->header->field_count);
+		else if (!tp_segment_lookup_term(
+						 reader, reader->header, 0, "x", NULL, NULL))
+			failure = psprintf("FAIL: legacy v%u term not found", version);
 		if (failure == NULL)
 			tp_segment_read_field_stats(reader, 0, &stats);
 		if (failure == NULL &&
@@ -1175,32 +1211,49 @@ tp_test_open_corrupt_segment(void *arg)
 	{
 		TpTermKey key;
 
-		tp_segment_read_term_key_at_index(
-				reader, reader->header, NULL, 0, &key);
+		tp_segment_read_term_key_at_index(reader, 0, NULL, &key);
 		pfree((char *)key.lexeme);
 	}
-	else
-		tp_segment_validate_v6_layout(reader->header);
 	tp_segment_close(reader);
 	BufFileClose(file);
 }
+
+static BlockNumber tp_test_write_one_term_segment(
+		Relation	index,
+		uint16		field_count,
+		BlockNumber block,
+		const char *lexeme);
 
 static char *
 tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
 {
 	TpTestCorruptSegment corrupt;
 	char				*bytes;
+	char				*starts;
+	uint32				 zero = 0;
+	uint32				 one  = 1;
+	uint32				 past_end;
 	uint64				 size;
 	char				*result;
 	TpSegmentHeader		*header;
 	BlockNumber			 root;
 
-	root   = tp_test_write_sample_segment(index);
+	root   = tp_test_write_one_term_segment(index, 3, 101, "alpha");
 	bytes  = tp_test_copy_segment_bytes(index, root, &size);
 	header = (TpSegmentHeader *)bytes;
+	starts = bytes + header->field_stats_offset +
+			 header->field_count * sizeof(TpSegmentFieldStats);
+	past_end = header->num_terms + 1;
 
-	if (strcmp(case_name, "v6_corrupt_field_id") == 0)
-		*(TpFieldId *)(bytes + header->strings_offset) = header->field_count;
+	/* The unaligned directory starts as [0, 1, 1]. */
+	if (strcmp(case_name, "v6_corrupt_first_start") == 0)
+		memcpy(starts, &one, sizeof(one));
+	else if (strcmp(case_name, "v6_corrupt_start_order") == 0)
+		memcpy(starts + 2 * sizeof(uint32), &zero, sizeof(zero));
+	else if (strcmp(case_name, "v6_corrupt_start_bounds") == 0)
+		memcpy(starts + 2 * sizeof(uint32), &past_end, sizeof(past_end));
+	else if (strcmp(case_name, "v6_truncated_starts") == 0)
+		header->fieldnorm_offset--;
 	else if (strcmp(case_name, "v6_corrupt_string_bounds") == 0)
 		*(uint32 *)(bytes + header->dictionary_offset + sizeof(uint32)) =
 				(uint32)(header->entries_offset - header->strings_offset - 1);
@@ -1214,16 +1267,15 @@ tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
 		header->field_stats_offset = 0;
 	}
 	else if (strcmp(case_name, "v6_corrupt_matrix_size") == 0)
-		header->ctid_pages_offset = header->fieldnorm_offset + 7;
+		header->ctid_pages_offset--;
 	else
 		return psprintf("FAIL: unknown corruption case '%s'", case_name);
 
 	corrupt.bytes	  = bytes;
 	corrupt.size	  = size;
-	corrupt.read_term = strcmp(case_name, "v6_corrupt_field_id") == 0 ||
-						strcmp(case_name, "v6_corrupt_string_bounds") == 0;
-	result = tp_test_expect_sqlstate(
-			tp_test_open_corrupt_segment, &corrupt, ERRCODE_INDEX_CORRUPTED);
+	corrupt.read_term = strcmp(case_name, "v6_corrupt_string_bounds") == 0;
+	result			  = tp_test_expect_sqlstate(
+			   tp_test_open_corrupt_segment, &corrupt, ERRCODE_INDEX_CORRUPTED);
 	pfree(bytes);
 	return result;
 }
@@ -2297,7 +2349,7 @@ validate_terms(TermInfo *terms, uint32 num_terms)
  *     to live in a memory context the caller drops as a whole.
  *
  * Layout: [header] -> [dictionary] -> [postings] -> [skip index] ->
- *         [fieldnorm] -> [ctid map]
+ *         [field stats] -> [term starts] -> [fieldnorm] -> [ctid map]
  *
  * This matches the merge format: postings written before skip index.
  */
@@ -2308,11 +2360,12 @@ tp_write_segment(
 		uint32			 num_terms,
 		TpDocMapBuilder *docmap)
 {
-	BlockNumber		header_block;
-	BlockNumber		page_index_root;
-	TpSegmentWriter writer;
-	TpSegmentHeader header;
-	TpDictionary	dict;
+	BlockNumber		  header_block;
+	BlockNumber		  page_index_root;
+	TpSegmentWriter	  writer;
+	TpSegmentHeader	  header;
+	TpDictionary	  dict;
+	TpFieldTermStarts fields = {0};
 
 	uint32			*string_offsets;
 	uint64			 string_pos;
@@ -2327,7 +2380,7 @@ tp_write_segment(
 	uint32		 skip_entries_count;
 	uint32		 skip_entries_capacity;
 
-	/* Test injection: a V4 segment's strings carry no field ID prefix. */
+	/* Test injection: publish a V4 header instead of V6. */
 	uint64 legacy_total_tokens = 0;
 	bool   write_legacy = tp_injected_legacy_segment(&legacy_total_tokens);
 
@@ -2394,8 +2447,6 @@ tp_write_segment(
 	{
 		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
 
-		if (write_legacy)
-			entry_size -= sizeof(TpStringEntryV6) - sizeof(TpStringEntry);
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -2416,16 +2467,10 @@ tp_write_segment(
 	header.strings_offset = writer.current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		TpFieldId field_id	  = terms[i].key.field_id;
-		uint16	  padding	  = 0;
-		uint32	  length	  = terms[i].key.lexeme_len;
-		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		uint32 length	   = terms[i].key.lexeme_len;
+		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
-		if (!write_legacy)
-		{
-			tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
-			tp_segment_writer_write(&writer, &padding, sizeof(padding));
-		}
+		tp_record_field_start(&fields, terms[i].key.field_id, i);
 		tp_segment_writer_write(&writer, &length, sizeof(uint32));
 		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
 		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
@@ -2629,6 +2674,10 @@ tp_write_segment(
 			&writer,
 			docmap->field_stats,
 			docmap->field_count * sizeof(TpSegmentFieldStats));
+	tp_segment_writer_write(
+			&writer,
+			tp_finish_field_starts(&fields, &header),
+			docmap->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
@@ -3242,7 +3291,7 @@ tp_dump_segment_to_output(
 			TpTermKey key;
 
 			tp_segment_read_term_key_at_index(
-					reader, &header, string_offsets, i, &key);
+					reader, i, &string_offsets[i], &key);
 
 			if (strlen(key.lexeme) > 1024)
 			{

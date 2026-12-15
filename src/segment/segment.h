@@ -133,11 +133,6 @@ extern void tp_batch_get_segment_roots_doc_freq(
  */
 extern void tp_segment_log_dirty_buffer(Relation index, Buffer buffer);
 
-/* Regression-test scaffolding shared by the bm25_test_* functions. */
-extern void tp_test_build_legacy_segment(
-		uint32 version, char **bytes_out, uint64 *size_out);
-extern TpSegmentReader *
-tp_test_open_segment_bytes(const char *bytes, uint64 size, BufFile **file_out);
 /* Run fn(arg) in a subtransaction; "OK" iff it raises sqlerrcode. */
 extern char *
 tp_test_expect_sqlstate(void (*fn)(void *), void *arg, int sqlerrcode);

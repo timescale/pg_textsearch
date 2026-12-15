@@ -170,19 +170,16 @@ tp_segment_prefix_candidates_init(
 
 	prefix_string = pnstrdup(prefix, prefix_length);
 
-	left  = 0;
-	right = dict_header.num_terms;
+	left  = reader->field_term_start[field_id];
+	right = reader->field_term_start[field_id + 1];
 	while (left < right)
 	{
-		uint32	  mid = left + (right - left) / 2;
-		TpTermKey key;
-		TpTermKey target;
-		int		  cmp;
+		uint32 mid = left + (right - left) / 2;
+		char  *lexeme =
+				tp_segment_read_term_key_at_index(reader, mid, NULL, NULL);
+		int cmp = strcmp(lexeme, prefix_string);
 
-		tp_segment_read_term_key_at_index(reader, header, NULL, mid, &key);
-		target = tp_term_key_make(field_id, prefix_string, prefix_length);
-		cmp	   = tp_term_key_compare(&key, &target);
-		pfree((char *)key.lexeme);
+		pfree(lexeme);
 		if (cmp < 0)
 			left = mid + 1;
 		else
@@ -191,18 +188,15 @@ tp_segment_prefix_candidates_init(
 
 	first = left;
 	end	  = first;
-	while (end < dict_header.num_terms)
+	while (end < reader->field_term_start[field_id + 1])
 	{
-		TpTermKey key;
+		char *lexeme =
+				tp_segment_read_term_key_at_index(reader, end, NULL, NULL);
+		int cmp = strncmp(lexeme, prefix_string, prefix_length);
 
-		tp_segment_read_term_key_at_index(reader, header, NULL, end, &key);
-		if (key.field_id != field_id ||
-			strncmp(key.lexeme, prefix_string, prefix_length) != 0)
-		{
-			pfree((char *)key.lexeme);
+		pfree(lexeme);
+		if (cmp != 0)
 			break;
-		}
-		pfree((char *)key.lexeme);
 		end++;
 	}
 	pfree(prefix_string);

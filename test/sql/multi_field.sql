@@ -190,7 +190,10 @@ CREATE INDEX mf_too_many_idx ON mf_many_cols USING bm25 (
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_roundtrip');
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_prefix_lookup');
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_field_count');
-SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_field_id');
+SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_first_start');
+SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_start_order');
+SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_start_bounds');
+SELECT bm25_test_segment_format('mf_docs_idx', 'v6_truncated_starts');
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_offsets');
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_header_offsets');
 SELECT bm25_test_segment_format('mf_docs_idx', 'v6_corrupt_matrix_size');
@@ -383,6 +386,29 @@ FROM (
 RESET pg_textsearch.segments_per_level;
 
 DROP TABLE mf2_compaction_docs CASCADE;
+
+-- The empty middle field shares the last field's start ordinal. The two
+-- outer fields have identical lexemes but disjoint postings.
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+CREATE TABLE mf_ranges (id int, a text, b text, c text);
+INSERT INTO mf_ranges VALUES (1, 'shared', '', NULL), (2, NULL, '', 'shared');
+CREATE INDEX mf_ranges_idx ON mf_ranges USING bm25 (a, b, c)
+WITH (text_config = 'simple', compaction = 'off');
+INSERT INTO mf_ranges VALUES (3, NULL, '', 'shared');
+SELECT bm25_spill_index('mf_ranges_idx') > 0;
+CREATE VIEW mf_hits(first_field, middle, last_field) AS
+SELECT ARRAY(SELECT id FROM mf_ranges WHERE a @@ 'shared'::tsquery ORDER BY id),
+       ARRAY(SELECT id FROM mf_ranges WHERE b @@ 'sh:*'::tsquery),
+       ARRAY(SELECT id FROM mf_ranges WHERE c @@ 'sh:*'::tsquery ORDER BY id);
+SELECT * FROM mf_hits;
+SELECT bm25_force_merge('mf_ranges_idx');
+SELECT bm25_level_counts('mf_ranges_idx'::regclass);
+SELECT * FROM mf_hits;
+DROP VIEW mf_hits;
+DROP TABLE mf_ranges;
+RESET enable_seqscan;
+RESET default_text_search_config;
 
 -- Dead-document removal during compaction must also shrink the per-field
 -- metapage statistics, not only the scalar totals: multi-field scoring reads

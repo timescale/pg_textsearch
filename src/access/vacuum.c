@@ -331,8 +331,9 @@ tp_vacuum_measure_current_segment_tokens(
 		char					*term;
 
 		term = tp_segment_read_term_key_at_index(
-				reader, reader->header, string_offsets, i, &key);
-		if (!tp_segment_posting_iterator_init(&iterator, reader, term))
+				reader, i, &string_offsets[i], &key);
+		if (!tp_segment_posting_iterator_init_field(
+					&iterator, reader, key.field_id, term))
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("could not read current segment term")));

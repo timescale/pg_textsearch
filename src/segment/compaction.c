@@ -17,7 +17,6 @@
 #include <storage/lock.h>
 #include <storage/lwlock.h>
 #include <storage/proc.h>
-#include <utils/builtins.h>
 #include <utils/hsearch.h>
 #include <utils/timestamp.h>
 
@@ -339,7 +338,7 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 		!tp_u64_add(bytes, contribution, &bytes) ||
 		!tp_u64_multiply(
 				estimate->field_count,
-				sizeof(TpSegmentFieldStats),
+				sizeof(TpSegmentFieldStats) + sizeof(uint32),
 				&contribution) ||
 		!tp_u64_add(bytes, contribution, &bytes))
 		return false;
@@ -392,7 +391,6 @@ tp_collect_source_estimate(
 {
 	TpSegmentHeader *header = reader->header;
 	bool			 representable;
-	uint64			 legacy_string_overhead;
 
 	if (header->entries_offset < header->strings_offset)
 		ereport(ERROR,
@@ -406,21 +404,6 @@ tp_collect_source_estimate(
 	source->estimate.string_bytes = header->entries_offset -
 									header->strings_offset;
 	source->estimate.pages = header->num_pages;
-	if (reader->segment_version <= TP_SEGMENT_FORMAT_VERSION_5)
-	{
-		if (!tp_u64_multiply(
-					header->num_terms,
-					sizeof(TpStringEntryV6) - sizeof(TpStringEntry),
-					&legacy_string_overhead) ||
-			!tp_u64_add(
-					source->estimate.string_bytes,
-					legacy_string_overhead,
-					&source->estimate.string_bytes))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("legacy segment string size overflow at block %u",
-							source->root)));
-	}
 
 	for (uint32 term = 0; term < header->num_terms; term++)
 	{
@@ -3121,71 +3104,6 @@ tp_compact_once(
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);
 	return true;
-}
-
-static char *
-tp_test_legacy_v3_v5_string_overhead(void)
-{
-	uint32 version;
-
-	for (version = TP_SEGMENT_FORMAT_VERSION_3;
-		 version <= TP_SEGMENT_FORMAT_VERSION_5;
-		 version++)
-	{
-		TpCompactionSource source;
-		BufFile			  *file = NULL;
-		TpSegmentReader	  *reader;
-		char			  *bytes;
-		uint64			   size;
-		uint64			   expected_string_bytes;
-
-		memset(&source, 0, sizeof(source));
-		source.root = 77 + version;
-
-		tp_test_build_legacy_segment(version, &bytes, &size);
-		reader = tp_test_open_segment_bytes(bytes, size, &file);
-
-		tp_collect_source_estimate(&source, reader, false);
-
-		expected_string_bytes = (reader->header->entries_offset -
-								 reader->header->strings_offset) +
-								(sizeof(TpStringEntryV6) -
-								 sizeof(TpStringEntry));
-		if (source.estimate.string_bytes != expected_string_bytes)
-		{
-			char *failure = psprintf(
-					"FAIL: legacy v%u estimate string_bytes=%llu, expected "
-					"%llu",
-					version,
-					(unsigned long long)source.estimate.string_bytes,
-					(unsigned long long)expected_string_bytes);
-			tp_segment_close(reader);
-			BufFileClose(file);
-			pfree(bytes);
-			return failure;
-		}
-
-		tp_segment_close(reader);
-		BufFileClose(file);
-		pfree(bytes);
-	}
-
-	return pstrdup("OK");
-}
-
-PG_FUNCTION_INFO_V1(bm25_test_compaction);
-
-Datum
-bm25_test_compaction(PG_FUNCTION_ARGS)
-{
-	char *case_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
-
-	if (strcmp(case_name, "legacy_v3_v5_string_overhead") == 0)
-		PG_RETURN_TEXT_P(
-				cstring_to_text(tp_test_legacy_v3_v5_string_overhead()));
-
-	PG_RETURN_TEXT_P(cstring_to_text(
-			psprintf("FAIL: unknown compaction case '%s'", case_name)));
 }
 
 bool

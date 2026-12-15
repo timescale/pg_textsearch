@@ -47,9 +47,10 @@ CREATE TABLE parallel_test_multifield (
     body TEXT
 );
 
+-- Cross the 1024-offset worker window before the final body term.
 INSERT INTO parallel_test_multifield (title, body)
 SELECT CASE WHEN i % 2 = 0 THEN 'titlealpha' END,
-       CASE WHEN i % 3 = 0 THEN 'bodybeta bodybeta' END
+       CASE WHEN i % 3 = 0 THEN (i % 2047)::text || ' bodybeta' END
 FROM generate_series(1, 100000) AS i;
 
 ANALYZE parallel_test_multifield;
@@ -66,6 +67,11 @@ ON parallel_test_multifield USING bm25 (
 SELECT field_id || '|' || populated_docs || '|' || total_tokens
 FROM bm25_test_metapage_fields('parallel_test_multifield_idx')
 ORDER BY field_id;
+SELECT count(*) FROM (
+    SELECT 1 FROM parallel_test_multifield
+    ORDER BY title <@> bm25_query('parallel_test_multifield_idx',
+                                 bm25_field(2, 'bodybeta'))
+) sub;
 \t
 \a
 

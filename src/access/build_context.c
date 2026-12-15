@@ -476,13 +476,14 @@ validate_build_terms(TpBuildTermInfo *terms, uint32 num_terms)
 BlockNumber
 tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 {
-	TpBuildTermInfo *terms;
-	uint32			 num_terms;
-	BlockNumber		 header_block;
-	BlockNumber		 page_index_root;
-	TpSegmentWriter	 writer;
-	TpSegmentHeader	 header;
-	TpDictionary	 dict;
+	TpBuildTermInfo	 *terms;
+	uint32			  num_terms;
+	BlockNumber		  header_block;
+	BlockNumber		  page_index_root;
+	TpSegmentWriter	  writer;
+	TpSegmentHeader	  header;
+	TpDictionary	  dict;
+	TpFieldTermStarts fields = {0};
 
 	uint32 *string_offsets;
 	uint64	string_pos;
@@ -566,13 +567,10 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	header.strings_offset = writer.current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		TpFieldId field_id	  = terms[i].key.field_id;
-		uint16	  padding	  = 0;
-		uint32	  length	  = terms[i].key.lexeme_len;
-		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		uint32 length	   = terms[i].key.lexeme_len;
+		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
-		tp_segment_writer_write(&writer, &field_id, sizeof(field_id));
-		tp_segment_writer_write(&writer, &padding, sizeof(padding));
+		tp_record_field_start(&fields, terms[i].key.field_id, i);
 		tp_segment_writer_write(&writer, &length, sizeof(uint32));
 		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
 		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
@@ -723,6 +721,10 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 			&writer,
 			ctx->field_stats,
 			ctx->field_count * sizeof(TpSegmentFieldStats));
+	tp_segment_writer_write(
+			&writer,
+			tp_finish_field_starts(&fields, &header),
+			ctx->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
@@ -970,10 +972,11 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 uint64
 tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 {
-	TpBuildTermInfo *terms;
-	uint32			 num_terms;
-	TpSegmentHeader	 header;
-	TpDictionary	 dict;
+	TpBuildTermInfo	 *terms;
+	uint32			  num_terms;
+	TpSegmentHeader	  header;
+	TpDictionary	  dict;
+	TpFieldTermStarts fields = {0};
 
 	/*
 	 * BufFile position tracking. BufFile uses (fileno, offset)
@@ -1064,18 +1067,14 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	header.strings_offset = current_offset;
 	for (i = 0; i < num_terms; i++)
 	{
-		TpFieldId field_id	  = terms[i].key.field_id;
-		uint16	  padding	  = 0;
-		uint32	  length	  = terms[i].key.lexeme_len;
-		uint32	  dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+		uint32 length	   = terms[i].key.lexeme_len;
+		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
-		BufFileWrite(file, &field_id, sizeof(field_id));
-		BufFileWrite(file, &padding, sizeof(padding));
+		tp_record_field_start(&fields, terms[i].key.field_id, i);
 		BufFileWrite(file, &length, sizeof(uint32));
 		BufFileWrite(file, terms[i].key.lexeme, length);
 		BufFileWrite(file, &dict_offset, sizeof(uint32));
-		current_offset += sizeof(TpFieldId) + sizeof(uint16) + sizeof(uint32) +
-						  length + sizeof(uint32);
+		current_offset += tp_string_pool_entry_size(length);
 	}
 
 	/* Record entries offset */
@@ -1216,7 +1215,12 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 			file,
 			ctx->field_stats,
 			ctx->field_count * sizeof(TpSegmentFieldStats));
-	current_offset += ctx->field_count * sizeof(TpSegmentFieldStats);
+	BufFileWrite(
+			file,
+			tp_finish_field_starts(&fields, &header),
+			ctx->field_count * sizeof(uint32));
+	current_offset += ctx->field_count *
+					  (sizeof(TpSegmentFieldStats) + sizeof(uint32));
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = current_offset;
