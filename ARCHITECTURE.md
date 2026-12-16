@@ -288,7 +288,12 @@ The ranking contract:
   the ordered index scan's scores, in its order apart from ties, for the
   scan's candidates. A generic plan resolves an index name written literally
   in `bm25_query()` or `to_bm25query()`, but cannot see one inside a prepared
-  `$1::bm25query` value. A sibling or inheritance-child index (including a
+  `$1::bm25query` value. `bm25_query()` is `STABLE`: a prepared constructor
+  resolves the name again on execution. For a score with constant arguments
+  the planner can instead fold the constructor and record the index as a
+  plan dependency, so renaming or dropping it invalidates the plan. An
+  already stored query keeps its original index identity.
+  A sibling or inheritance-child index (including a
   TimescaleDB chunk index) serves a query that names another index only when
   it is scored with the same analyzers and BM25 parameters: identical keys,
   expressions, predicate, per-key `text_config`, `k1` and `b` as persisted at

@@ -49,6 +49,29 @@ BEGIN
     END IF;
 END $$;
 RESET enable_seqscan;
+
+-- A prepared constructor resolves the current index, while an already
+-- stored query still names the original index after a rename.
+CREATE TEMP TABLE mf_saved(q bm25query);
+PREPARE mf_save AS INSERT INTO mf_saved
+    VALUES (bm25_query('mf_two_orders_idx', bm25_field(2, 'beta')));
+-- A folded score also depends on the index even with no table scan.
+PREPARE mf_score AS SELECT (v <@> bm25_query('mf_two_orders_idx',
+    bm25_field(2, 'beta'))) IS NOT NULL AS scored FROM (VALUES ('beta')) t(v);
+EXECUTE mf_save;
+EXECUTE mf_score \gset
+\echo Scored: :scored
+ALTER INDEX mf_two_orders_idx RENAME TO mf_original_idx;
+CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title)
+WITH (text_config = 'simple');
+EXECUTE mf_save;
+EXECUTE mf_score;
+SELECT count(*) AS saved, bool_and(q::text LIKE '%mf_original_idx:%') AS old
+FROM mf_saved \gset
+\echo Saved queries: :saved original index: :old
+DEALLOCATE mf_save;
+DEALLOCATE mf_score;
+DROP TABLE mf_saved;
 DROP TABLE mf_two_orders;
 
 \set ECHO none

@@ -111,7 +111,7 @@ LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE FUNCTION @extschema@.bm25_query(index_name text, VARIADIC clauses @extschema@.bm25field[])
 RETURNS @extschema@.bm25query
 AS 'MODULE_PATHNAME', 'bm25_query'
-LANGUAGE C IMMUTABLE PARALLEL SAFE;
+LANGUAGE C STABLE PARALLEL SAFE;
 
 -- Convert text to bm25query
 CREATE FUNCTION @extschema@.to_bm25query(input_text text)

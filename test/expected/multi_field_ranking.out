@@ -51,6 +51,36 @@ BEGIN
     END IF;
 END $$;
 RESET enable_seqscan;
+-- A prepared constructor resolves the current index, while an already
+-- stored query still names the original index after a rename.
+CREATE TEMP TABLE mf_saved(q bm25query);
+PREPARE mf_save AS INSERT INTO mf_saved
+    VALUES (bm25_query('mf_two_orders_idx', bm25_field(2, 'beta')));
+-- A folded score also depends on the index even with no table scan.
+PREPARE mf_score AS SELECT (v <@> bm25_query('mf_two_orders_idx',
+    bm25_field(2, 'beta'))) IS NOT NULL AS scored FROM (VALUES ('beta')) t(v);
+EXECUTE mf_save;
+EXECUTE mf_score \gset
+\echo Scored: :scored
+Scored: t
+ALTER INDEX mf_two_orders_idx RENAME TO mf_original_idx;
+CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title)
+WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation mf_two_orders_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=1.00
+EXECUTE mf_save;
+ERROR:  bm25 field position 2 exceeds index field count 1
+EXECUTE mf_score;
+ERROR:  bm25 field position 2 exceeds index field count 1
+SELECT count(*) AS saved, bool_and(q::text LIKE '%mf_original_idx:%') AS old
+FROM mf_saved \gset
+\echo Saved queries: :saved original index: :old
+Saved queries: 1 original index: t
+DEALLOCATE mf_save;
+DEALLOCATE mf_score;
+DROP TABLE mf_saved;
 DROP TABLE mf_two_orders;
 \set ECHO none
 SET pg_textsearch.memtable_pages_threshold = 0;

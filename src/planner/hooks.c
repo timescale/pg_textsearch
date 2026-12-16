@@ -43,6 +43,7 @@
 #include <optimizer/pathnode.h>
 #include <optimizer/paths.h>
 #include <optimizer/plancat.h>
+#include <optimizer/planmain.h>
 #include <optimizer/planner.h>
 #include <parser/analyze.h>
 #include <parser/parse_agg.h>
@@ -817,6 +818,38 @@ create_opexpr(Oid opno, Node *left, Node *right, Oid inputcollid, int location)
 }
 
 /*
+ * bm25_query resolves a name, so it is STABLE, not IMMUTABLE. Only a
+ * score's constant RHS needs folding for field binding and Boolean paths.
+ * At parse time use it for validation only; never save it in the Query.
+ */
+static Node *
+simplify_score_query(Node *right, BM25OidCache *oids, PlannerInfo *root)
+{
+	Node	 *simple = eval_const_expressions(root, right);
+	FuncExpr *func;
+	Const	 *value;
+
+	if (!IsA(simple, FuncExpr))
+		return simple;
+	func = (FuncExpr *)simple;
+	if (func->funcid != oids->bm25_query_func_oid ||
+		list_length(func->args) != 2 || !IsA(linitial(func->args), Const) ||
+		!IsA(lsecond(func->args), Const))
+		return simple;
+	value = (Const *)evaluate_expr(
+			(Expr *)func, func->funcresulttype, -1, func->funccollid);
+	if (root && !value->constisnull)
+	{
+		TpQuery *query = (TpQuery *)DatumGetPointer(value->constvalue);
+
+		record_plan_function_dependency(root, func->funcid);
+		root->glob->relationOids = list_append_unique_oid(
+				root->glob->relationOids, get_tpquery_index_oid(query));
+	}
+	return (Node *)value;
+}
+
+/*
  * Transform text <@> bm25query with unresolved index.
  * Returns transformed OpExpr or NULL if no transformation needed.
  * Also validates that explicit indexes are on the correct column.
@@ -844,7 +877,7 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 
 	/* Try to simplify function calls (e.g., to_bm25query()) to constants */
 	if (IsA(right, FuncExpr))
-		right = eval_const_expressions(NULL, right);
+		right = simplify_score_query(right, oids, NULL);
 
 	if (!IsA(right, Const))
 		return NULL;
@@ -4797,11 +4830,20 @@ typedef struct CollectExplicitIndexContext
 	List		 *requirements; /* List of ExplicitIndexRequirement */
 } CollectExplicitIndexContext;
 
-/* Detect BM25 operators, including those in nested queries. */
-static bool
-has_bm25_operator_walker(Node *node, void *context)
+typedef struct ScorePreparation
 {
-	BM25OidCache *oids = context;
+	BM25OidCache *oids;
+	ParamListInfo params;
+	PlannerInfo	 *root;
+	bool		  found;
+} ScorePreparation;
+
+/* Only the planner's copy can contain a folded, index-dependent value. */
+static bool
+prepare_score_walker(Node *node, void *context)
+{
+	ScorePreparation *prep = context;
+	BM25OidCache	 *oids = prep->oids;
 
 	if (node == NULL)
 		return false;
@@ -4810,18 +4852,39 @@ has_bm25_operator_walker(Node *node, void *context)
 	{
 		OpExpr *opexpr = (OpExpr *)node;
 
-		if (opexpr->opno == oids->text_tpquery_operator_oid ||
-			opexpr->opno == oids->textarray_tpquery_operator_oid ||
-			opexpr->opno == oids->text_text_operator_oid ||
-			opexpr->opno == oids->textarray_text_operator_oid)
-			return true;
+		if (is_bm25_score_opexpr(node, oids))
+		{
+			Node *right = lsecond(opexpr->args);
+
+			prep->found = true;
+			if (IsA(right, FuncExpr) &&
+				((FuncExpr *)right)->funcid == oids->bm25_query_func_oid)
+			{
+				/*
+				 * As in expression_planner_with_deps, also allowing core
+				 * to fold PARAM_FLAG_CONST arguments of custom plans.
+				 */
+				if (!prep->root)
+				{
+					prep->root					  = makeNode(PlannerInfo);
+					prep->root->glob			  = makeNode(PlannerGlobal);
+					prep->root->glob->boundParams = prep->params;
+				}
+				right = simplify_score_query(right, oids, prep->root);
+				if (IsA(right, Const))
+					lsecond(opexpr->args) = right;
+			}
+		}
+		else if (
+				opexpr->opno == oids->text_text_operator_oid ||
+				opexpr->opno == oids->textarray_text_operator_oid)
+			prep->found = true;
 	}
 
 	if (IsA(node, Query))
-		return query_tree_walker(
-				(Query *)node, has_bm25_operator_walker, oids, 0);
+		return query_tree_walker((Query *)node, prepare_score_walker, prep, 0);
 
-	return expression_tree_walker(node, has_bm25_operator_walker, oids);
+	return expression_tree_walker(node, prepare_score_walker, prep);
 }
 
 /*
@@ -5681,7 +5744,7 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	bool			 query_has_bm25_operators;
+	ScorePreparation prep = {.oids = &oid_cache, .params = boundParams};
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -5703,9 +5766,8 @@ tp_planner_hook(
 	/* Each recursive planner call owns its context, including calls that
 	 * contain no BM25 operators. Query-level requirements are collected in
 	 * the path hook from the PlannerInfo being processed. */
-	query_has_bm25_operators =
-			has_bm25_operator_walker((Node *)parse, &oid_cache);
-	if (query_has_bm25_operators)
+	prepare_score_walker((Node *)parse, &prep);
+	if (prep.found)
 	{
 		PartitionScoreContext context = {.oids = &oid_cache};
 
@@ -5731,7 +5793,7 @@ tp_planner_hook(
 
 	/* A nested planner call restores its caller's carry state. */
 	saved_carry_oids	 = partition_carry_oids;
-	partition_carry_oids = query_has_bm25_operators ? &oid_cache : NULL;
+	partition_carry_oids = prep.found ? &oid_cache : NULL;
 
 	/* Call previous hook or standard planner */
 	PG_TRY();
@@ -5761,6 +5823,14 @@ tp_planner_hook(
 	}
 	PG_END_TRY();
 
+	if (prep.root)
+	{
+		result->relationOids = list_concat(
+				result->relationOids, prep.root->glob->relationOids);
+		result->invalItems =
+				list_concat(result->invalItems, prep.root->glob->invalItems);
+	}
+
 	/*
 	 * Post-process the plan if it may have BM25 index scans.
 	 *
@@ -5768,7 +5838,7 @@ tp_planner_hook(
 	 * current query contains BM25 operators. This avoids expensive
 	 * syscache lookups in plan_has_bm25_indexscan() for non-BM25 queries.
 	 */
-	if (query_has_bm25_operators && result->planTree != NULL &&
+	if (prep.found && result->planTree != NULL &&
 		plannedstmt_has_bm25_indexscan(result, &oid_cache))
 	{
 		ListCell *lc;
@@ -5808,7 +5878,7 @@ tp_planner_hook(
 		}
 	}
 
-	if (query_has_bm25_operators)
+	if (prep.found)
 	{
 		ListCell *lc;
 
