@@ -54,6 +54,7 @@
 #include <parser/parse_func.h>
 #include <parser/parse_oper.h>
 #include <parser/parse_relation.h>
+#include <parser/parser.h>
 #include <parser/parsetree.h>
 #include <partitioning/partdesc.h>
 #include <partitioning/partprune.h>
@@ -178,6 +179,7 @@ typedef struct PlanningContext
 
 static PlanningContext	   *current_planning_context = NULL;
 static needs_fmgr_hook_type prev_needs_fmgr_hook	 = NULL;
+static Oid					planning_field_oid		 = InvalidOid;
 
 /*
  * Context for query tree mutation
@@ -860,6 +862,76 @@ tp_scan_query_constant(Node *right)
 }
 
 /*
+ * coerce_to_target_type drops outer COLLATEs when casting to float8.
+ * Peel them before simplification turns them into a Const or RelabelType.
+ * Keep the collation of the underlying expression, including a column.
+ */
+static Node *
+field_weight_arg(FuncExpr *field)
+{
+	ListCell *lc;
+
+	if (list_length(field->args) != 3)
+		return NULL;
+	foreach (lc, field->args)
+	{
+		Node		 *arg	= lfirst(lc);
+		NamedArgExpr *named = IsA(arg, NamedArgExpr) ? (NamedArgExpr *)arg
+													 : NULL;
+
+		if ((named ? named->argnumber : foreach_current_index(lc)) != 2)
+			continue;
+		if (named)
+			arg = (Node *)named->arg;
+		while (IsA(arg, CollateExpr))
+			arg = (Node *)((CollateExpr *)arg)->arg;
+		if (named)
+			named->arg = (Expr *)arg;
+		else
+			lfirst(lc) = arg;
+		return arg;
+	}
+	return NULL;
+}
+
+/* Post-parse literal inspection precedes the normal planner pass. */
+static bool
+prepare_literal_weight(Node *node, void *context)
+{
+	BM25OidCache *oids = context;
+
+	if (!node)
+		return false;
+	if (IsA(node, FuncExpr) &&
+		((FuncExpr *)node)->funcid == oids->bm25_field_func_oid)
+		field_weight_arg((FuncExpr *)node);
+	return expression_tree_walker(node, prepare_literal_weight, context);
+}
+
+/* We also simplify score inputs outside standard_planner. The same SQL
+ * function boundaries must hold here, including during index checks. */
+static Node *
+fold_score_expression(Node *node, BM25OidCache *oids)
+{
+	Oid	  saved = planning_field_oid;
+	Node *result;
+
+	if (saved == oids->bm25_field_func_oid)
+		return eval_const_expressions(NULL, node);
+	planning_field_oid = oids->bm25_field_func_oid;
+	PG_TRY();
+	{
+		result = eval_const_expressions(NULL, node);
+	}
+	PG_FINALLY();
+	{
+		planning_field_oid = saved;
+	}
+	PG_END_TRY();
+	return result;
+}
+
+/*
  * Transform text <@> bm25query with unresolved index.
  * Returns transformed OpExpr or NULL if no transformation needed.
  * Also validates that explicit indexes are on the correct column.
@@ -887,7 +959,10 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 
 	/* Try to simplify function calls (e.g., to_bm25query()) to constants */
 	if (IsA(right, FuncExpr))
-		right = eval_const_expressions(NULL, right);
+	{
+		prepare_literal_weight(right, oids);
+		right = fold_score_expression(right, oids);
+	}
 	constNode = tp_scan_query_constant(right);
 	if (!constNode || constNode->consttype != oids->tpquery_type_oid ||
 		constNode->constisnull)
@@ -1768,7 +1843,7 @@ score_needs_partition_context(OpExpr *op, BM25OidCache *oids)
 	right = lsecond(op->args);
 	/* The parser leaves to_bm25query('...', 'index') calls unfolded. */
 	if (!IsA(right, Const))
-		right = eval_const_expressions(NULL, right);
+		right = fold_score_expression(right, oids);
 	if (IsA(right, Const))
 	{
 		Const	*value = (Const *)right;
@@ -3481,7 +3556,7 @@ bare_partition_leaves(Relation parent, Index rti, List *quals, List *sources)
 }
 
 static List *
-bare_partition_sources(List *scans)
+bare_partition_sources(List *scans, BM25OidCache *oids)
 {
 	List	 *sources = NIL;
 	ListCell *lc;
@@ -3494,7 +3569,7 @@ bare_partition_sources(List *scans)
 		Oid		 relid	= rt_fetch(rti, query->rtable)->relid;
 		Relation parent = table_open(relid, NoLock);
 		Expr	*qual	= (Expr *)
-				eval_const_expressions(NULL, query->jointree->quals);
+				fold_score_expression(query->jointree->quals, oids);
 
 		sources = bare_partition_leaves(
 				parent, rti, make_ands_implicit(qual), sources);
@@ -4287,7 +4362,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 			desc |= TP_ANCHOR_MIXED;
 			binding.columns = list_concat(
 					binding.columns,
-					bare_partition_sources(binding.partitions));
+					bare_partition_sources(binding.partitions, context->oids));
 		}
 		op->args =
 				lappend(op->args,
@@ -4464,7 +4539,7 @@ extract_tpquery_from_expr(Node *node, BM25OidCache *oids)
 			Node *right = lsecond(opexpr->args);
 
 			if (IsA(right, FuncExpr))
-				right = eval_const_expressions(NULL, right);
+				right = fold_score_expression(right, oids);
 
 			if (IsA(right, Const))
 			{
@@ -4907,40 +4982,29 @@ score_preparation_root(ScorePreparation *prep)
  * the whole field to a constant. The float8 input function is built in.
  */
 static void
-record_weight_cast(FuncExpr *field, ScorePreparation *prep)
+prepare_weight_cast(FuncExpr *field, ScorePreparation *prep)
 {
-	ListCell *lc;
-	Oid		  type;
-	Oid		  funcid;
-	bool	  varlena;
+	Node *arg = field_weight_arg(field);
+	Oid	  type;
+	Oid	  funcid;
+	bool  varlena;
 
-	if (list_length(field->args) != 3)
+	if (!arg)
 		return;
-	foreach (lc, field->args)
+	type = getBaseType(exprType(arg));
+	if (type == FLOAT8OID)
+		return;
+	switch (find_coercion_pathway(FLOAT8OID, type, COERCION_EXPLICIT, &funcid))
 	{
-		Node *arg = lfirst(lc);
-		int	  pos = IsA(arg, NamedArgExpr) ? ((NamedArgExpr *)arg)->argnumber
-										   : foreach_current_index(lc);
-
-		if (pos != 2)
-			continue;
-		type = getBaseType(exprType(arg));
-		if (type == FLOAT8OID)
-			return;
-		switch (find_coercion_pathway(
-				FLOAT8OID, type, COERCION_EXPLICIT, &funcid))
-		{
-		case COERCION_PATH_FUNC:
-			break;
-		case COERCION_PATH_COERCEVIAIO:
-			getTypeOutputInfo(type, &funcid, &varlena);
-			break;
-		default:
-			return;
-		}
-		record_plan_function_dependency(score_preparation_root(prep), funcid);
+	case COERCION_PATH_FUNC:
+		break;
+	case COERCION_PATH_COERCEVIAIO:
+		getTypeOutputInfo(type, &funcid, &varlena);
+		break;
+	default:
 		return;
 	}
+	record_plan_function_dependency(score_preparation_root(prep), funcid);
 }
 
 /*
@@ -5000,7 +5064,7 @@ prepare_score_walker(Node *node, void *context)
 
 	if (IsA(node, FuncExpr) &&
 		((FuncExpr *)node)->funcid == oids->bm25_field_func_oid)
-		record_weight_cast((FuncExpr *)node, prep);
+		prepare_weight_cast((FuncExpr *)node, prep);
 	else if (IsA(node, OpExpr))
 	{
 		OpExpr *opexpr = (OpExpr *)node;
@@ -5038,26 +5102,122 @@ prepare_score_walker(Node *node, void *context)
 static void
 tp_executor_start(QueryDesc *query, int eflags)
 {
-	ExecutorStart_hook_type start = prev_executor_start
-										  ? prev_executor_start
-										  : standard_ExecutorStart;
-	PlanningContext		   *saved = current_planning_context;
+	ExecutorStart_hook_type start		= prev_executor_start
+												? prev_executor_start
+												: standard_ExecutorStart;
+	PlanningContext		   *saved		= current_planning_context;
+	Oid						saved_field = planning_field_oid;
 
-	if (!saved || !saved->functions)
+	if ((!saved || !saved->functions) && !OidIsValid(saved_field))
 	{
 		start(query, eflags);
 		return;
 	}
 	current_planning_context = NULL;
+	planning_field_oid		 = InvalidOid;
 	PG_TRY();
 	{
 		start(query, eflags);
 	}
 	PG_FINALLY();
 	{
+		planning_field_oid		 = saved_field;
 		current_planning_context = saved;
 	}
 	PG_END_TRY();
+}
+
+/*
+ * Scalar SQL inlining simplifies the body before our planner can see
+ * the weight. Keep weighted constructors in their own plan. Inspect
+ * only the target list of a possible inline SELECT, without resolving
+ * polymorphic arguments or evaluating caller expressions.
+ */
+static bool
+contains_weight(Node *node, void *raw)
+{
+	if (!node)
+		return false;
+	if (raw)
+	{
+		if (IsA(node, FuncCall))
+		{
+			FuncCall *call = (FuncCall *)node;
+
+			if (list_length(call->args) == 3 &&
+				strcmp(strVal(llast(call->funcname)), "bm25_field") == 0)
+				return true;
+		}
+		return raw_expression_tree_walker(node, contains_weight, raw);
+	}
+	if (IsA(node, FuncExpr) &&
+		((FuncExpr *)node)->funcid == planning_field_oid &&
+		list_length(((FuncExpr *)node)->args) == 3)
+		return true;
+	return expression_tree_walker(node, contains_weight, raw);
+}
+
+static bool
+sql_body_has_weight(HeapTuple tuple)
+{
+	bool  isnull;
+	Datum body =
+			SysCacheGetAttr(PROCOID, tuple, Anum_pg_proc_prosqlbody, &isnull);
+	Node *stmt;
+
+	if (isnull)
+	{
+		Datum src =
+				SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc);
+		char	   *sql = TextDatumGetCString(src);
+		const char *p	= sql;
+		List	   *stmts;
+
+		/* Avoid parsing unrelated functions. A Unicode-escaped identifier
+		 * may spell the name without containing it literally. */
+		while (*p && pg_strncasecmp(p, "bm25_field", 10) != 0 &&
+			   pg_strncasecmp(p, "U&\"", 3) != 0)
+			p++;
+		if (!*p)
+			return false;
+		stmts = raw_parser(sql, RAW_PARSE_DEFAULT);
+		if (list_length(stmts) != 1)
+			return false;
+		stmt = linitial_node(RawStmt, stmts)->stmt;
+		return IsA(stmt, SelectStmt) && !((SelectStmt *)stmt)->fromClause &&
+			   contains_weight((Node *)((SelectStmt *)stmt)->targetList, stmt);
+	}
+
+	/* RETURN stores one Query; BEGIN ATOMIC stores a list of statements. */
+	stmt = stringToNode(TextDatumGetCString(body));
+	if (IsA(stmt, List))
+	{
+		List *stmts = linitial_node(List, (List *)stmt);
+
+		if (list_length(stmts) != 1)
+			return false;
+		stmt = linitial(stmts);
+	}
+	return IsA(stmt, Query) && !((Query *)stmt)->rtable &&
+		   contains_weight((Node *)((Query *)stmt)->targetList, NULL);
+}
+
+static bool
+scalar_weight_wrapper(Oid funcid)
+{
+	HeapTuple	 tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	Form_pg_proc proc;
+	bool		 veto;
+
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for function %u", funcid);
+	proc = (Form_pg_proc)GETSTRUCT(tuple);
+	veto = proc->prolang == SQLlanguageId && !proc->proretset &&
+		   proc->prokind == PROKIND_FUNCTION && !proc->prosecdef &&
+		   heap_attisnull(tuple, Anum_pg_proc_proconfig, NULL) &&
+		   sql_body_has_weight(tuple);
+	ReleaseSysCache(tuple);
+	return veto;
 }
 
 /*
@@ -5079,6 +5239,9 @@ tp_needs_fmgr_hook(Oid funcid)
 	ListCell		 *lc;
 
 	if (prev_needs_fmgr_hook && prev_needs_fmgr_hook(funcid))
+		return true;
+	if (OidIsValid(planning_field_oid) && funcid >= FirstNormalObjectId &&
+		scalar_weight_wrapper(funcid))
 		return true;
 	if (!context || context->probing || !context->functions)
 		return false;
@@ -5161,7 +5324,7 @@ collect_explicit_indexes_walker(Node *node, void *context_arg)
 			 * to a Const.
 			 */
 			if (IsA(right, FuncExpr))
-				right = eval_const_expressions(NULL, right);
+				right = fold_score_expression(right, context->oid_cache);
 
 			if (IsA(right, Const))
 			{
@@ -5982,7 +6145,8 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	ScorePreparation prep = {.oids = &oid_cache};
+	Oid				 saved_field_oid = planning_field_oid;
+	ScorePreparation prep			 = {.oids = &oid_cache};
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -6036,6 +6200,7 @@ tp_planner_hook(
 	/* A nested planner call restores its caller's carry state. */
 	saved_carry_oids	 = partition_carry_oids;
 	partition_carry_oids = prep.found ? &oid_cache : NULL;
+	planning_field_oid	 = oid_cache.bm25_field_func_oid;
 
 	/* Call previous hook or standard planner */
 	PG_TRY();
@@ -6055,6 +6220,7 @@ tp_planner_hook(
 	}
 	PG_FINALLY();
 	{
+		planning_field_oid		 = saved_field_oid;
 		partition_carry_oids	 = saved_carry_oids;
 		current_planning_context = saved_context;
 		if (planning_cache != NULL)

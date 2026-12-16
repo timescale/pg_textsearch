@@ -1281,31 +1281,32 @@ tpquery_send(PG_FUNCTION_ARGS)
 static bool
 bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 {
-	FuncExpr *call		= (FuncExpr *)fcinfo->flinfo->fn_expr;
-	Oid		  orig_type = get_fn_expr_argtype(fcinfo->flinfo, 2);
-	Oid		  type;
+	FuncExpr *call = (FuncExpr *)fcinfo->flinfo->fn_expr;
+	Oid		  type = get_fn_expr_argtype(fcinfo->flinfo, 2);
+	Node	 *arg;
 	bool	  isnull = PG_ARGISNULL(2);
 	Node	 *expr;
 	Query	 *query;
 	Const	 *result;
 
-	if (!OidIsValid(orig_type) || !IsA(call, FuncExpr))
+	if (!OidIsValid(type) || !IsA(call, FuncExpr))
 		elog(ERROR, "could not determine the bm25_field weight type");
-	type = getBaseType(orig_type);
-	if (type == FLOAT8OID)
+	if (getBaseType(type) == FLOAT8OID)
 	{
 		if (!isnull)
 			*weight = PG_GETARG_FLOAT8(2);
 		return !isnull;
 	}
 
-	/* PG_GET_COLLATION() can reflect the query text, not the weight. */
+	/* Preserve the input domain for polymorphic casts. PG_GET_COLLATION()
+	 * can reflect the query text, not the weight. */
+	arg	 = lthird(call->args);
 	expr = coerce_to_target_type(
 			NULL,
 			(Node *)makeConst(
 					type,
-					-1,
-					exprCollation(lthird(call->args)),
+					exprTypmod(arg),
+					exprCollation(arg),
 					get_typlen(type),
 					isnull ? (Datum)0 : PG_GETARG_DATUM(2),
 					isnull,
@@ -1320,7 +1321,7 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 		ereport(ERROR,
 				(errcode(ERRCODE_CANNOT_COERCE),
 				 errmsg("cannot cast type %s to %s",
-						format_type_be(orig_type),
+						format_type_be(type),
 						format_type_be(FLOAT8OID))));
 	assign_expr_collations(NULL, expr);
 	query			   = makeNode(Query);
@@ -1333,7 +1334,7 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cast from type %s to %s is not immutable and "
 						"parallel safe",
-						format_type_be(orig_type),
+						format_type_be(type),
 						format_type_be(FLOAT8OID)),
 				 errdetail(
 						 "bm25_field is immutable and parallel safe, so "

@@ -610,17 +610,67 @@ CREATE FUNCTION binary_io_grade(w varchar) RETURNS float8
     SELECT CASE COLLATION FOR (w) WHEN '"C"' THEN 7::float8 ELSE 2 END
 $$;
 CREATE CAST (varchar AS float8) WITH FUNCTION binary_io_grade(varchar);
-CREATE TEMP TABLE binary_io_grades(w varchar COLLATE "C");
-INSERT INTO binary_io_grades VALUES ('Z');
+CREATE DOMAIN binary_io_grade_type AS varchar;
+CREATE TEMP TABLE binary_io_grades(w varchar COLLATE "C",
+    p varchar COLLATE "POSIX", d binary_io_grade_type);
+INSERT INTO binary_io_grades VALUES ('Z', 'Z', 'Z');
 SELECT w::float8 AS direct,
        (bm25_field(1, 'a' COLLATE "POSIX", w)).weight AS implicit,
        (bm25_field(1, 'a', w::float8)).weight AS explicit
 FROM binary_io_grades \gset
 \echo Collated weight: :direct :implicit :explicit
 Collated weight: 7 7 7
-DROP TABLE binary_io_grades;
+-- A cast to a noncollatable type drops an outer COLLATE clause.
+SELECT (p COLLATE "C")::float8 AS direct,
+       (bm25_field(1, 'a', p COLLATE "C")).weight AS implicit,
+       (bm25_field(weight => w COLLATE "POSIX", field_position => 1,
+                   query_text => 'a')).weight AS named,
+       (w COLLATE "POSIX")::float8 AS explicit
+FROM binary_io_grades \gset
+\echo Outer COLLATE: :direct :implicit :named :explicit
+Outer COLLATE: 2 2 7 7
+-- Inlining either SQL body would fold the COLLATE before the cast.
+CREATE FUNCTION binary_io_wrapped(w varchar) RETURNS float8
+    LANGUAGE sql STABLE AS $$
+    SELECT (bm25_field(1, 'a', w COLLATE "C")).weight
+$$;
+CREATE FUNCTION binary_io_return(w varchar) RETURNS float8
+    LANGUAGE sql STABLE RETURN (bm25_field(1, 'a', w COLLATE "C")).weight;
+SELECT binary_io_wrapped(p) AS wrapped, binary_io_return(p) AS stored
+FROM binary_io_grades \gset
+\echo Wrapped weight: :wrapped :stored
+Wrapped weight: 2 2
+DROP FUNCTION binary_io_wrapped(varchar), binary_io_return(varchar);
+-- Even the parser's literal index check must use the uncollated weight.
+CREATE OR REPLACE FUNCTION binary_io_grade(w varchar) RETURNS float8
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE COLLATION FOR (w) WHEN '"C"' THEN -1::float8 ELSE 2 END
+$$;
+SELECT count(*) AS n FROM (
+    SELECT 1 FROM binary_io_docs ORDER BY title <@>
+        bm25_query('binary_io_idx',
+                   bm25_field(1, 'hello', 'Z'::varchar COLLATE "C"))
+    LIMIT 1
+) ranked \gset
+\echo Literal weight: :n
+Literal weight: 1
 DROP CAST (varchar AS float8);
 DROP FUNCTION binary_io_grade(varchar);
+-- A polymorphic cast sees the domain, not just its underlying varchar.
+CREATE FUNCTION binary_io_grade(anyelement) RETURNS float8
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE WHEN pg_typeof($1) = 'binary_io_grade_type'::regtype
+                THEN 7::float8 ELSE 2 END
+$$;
+CREATE CAST (varchar AS float8) WITH FUNCTION binary_io_grade(anyelement);
+SELECT d::float8 AS direct, (bm25_field(1, 'a', d)).weight AS implicit
+FROM binary_io_grades \gset
+\echo Domain weight: :direct :implicit
+Domain weight: 7 7
+DROP CAST (varchar AS float8);
+DROP FUNCTION binary_io_grade(anyelement);
+DROP TABLE binary_io_grades;
+DROP DOMAIN binary_io_grade_type;
 -- A function cast needs EXECUTE on its function, in bm25_field as in SQL
 CREATE TYPE binary_io_boxed AS (v float8);
 CREATE FUNCTION binary_io_unbox(binary_io_boxed) RETURNS float8

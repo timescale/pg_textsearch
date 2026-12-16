@@ -270,8 +270,13 @@ The ranking contract:
   A weight of another type is cast to `double precision` inside the
   constructor, which is `IMMUTABLE PARALLEL SAFE`, so that hidden cast must
   be immutable and parallel safe too (every built-in numeric, text and
-  `jsonb` cast is). The planner records the cast function dependency so a
-  replacement invalidates a cached weight. For other casts, write
+  `jsonb` cast is). The cast sees the original domain and the weight
+  expression's collation. As with `weight::double precision`, PostgreSQL
+  drops an outer `COLLATE` on the weight, not the column's own collation.
+  A scalar SQL wrapper with a three-argument `bm25_field` call keeps its
+  own plan so inlining cannot fold away that distinction. The planner
+  records the cast function dependency so a replacement invalidates a
+  cached weight. For other casts, write
   `weight::double precision` explicitly so the planner can respect the
   cast's volatility and parallel safety;
 - the `ORDER BY` left operand must be the index's *first* key. Anchoring on a
