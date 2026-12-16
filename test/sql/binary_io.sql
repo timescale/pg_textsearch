@@ -348,6 +348,23 @@ SELECT bm25_field(1, 'alpha', '{1}'::binary_io_ints);
 DROP DOMAIN binary_io_ints;
 DROP DOMAIN binary_io_weight;
 
+-- The cast sees the weight's collation, not the search text's.
+CREATE FUNCTION binary_io_grade(w varchar) RETURNS float8
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT CASE COLLATION FOR (w) WHEN '"C"' THEN 7::float8 ELSE 2 END
+$$;
+CREATE CAST (varchar AS float8) WITH FUNCTION binary_io_grade(varchar);
+CREATE TEMP TABLE binary_io_grades(w varchar COLLATE "C");
+INSERT INTO binary_io_grades VALUES ('Z');
+SELECT w::float8 AS direct,
+       (bm25_field(1, 'a' COLLATE "POSIX", w)).weight AS implicit,
+       (bm25_field(1, 'a', w::float8)).weight AS explicit
+FROM binary_io_grades \gset
+\echo Collated weight: :direct :implicit :explicit
+DROP TABLE binary_io_grades;
+DROP CAST (varchar AS float8);
+DROP FUNCTION binary_io_grade(varchar);
+
 -- A function cast needs EXECUTE on its function, in bm25_field as in SQL
 CREATE TYPE binary_io_boxed AS (v float8);
 CREATE FUNCTION binary_io_unbox(binary_io_boxed) RETURNS float8

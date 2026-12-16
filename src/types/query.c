@@ -33,11 +33,13 @@
 #include <mb/pg_wchar.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
+#include <nodes/nodeFuncs.h>
 #include <nodes/pg_list.h>
 #include <nodes/value.h>
 #include <optimizer/clauses.h>
 #include <optimizer/optimizer.h>
 #include <parser/parse_coerce.h>
+#include <parser/parse_collate.h>
 #include <tsearch/ts_type.h>
 #include <utils/array.h>
 #include <utils/builtins.h>
@@ -1279,14 +1281,15 @@ tpquery_send(PG_FUNCTION_ARGS)
 static bool
 bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 {
-	Oid	   orig_type = get_fn_expr_argtype(fcinfo->flinfo, 2);
-	Oid	   type;
-	bool   isnull = PG_ARGISNULL(2);
-	Node  *expr;
-	Query *query;
-	Const *result;
+	FuncExpr *call		= (FuncExpr *)fcinfo->flinfo->fn_expr;
+	Oid		  orig_type = get_fn_expr_argtype(fcinfo->flinfo, 2);
+	Oid		  type;
+	bool	  isnull = PG_ARGISNULL(2);
+	Node	 *expr;
+	Query	 *query;
+	Const	 *result;
 
-	if (!OidIsValid(orig_type))
+	if (!OidIsValid(orig_type) || !IsA(call, FuncExpr))
 		elog(ERROR, "could not determine the bm25_field weight type");
 	type = getBaseType(orig_type);
 	if (type == FLOAT8OID)
@@ -1296,13 +1299,13 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 		return !isnull;
 	}
 
-	/* The executor checks EXECUTE on a cast function, as SQL would. */
+	/* PG_GET_COLLATION() can reflect the query text, not the weight. */
 	expr = coerce_to_target_type(
 			NULL,
 			(Node *)makeConst(
 					type,
 					-1,
-					InvalidOid,
+					exprCollation(lthird(call->args)),
 					get_typlen(type),
 					isnull ? (Datum)0 : PG_GETARG_DATUM(2),
 					isnull,
@@ -1319,6 +1322,7 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 				 errmsg("cannot cast type %s to %s",
 						format_type_be(orig_type),
 						format_type_be(FLOAT8OID))));
+	assign_expr_collations(NULL, expr);
 	query			   = makeNode(Query);
 	query->commandType = CMD_SELECT;
 	query->targetList  = list_make1(
@@ -1336,6 +1340,7 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 						 "the casts it applies must be too."),
 				 errhint("Cast the weight explicitly, as weight::double "
 						 "precision.")));
+	/* The executor checks EXECUTE on a cast function, as SQL would. */
 	result = (Const *)evaluate_expr((Expr *)expr, FLOAT8OID, -1, InvalidOid);
 	if (!result->constisnull)
 		*weight = DatumGetFloat8(result->constvalue);
