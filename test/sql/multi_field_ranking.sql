@@ -1991,6 +1991,19 @@ SELECT array_agg(n ORDER BY pos) AS sizes FROM (
     FROM mf_win GROUP BY lower(ordinary),s ORDER BY s
 ) w \gset
 \echo Grouped expression window: :sizes
+-- Sorting the GROUPING bitmap must not turn the scalar group key into a
+-- rank. The two titles for body 'running' score differently as text.
+SELECT array_agg(n ORDER BY mask,body,n) AS sizes FROM (
+    SELECT body, grouping(:mf_t) AS mask, count(*) AS n FROM mf_win
+    GROUP BY GROUPING SETS ((body,:mf_t),(body)) ORDER BY mask,body,n
+) w \gset
+\echo Grouping mask: :sizes
+-- The window needs only the bitmap, not the ungrouped scalar input.
+SELECT array_agg(pos ORDER BY s) AS ranks FROM (
+    SELECT :mf_t AS s, dense_rank() OVER (ORDER BY grouping(:mf_t)) pos
+    FROM mf_win GROUP BY GROUPING SETS ((:mf_t),()) ORDER BY s
+) w \gset
+\echo Grouping mask window: :ranks
 DROP TABLE mf_win;
 -- Only the rank is nullable in the second grouping set, not its field.
 SELECT count(*) AS rows, count(s) AS ranks, max(pos) AS last FROM (

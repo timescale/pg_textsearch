@@ -1762,6 +1762,15 @@ typedef struct ScoreSourceContext
 	Var *source;
 } ScoreSourceContext;
 
+/* Aggregates, windows and subqueries evaluate other rows. GROUPING reads
+ * a bitmap; its arguments name keys but are never evaluated. */
+static bool
+score_walk_boundary(Node *node)
+{
+	return IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, SubLink) ||
+		   IsA(node, GroupingFunc);
+}
+
 static bool
 score_source_walker(Node *node, void *arg)
 {
@@ -1769,8 +1778,7 @@ score_source_walker(Node *node, void *arg)
 
 	if (node == NULL)
 		return false;
-	if (IsA(node, Aggref) || IsA(node, WindowFunc) || IsA(node, SubLink) ||
-		IsA(node, PlaceHolderVar))
+	if (score_walk_boundary(node) || IsA(node, PlaceHolderVar))
 		return true;
 	if (IsA(node, Var))
 	{
@@ -1966,8 +1974,7 @@ reject_unbound_score(Node *expr, void *arg)
 {
 	PartitionScoreContext *context = arg;
 
-	if (expr == NULL || IsA(expr, Aggref) || IsA(expr, WindowFunc) ||
-		IsA(expr, SubLink))
+	if (expr == NULL || score_walk_boundary(expr))
 		return false;
 	if (is_bm25_score_opexpr(expr, context->oids))
 	{
@@ -2112,8 +2119,7 @@ collect_ordering_score(
 	{
 		List *saved = context->query_stack;
 
-		/* An expression of a score ranks by it; these score other rows. */
-		if (IsA(expr, Aggref) || IsA(expr, WindowFunc) || IsA(expr, SubLink))
+		if (score_walk_boundary(expr))
 			return;
 		context->query_stack	= query_stack;
 		context->rows_preserved = false;
@@ -2568,7 +2574,7 @@ rel_field_input_walker(Node *node, void *arg)
 	RangeTblEntry	*rte;
 	bool			 ranked;
 
-	if (node == NULL)
+	if (node == NULL || IsA(node, GroupingFunc))
 		return false;
 	if (!is_bm25_score_opexpr(node, context->oids))
 		return expression_tree_walker(node, rel_field_input_walker, arg);
@@ -2637,7 +2643,7 @@ rel_score_walker(Node *node, void *arg)
 {
 	RelScoreContext *context = arg;
 
-	if (node == NULL)
+	if (node == NULL || IsA(node, GroupingFunc))
 		return false;
 	if (IsA(node, OpExpr) &&
 		score_needs_partition_context((OpExpr *)node, context->oids))
@@ -3057,7 +3063,8 @@ ungrouped_score_source(Node *node, void *arg)
 	RangeTblEntry *rte;
 	ListCell	  *lc;
 
-	if (node == NULL || IsA(node, Aggref) || IsA(node, SubLink))
+	if (node == NULL || IsA(node, Aggref) || IsA(node, SubLink) ||
+		IsA(node, GroupingFunc))
 		return false;
 	node = strip_relabels(node);
 	if (!IsA(node, Var))
@@ -3670,8 +3677,7 @@ window_score_input(Node *node, void *arg)
 	int					   count = list_length(context->window_scores);
 	ListCell			  *lc;
 
-	if (node == NULL || IsA(node, Aggref) || IsA(node, WindowFunc) ||
-		IsA(node, SubLink))
+	if (node == NULL || score_walk_boundary(node))
 		return copyObject(node);
 
 	input = group_input(query, node);
