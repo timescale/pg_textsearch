@@ -388,8 +388,13 @@ The ranking contract:
   When PostgreSQL considers inlining a SQL table function, the planner
   checks its rewritten body with typed placeholders, not caller values.
   Functions containing scores or hidden weight-cast dependencies keep
-  their own plan. So do calls with distinct signatures that the inlining
-  hook cannot distinguish by function OID. A scalar function wrapping
+  their own plan, so their nested calls don't affect the caller's
+  inlining decisions. The same holds for distinct
+  signatures the hook cannot distinguish by function OID, and on Postgres
+  19 for SQL table functions with planner support callbacks: a callback
+  can decline and let core inline the body, but cannot safely be probed
+  with a synthetic planner. Executor startup during constant folding
+  does not consult the outer planner's signatures. A scalar function wrapping
   `<@>` still scores the supplied text, even when sorted by the caller.
   Any other use of a score, such as an aggregate, a window `ORDER BY`, a
   sublink or scalar subquery (`ORDER BY (SELECT a.s)`, `s IN (SELECT ...)`),

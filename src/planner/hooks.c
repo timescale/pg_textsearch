@@ -33,6 +33,7 @@
 #include <catalog/pg_type_d.h>
 #include <commands/defrem.h>
 #include <commands/extension.h>
+#include <executor/executor.h>
 #include <limits.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
@@ -80,6 +81,7 @@
 /* Previous hooks in chain */
 static post_parse_analyze_hook_type prev_post_parse_analyze_hook = NULL;
 static planner_hook_type			prev_planner_hook			 = NULL;
+static ExecutorStart_hook_type		prev_executor_start			 = NULL;
 static set_rel_pathlist_hook_type	prev_set_rel_pathlist_hook	 = NULL;
 #if PG_VERSION_NUM >= 190000
 static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
@@ -4966,8 +4968,7 @@ prepare_score_function(RangeTblEntry *rte, ScorePreparation *prep)
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(func->funcid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for function %u", func->funcid);
-	if (((Form_pg_proc)GETSTRUCT(tuple))->prolang != SQLlanguageId ||
-		OidIsValid(((Form_pg_proc)GETSTRUCT(tuple))->prosupport))
+	if (((Form_pg_proc)GETSTRUCT(tuple))->prolang != SQLlanguageId)
 	{
 		ReleaseSysCache(tuple);
 		return;
@@ -5031,6 +5032,35 @@ prepare_score_walker(Node *node, void *context)
 }
 
 /*
+ * Constant folding can start an executor inside the planner. Its fmgr
+ * lookups initialize calls, not inlining candidates of the outer query.
+ */
+static void
+tp_executor_start(QueryDesc *query, int eflags)
+{
+	ExecutorStart_hook_type start = prev_executor_start
+										  ? prev_executor_start
+										  : standard_ExecutorStart;
+	PlanningContext		   *saved = current_planning_context;
+
+	if (!saved || !saved->functions)
+	{
+		start(query, eflags);
+		return;
+	}
+	current_planning_context = NULL;
+	PG_TRY();
+	{
+		start(query, eflags);
+	}
+	PG_FINALLY();
+	{
+		current_planning_context = saved;
+	}
+	PG_END_TRY();
+}
+
+/*
  * Veto inlining for SQL table functions with their own scores.
  * Their normal planner pass sees expanded views and the function's own
  * ORDER BY, without mistaking a caller's argument for a ranked score.
@@ -5044,6 +5074,7 @@ tp_needs_fmgr_hook(Oid funcid)
 	PlannerInfo		 *root;
 	ScorePreparation  body = {0};
 	Query			 *query;
+	bool			  veto;
 	MemoryContext	  old;
 	ListCell		 *lc;
 
@@ -5065,6 +5096,12 @@ tp_needs_fmgr_hook(Oid funcid)
 	}
 	if (!candidate)
 		return false;
+#if PG_VERSION_NUM >= 190000
+	/* A support function may decline inlining and leave core to inline
+	 * the SQL body. Don't invoke it with a synthetic PlannerInfo. */
+	if (OidIsValid(get_func_support(funcid)))
+		return true;
+#endif
 	old				 = MemoryContextSwitchTo(context->cache_context);
 	rte				 = makeNode(RangeTblEntry);
 	rte->rtekind	 = RTE_FUNCTION;
@@ -5082,13 +5119,13 @@ tp_needs_fmgr_hook(Oid funcid)
 	{
 		body.oids = context->oid_cache;
 		prepare_score_walker((Node *)query, &body);
-		if (body.functions)
-			context->functions =
-					list_union(context->functions, body.functions);
 	}
-	MemoryContextSwitchTo(old);
 	/* A hidden weight cast also needs its own plan dependency. */
-	return body.found || (body.root && body.root->glob->invalItems);
+	veto = body.found || (body.root && body.root->glob->invalItems);
+	if (!veto && body.functions)
+		context->functions = list_union(context->functions, body.functions);
+	MemoryContextSwitchTo(old);
+	return veto;
 }
 
 /*
@@ -6116,6 +6153,8 @@ tp_planner_hook_init(void)
 {
 	prev_needs_fmgr_hook = needs_fmgr_hook;
 	needs_fmgr_hook		 = tp_needs_fmgr_hook;
+	prev_executor_start	 = ExecutorStart_hook;
+	ExecutorStart_hook	 = tp_executor_start;
 
 	prev_post_parse_analyze_hook = post_parse_analyze_hook;
 	post_parse_analyze_hook		 = tp_post_parse_analyze_hook;
