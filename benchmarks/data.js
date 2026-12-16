@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797401872542,
+  "lastUpdate": 1797403881925,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -194970,6 +194970,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "cranfield_insert (0 docs) - Insert Time",
             "value": 192.18,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Throughput (avg ms/query)",
+            "value": 0.25,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Index Size",
+            "value": 2.39,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kunal Singh",
+            "username": "the-osiris",
+            "email": "91742676+the-osiris@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ece38b84ada406980e693ada4f7cde87cee7d826",
+          "message": "Resolve BM25 text search configs by name after pg_upgrade (#658)\n\npg_upgrade doesn't preserve the OIDs of PostgreSQL's built-in text\nsearch configurations, and they change between major versions. BM25\nindexes store the config they were built with as `text_config_oid` in\nthe metapage and use that OID for every insert, query, and VACUUM\nrebuild. After a major-version upgrade it can point at a different\nconfig, or at nothing.\n\nI ran into this while testing major-version upgrades with v1.6.0 on PGDG\nbuilds:\n\n- 17 → 18: `english` is OID 13240 on 17, and on 18 that OID is `basque`.\nThe index keeps working but tokenizes with basque, so a ranked query for\n`runs` no longer matches `running`. There's no error, just wrong or\nempty results.\n- 18 → 19: the old OID doesn't exist on 19, so queries and inserts fail\nwith `cache lookup failed for text search configuration 13248`.\n- `simple` (3748) is the only built-in config whose OID stays put, which\nis likely why the existing tests never caught this.\n- REINDEX fixes both cases, since the `text_config` reloption still\nholds the name.\n\n## Approach\n\n- The metapage also stores the schema-qualified config name\n(`text_config_schema` and `text_config_name`, appended after\n`capabilities`). `TP_METAPAGE_VERSION` stays at 9. The name field sits\nabove the `pd_lower` of pages written by earlier releases, where the\nbytes are always zero, so an empty name marks an index built before this\nchange.\n- Build stores the name as the catalog resolved it, so `'English'` is\nstored as `pg_catalog.english`.\n- A new `tp_resolve_index_text_config()` replaces direct reads of\n`metap->text_config_oid` in `to_tpvector` (insert and scan), standalone\nscoring, the Boolean config check, cost estimation, and the pre-V5\nVACUUM rebuild. It resolves in this order:\n1. a custom-config OID (>= `FirstNormalObjectId`) that still exists, so\nrenaming a config on the same cluster keeps working;\n  2. the stored name;\n3. for an older index, its built-in OID, but only if that config still\nmatches the `text_config` reloption;\n  4. otherwise an error with a REINDEX hint.\n- Planning never raises this error. For Boolean `@@` queries the cost\nestimate disables the BM25 path when the config can't be resolved, and\nthe seq scan returns correct rows.\n- `bm25_summarize_index()` prints a `text_config:` line with the stored\nname, or `legacy` for older indexes.\n\n## Compatibility\n\n- No metapage version bump. Older v9 binaries (tested with v1.6.0) can\nread and write indexes built with this change on the same cluster, and\nthe stored name survives their writes.\n- Indexes built before this change need a REINDEX after `pg_upgrade`\nunless they use `simple`. Until then, queries and inserts fail with a\nREINDEX hint instead of silently using the wrong config, and so does a\nVACUUM that has to rebuild a pre-V5 segment.\n- Behavior change: an older index on a built-in config whose\n`text_config` was changed or reset with `ALTER INDEX` and never rebuilt\nnow fails until it's REINDEXed. Today it silently keeps the build-time\nconfig.\n- UPGRADING.md documents this, including schema-qualified names for\ncustom configs and the remaining edge cases.\n\n## Tests\n\nAdded:\n- `text_config_identity`: stored name and case folding, standalone\nscoring, a custom config used by a role without USAGE on its schema,\nrename, and drop.\n- `text_config_remap_injection`: a new test-module helper,\n`pg_textsearch_test_set_text_config()`, forges a remapped OID. The test\ncovers named and older indexes through queries, inserts, force merge,\nBoolean planning, and pre-V5 VACUUM.\n- `test/scripts/pg_upgrade_text_config.sh` and a\n`pg-upgrade-text-config` job in `upgrade-tests.yml`. The job builds an\nindex with the real v1.6.0 release, then runs an actual `pg_upgrade` for\n17 → 18 and 18 → 19 with named, custom-config, and unlogged indexes.\n\nRan locally:\n- `make installcheck`, including the injection tests, on 17.10, 18.7,\nand 19.0 built with `--enable-injection-points`: 102/102 on each.\n- `make test-shell`, `make test-recovery`, and `make test-replication`\non 18.7.\n- `pg_upgrade_text_config.sh` for 17 → 18 and 18 → 19.\n- `-Werror` builds on 17, 18, and 19 with no new warnings, and\nclang-format 21.1.8 is clean.\n\n## Overlap with #656\n\n#656 (multi-field indexes) moves the metapage to v10 and appends\nper-field descriptors at the same offset this change uses. Each\n`TpFieldDescriptor` also stores its own `text_config_oid`, so\nmulti-field indexes will hit the same upgrade problem. Whichever PR\nlands second will need a rebase, and the per-field configs will need the\nsame by-name resolution.\n\nLeft for follow-ups: a `pg_depend` link from the index to its config,\nand moving config resolution out of the per-index LWLock.",
+          "timestamp": "2026-12-15T20:10:55Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/ece38b84ada406980e693ada4f7cde87cee7d826"
+        },
+        "date": 1797403793620,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cranfield_insert (0 docs) - Index Build Time",
+            "value": 1.023,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Insert Time",
+            "value": 209.71,
             "unit": "ms"
           },
           {
