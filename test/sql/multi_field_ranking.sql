@@ -1964,6 +1964,42 @@ EXECUTE mf_wrapped(to_bm25query('running','mf_rank_fallback_idx')) \gset
 \echo Wrapped grouped window: :positions
 EXECUTE mf_wrapped(:mf_gq);
 DEALLOCATE mf_wrapped;
+-- Reuse the grouped legacy score, not its ungrouped input, alongside
+-- a typed score whose scalar text is available to the window.
+CREATE TEMP TABLE mf_win(ordinary text, title text, body text);
+INSERT INTO mf_win VALUES
+    ('running','running','noise'), ('noise','noise','running'),
+    ('other','noise','running'), ('running','running long','running');
+CREATE INDEX mf_win_l ON mf_win USING bm25(ordinary)
+    WITH (text_config='simple');
+CREATE INDEX mf_win_t ON mf_win USING bm25(title,body)
+    WITH (text_config='simple');
+\set mf_l 'ordinary <@> to_bm25query(''running'',''mf_win_l'')'
+\set mf_t 'title <@> bm25_query(''mf_win_t'',bm25_field(2,''running''))'
+SELECT array_agg(pos ORDER BY l,t,title) AS positions FROM (
+    SELECT :mf_l AS l, :mf_t AS t, title,
+           row_number() OVER (ORDER BY (:mf_l)+(:mf_t),title,body) pos
+    FROM mf_win GROUP BY l,title,body ORDER BY l,t,title
+) w \gset
+\echo Mixed window: :positions
+-- The grouped expression supplies the text without its raw column.
+\set mf_lq 'bm25_query(''mf_win_l'',bm25_field(1,''running''))'
+\set mf_low 'lower(ordinary) <@> ' :mf_lq
+SELECT array_agg(n ORDER BY pos) AS sizes FROM (
+    SELECT :mf_low AS s, count(*) AS n,
+           row_number() OVER (ORDER BY :mf_low,lower(ordinary)) pos
+    FROM mf_win GROUP BY lower(ordinary),s ORDER BY s
+) w \gset
+\echo Grouped expression window: :sizes
+DROP TABLE mf_win;
+-- Only the rank is nullable in the second grouping set, not its field.
+SELECT count(*) AS rows, count(s) AS ranks, max(pos) AS last FROM (
+    SELECT id, :mf_score AS s, row_number() OVER (ORDER BY :mf_score,id) pos
+    FROM mf_rank_fallback GROUP BY GROUPING SETS ((id,title,body,s),
+                                                 (id,title,body))
+    ORDER BY s,id
+) w \gset
+\echo Grouped window sets: :rows rows :ranks ranks last position :last
 -- Every arm has the same source, even when the index is a parameter.
 PREPARE mf_having(bm25query) AS
 SELECT title, count(*) AS n FROM (

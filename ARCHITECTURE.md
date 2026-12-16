@@ -385,8 +385,10 @@ The ranking contract:
   expression used as the query's `ORDER BY`. A window sharing a grouped
   typed rank needs the scalar inputs grouped too, even when the rank
   occurs inside another expression: a group of equal ranks need not
-  contain equal text. A legacy query uses the same score in both roles
-  and can reuse the grouped rank;
+  contain equal text. Grouping the input expression itself, such as
+  `lower(title)`, is sufficient. A legacy query uses the same score in
+  both roles and can reuse the grouped rank even in a window key that
+  also computes a separate typed score;
 - the legacy `to_bm25query(text, index_name)` form remains supported and
   resolves key ordinal zero. Untyped queries, including `text <@> text`, must
   likewise be anchored on the first key; anchoring one on a later key is an
