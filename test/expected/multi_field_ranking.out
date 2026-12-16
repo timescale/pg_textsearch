@@ -113,6 +113,85 @@ RESET plan_cache_mode;
 DEALLOCATE mf_optional;
 DROP TABLE mf_saved;
 DROP TABLE mf_two_orders;
+-- Inlining must not turn a scalar text score into a row ranking, or hide
+-- the ORDER BY inside a table function. Row 1 wins on body, row 2 on title.
+CREATE TABLE mf_fn_docs(id int, title text, body text);
+INSERT INTO mf_fn_docs VALUES
+    (1, 'other', 'needle needle needle'), (2, 'needle', 'needle'),
+    (3, 'other', 'hay');
+CREATE INDEX mf_fn_idx ON mf_fn_docs USING bm25(title, body)
+WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation mf_fn_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.67
+CREATE FUNCTION mf_fn_score(t text, q bm25query) RETURNS float8
+LANGUAGE sql STABLE RETURN t <@> q;
+CREATE FUNCTION mf_fn_rank(term text DEFAULT 'needle')
+RETURNS TABLE(id int, score float8) LANGUAGE sql STABLE AS $$
+    SELECT d.id, d.title <@> bm25_query('mf_fn_idx', bm25_field(2, term))
+    FROM mf_fn_docs d ORDER BY 2 LIMIT 1
+$$;
+SET enable_indexscan = off;
+SELECT id, round(score::numeric, 6) AS s FROM mf_fn_rank() \gset
+\echo Function heap: :id :s
+Function heap: 1 -0.630493
+-- Folding the dead volatile argument makes the function inlinable.
+SELECT id FROM mf_fn_rank(CASE WHEN false THEN random()::text
+                              ELSE 'needle' END) \gset
+\echo Folded argument: :id
+Folded argument: 1
+SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
+    bm25_field(2, 'needle'))) AS s FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
+\echo Scalar heap: :id
+Scalar heap: 2
+SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
+    bm25_field(2, 'needle'))) AS scalar FROM mf_fn_docs
+ORDER BY title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+LIMIT 1 \gset
+\echo Mixed heap: :id :scalar
+Mixed heap: 1 0
+RESET enable_indexscan;
+SET enable_seqscan = off;
+SELECT id, round(score::numeric, 6) AS s FROM mf_fn_rank(term => 'needle') \gset
+\echo Function index: :id :s
+Function index: 1 -0.630493
+SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
+    bm25_field(2, 'needle'))) AS s FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
+\echo Scalar ordered: :id
+Scalar ordered: 2
+SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
+    bm25_field(2, 'needle'))) AS scalar FROM mf_fn_docs
+ORDER BY title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+LIMIT 1 \gset
+\echo Mixed index: :id :scalar
+Mixed index: 1 0
+-- A replacement without its own ORDER BY returns scalar scores.
+PREPARE mf_fn_call AS SELECT id FROM mf_fn_rank() ORDER BY score LIMIT 1;
+EXECUTE mf_fn_call \gset
+\echo Ranked function: :id
+Ranked function: 1
+CREATE OR REPLACE FUNCTION mf_fn_rank(term text DEFAULT 'needle')
+RETURNS TABLE(id int, score float8) LANGUAGE sql STABLE
+BEGIN ATOMIC
+    SELECT d.id, d.title <@> bm25_query('mf_fn_idx', bm25_field(2, term))
+    FROM mf_fn_docs d;
+END;
+EXECUTE mf_fn_call \gset
+\echo Scalar function result: :id
+Scalar function result: 2
+DEALLOCATE mf_fn_call;
+RESET enable_seqscan;
+DROP FUNCTION mf_fn_rank(text), mf_fn_score(text, bm25query);
+CREATE FUNCTION mf_unused() RETURNS SETOF int LANGUAGE sql STABLE
+AS $$ SELECT id FROM mf_fn_docs $$;
+DROP TABLE mf_fn_docs;
+-- The dead arm must not cause the function body to be planned.
+SELECT CASE WHEN false THEN (SELECT * FROM mf_unused() LIMIT 1)
+            ELSE 7 END AS val \gset
+\echo Unused function: :val
+Unused function: 7
+DROP FUNCTION mf_unused();
 \set ECHO none
 SET pg_textsearch.memtable_pages_threshold = 0;
 \a

@@ -25,6 +25,7 @@
 #include <catalog/pg_extension.h>
 #include <catalog/pg_index.h>
 #include <catalog/pg_inherits.h>
+#include <catalog/pg_language_d.h>
 #include <catalog/pg_opclass.h>
 #include <catalog/pg_operator.h>
 #include <catalog/pg_proc.h>
@@ -1483,6 +1484,10 @@ plannedstmt_has_bm25_indexscan(PlannedStmt *stmt, BM25OidCache *oids)
 	return false;
 }
 
+/* Planning copies locations but equal() ignores them. */
+#define TP_RANKED_SCORE_LOCATION (-0x7b25)
+#define TP_SCALAR_SCORE_LOCATION (-0x7b26)
+
 /*
  * Recursively walk the plan tree and replace BM25 score expressions.
  *
@@ -1506,7 +1511,8 @@ replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 		IndexScan	*source;
 
-		if (!is_bm25_score_opexpr((Node *)tle->expr, oids))
+		if (!is_bm25_score_opexpr((Node *)tle->expr, oids) ||
+			((OpExpr *)tle->expr)->location != TP_RANKED_SCORE_LOCATION)
 			continue;
 		source = score_source_for_expr(plan, (Node *)tle->expr, oids);
 		if (source != NULL)
@@ -1593,13 +1599,6 @@ typedef struct PartitionScoreContext
 	bool  reject_field_input;
 	List *followed[2][2]; /* columns followed, by mode */
 } PartitionScoreContext;
-
-/*
- * Marks a ranked score's OpExpr for the plan-level pass; planning copies
- * locations and equal() ignores them.
- */
-#define TP_RANKED_SCORE_LOCATION (-0x7b25)
-#define TP_SCALAR_SCORE_LOCATION (-0x7b26)
 
 /*
  * A fixed leaf can be bound after planning without changing index pathkeys.
@@ -2070,7 +2069,8 @@ score_subquery_stack(RangeTblEntry *rte, List *stack, CommonTableExpr **source)
 	Query	 *owner;
 	ListCell *lc;
 
-	if (rte->rtekind == RTE_SUBQUERY)
+	/* A caller sorts a function's result, not the function's inputs. */
+	if (rte->rtekind == RTE_SUBQUERY && !rte->functions)
 		return lcons(rte->subquery, list_copy(stack));
 	if (rte->rtekind != RTE_CTE ||
 		rte->ctelevelsup >= (Index)list_length(stack))
@@ -2506,6 +2506,8 @@ typedef struct RelScoreContext
 	PlannerInfo	 *root;
 	List		 *field_inputs;
 	bool		  needs_tableoid;
+	bool		  has_scalar;
+	bool		  has_rank;
 } RelScoreContext;
 
 /* Carry a ranked clause field column of the rel as a resjunk target. */
@@ -2617,6 +2619,8 @@ rel_field_input_walker(Node *node, void *arg)
 		return false;
 	rte	   = planner_rt_fetch(context->relid, context->root);
 	ranked = op->location == TP_RANKED_SCORE_LOCATION;
+	context->has_scalar |= !ranked;
+	context->has_rank |= ranked;
 	if (rte->rtekind != RTE_RELATION)
 		return false;
 	query = extract_tpquery_from_expr(node, context->oids);
@@ -2671,6 +2675,34 @@ rel_field_input_walker(Node *node, void *arg)
 	return false;
 }
 
+static Node *
+scalar_score_call(OpExpr *op)
+{
+	FuncExpr *func = makeFuncExpr(
+			get_opcode(op->opno),
+			FLOAT8OID,
+			op->args,
+			op->opcollid,
+			op->inputcollid,
+			COERCE_EXPLICIT_CALL);
+
+	func->location = TP_SCALAR_SCORE_LOCATION;
+	return (Node *)func;
+}
+
+/* A scalar SQL wrapper may have inlined to the same expression as a rank.
+ * Keep their projections distinct before core merges equal sort inputs. */
+static Node *
+separate_scalar_scores(Node *node, void *arg)
+{
+	if (!node || IsA(node, GroupingFunc))
+		return node;
+	if (is_bm25_score_opexpr(node, arg) &&
+		((OpExpr *)node)->location != TP_RANKED_SCORE_LOCATION)
+		return scalar_score_call((OpExpr *)node);
+	return expression_tree_mutator(node, separate_scalar_scores, arg);
+}
+
 static bool
 rel_score_walker(Node *node, void *arg)
 {
@@ -2721,6 +2753,9 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 	context.relid = (int)rel->relid;
 	context.root  = root;
 	rel_field_input_walker((Node *)root->processed_tlist, &context);
+	if (context.has_rank && context.has_scalar)
+		root->processed_tlist = (List *)separate_scalar_scores(
+				(Node *)root->processed_tlist, context.oids);
 	foreach (lc, context.field_inputs)
 		root->processed_tlist =
 				lappend(root->processed_tlist,
@@ -4069,6 +4104,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 	op		   = (OpExpr *)node;
 	row_source = linitial(op->args);
 	query	   = extract_tpquery_from_expr(node, context->oids);
+	/* Preserve legacy ordered paths such as ROW_NUMBER() OVER (ORDER BY
+	 * text <@> 'term'). A late-inlined scalar has neither marker. */
+	if (context->query && !ranked && query && !tpquery_is_multifield(query))
+		op->location = TP_SCALAR_SCORE_LOCATION;
 	if (context->plan != NULL)
 	{
 		ranked	 = op->location == TP_RANKED_SCORE_LOCATION;
@@ -4103,17 +4142,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		((!needs_context &&
 		  (scalar_set || (query && tpquery_is_multifield(query)))) ||
 		 (needs_context && context->query->groupClause != NIL)))
-	{
-		FuncExpr *func = makeFuncExpr(
-				get_opcode(op->opno),
-				FLOAT8OID,
-				op->args,
-				op->opcollid,
-				op->inputcollid,
-				COERCE_EXPLICIT_CALL);
-		func->location = TP_SCALAR_SCORE_LOCATION;
-		return (Node *)func;
-	}
+		return scalar_score_call(op);
 	if (!needs_context && !table_expr && !group_anchor)
 		return node;
 	if (!group_anchor && !table_expr && context->query != NULL &&
@@ -4809,6 +4838,13 @@ tp_indexpath_requires_other_index(IndexPath *path)
 	required_index = InvalidOid;
 	foreach (lc, path->indexorderbys)
 	{
+		/* A scalar SQL function can inline to <@> after we assigned
+		 * ranking roles. It still scores its argument, not a row field. */
+		OpExpr *op = lfirst_node(OpExpr, lc);
+
+		if (op->location != TP_RANKED_SCORE_LOCATION &&
+			op->location != TP_SCALAR_SCORE_LOCATION)
+			return true;
 		required_index = extract_tpquery_index_oid(lfirst(lc), &oids);
 		if (OidIsValid(required_index))
 			break;
@@ -4846,8 +4882,23 @@ typedef struct ScorePreparation
 {
 	BM25OidCache *oids;
 	PlannerInfo	 *root;
+	ParamListInfo params;
+	Node		 *condition;
+	List		 *guards;
 	bool		  found;
 } ScorePreparation;
+
+static PlannerInfo *
+score_preparation_root(ScorePreparation *prep)
+{
+	if (!prep->root)
+	{
+		prep->root					  = makeNode(PlannerInfo);
+		prep->root->glob			  = makeNode(PlannerGlobal);
+		prep->root->glob->boundParams = prep->params;
+	}
+	return prep->root;
+}
 
 /*
  * bm25_field_weight performs the explicit float8 cast inside C. Record
@@ -4886,14 +4937,81 @@ record_weight_cast(FuncExpr *field, ScorePreparation *prep)
 		default:
 			return;
 		}
-		if (!prep->root)
-		{
-			prep->root		 = makeNode(PlannerInfo);
-			prep->root->glob = makeNode(PlannerGlobal);
-		}
-		record_plan_function_dependency(prep->root, funcid);
+		record_plan_function_dependency(score_preparation_root(prep), funcid);
 		return;
 	}
+}
+
+static bool prepare_score_walker(Node *node, void *context);
+
+/*
+ * Expose a table function's own ORDER BY before assigning score roles.
+ * Let core simplify arguments, check eligibility and record dependencies.
+ */
+static void
+prepare_score_function(RangeTblEntry *rte, ScorePreparation *prep)
+{
+	RangeTblFunction *rtfunc;
+	FuncExpr		 *func;
+	HeapTuple		  tuple;
+	Query			 *body;
+	ScorePreparation  sub = {.oids = prep->oids, .params = prep->params};
+	RangeTblEntry	  candidate;
+	ListCell		 *lc;
+
+	if (rte->rtekind != RTE_FUNCTION || rte->funcordinality ||
+		list_length(rte->functions) != 1)
+		return;
+	rtfunc = linitial_node(RangeTblFunction, rte->functions);
+	if (!IsA(rtfunc->funcexpr, FuncExpr))
+		return;
+	func = (FuncExpr *)rtfunc->funcexpr;
+	if (func->funcid < FirstNormalObjectId || !func->funcretset)
+		return;
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(func->funcid));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for function %u", func->funcid);
+	if (((Form_pg_proc)GETSTRUCT(tuple))->prolang != SQLlanguageId ||
+		OidIsValid(((Form_pg_proc)GETSTRUCT(tuple))->prosupport))
+	{
+		ReleaseSysCache(tuple);
+		return;
+	}
+	ReleaseSysCache(tuple);
+	/* Core folds a conditional before planning its SubLinks. It leaves
+	 * surviving Query pointers intact. Do not parse a dead arm's body. */
+	foreach (lc, prep->guards)
+	{
+		List *guard = lfirst(lc);
+		Node *live	= eval_const_expressions(
+				 score_preparation_root(&sub), linitial(guard));
+
+		if (!contains_score_node(live, lsecond(guard)))
+			return;
+	}
+	candidate			= *rte;
+	candidate.functions = (List *)eval_const_expressions(
+			score_preparation_root(&sub), (Node *)rte->functions);
+#if PG_VERSION_NUM >= 190000
+	body = inline_function_in_from(sub.root, &candidate);
+#else
+	body = inline_set_returning_function(sub.root, &candidate);
+#endif
+	if (!body)
+		return;
+	prepare_score_walker((Node *)body, &sub);
+	if (!sub.found)
+		return;
+
+	/* As in preprocess_function_rtes, retain functions for whole-row Vars. */
+	rte->rtekind   = RTE_SUBQUERY;
+	rte->subquery  = body;
+	rte->functions = candidate.functions;
+	prep->found	   = true;
+	score_preparation_root(prep);
+	prep->root->glob->invalItems = list_concat(
+			prep->root->glob->invalItems, sub.root->glob->invalItems);
+	prep->root->glob->dependsOnRole |= sub.root->glob->dependsOnRole;
 }
 
 /* Find scores and field constructors, including in nested queries. */
@@ -4919,8 +5037,41 @@ prepare_score_walker(Node *node, void *context)
 			prep->found = true;
 	}
 
+	if (IsA(node, RangeTblEntry))
+	{
+		prepare_score_function((RangeTblEntry *)node, prep);
+		return false;
+	}
+	if (IsA(node, CommonTableExpr) &&
+		((CommonTableExpr *)node)->cterefcount == 0 &&
+		castNode(Query, ((CommonTableExpr *)node)->ctequery)->commandType ==
+				CMD_SELECT)
+		return false;
+	if (!prep->condition && (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
+							 IsA(node, BoolExpr)))
+	{
+		prep->condition = node;
+		expression_tree_walker(node, prepare_score_walker, prep);
+		prep->condition = NULL;
+		return false;
+	}
 	if (IsA(node, Query))
-		return query_tree_walker((Query *)node, prepare_score_walker, prep, 0);
+	{
+		Node *condition = prep->condition;
+
+		if (condition)
+			prep->guards = lappend(prep->guards, list_make2(condition, node));
+		prep->condition = NULL;
+		query_tree_walker(
+				(Query *)node,
+				prepare_score_walker,
+				prep,
+				QTW_EXAMINE_RTES_AFTER);
+		prep->condition = condition;
+		if (condition)
+			prep->guards = list_delete_last(prep->guards);
+		return false;
+	}
 
 	return expression_tree_walker(node, prepare_score_walker, prep);
 }
@@ -5779,7 +5930,7 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	ScorePreparation prep = {.oids = &oid_cache};
+	ScorePreparation prep = {.oids = &oid_cache, .params = boundParams};
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -5859,8 +6010,11 @@ tp_planner_hook(
 	PG_END_TRY();
 
 	if (prep.root)
+	{
 		result->invalItems =
 				list_concat(result->invalItems, prep.root->glob->invalItems);
+		result->dependsOnRole |= prep.root->glob->dependsOnRole;
+	}
 
 	/*
 	 * Post-process the plan if it may have BM25 index scans.
