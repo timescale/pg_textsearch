@@ -27,6 +27,7 @@
 #include "access/boolean.h"
 #include "constants.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "planner/cost.h"
 #include "planner/hooks.h"
 #include "types/query.h"
@@ -343,22 +344,27 @@ tp_costestimate(
 		if (index_rel)
 		{
 			metap = tp_get_metapage(index_rel);
-			if (has_boolean &&
-				(metap->text_config_oid != getTSCurrentConfig(true) ||
-				 (has_orderby &&
-				  !tp_boolean_ranked_path_is_complete(
-						  path, boolean_query, metap->text_config_oid))))
+			if (has_boolean)
 			{
-				pfree(metap);
-				index_close(index_rel, AccessShareLock);
-				tp_disable_index_path(
-						path,
-						indexStartupCost,
-						indexTotalCost,
-						indexSelectivity,
-						indexCorrelation,
-						indexPages);
-				return;
+				Oid config_oid =
+						tp_resolve_index_text_config(index_rel, metap, true);
+
+				if (!OidIsValid(config_oid) ||
+					config_oid != getTSCurrentConfig(true) ||
+					(has_orderby && !tp_boolean_ranked_path_is_complete(
+											path, boolean_query, config_oid)))
+				{
+					pfree(metap);
+					index_close(index_rel, AccessShareLock);
+					tp_disable_index_path(
+							path,
+							indexStartupCost,
+							indexTotalCost,
+							indexSelectivity,
+							indexCorrelation,
+							indexPages);
+					return;
+				}
 			}
 
 			if (metap && metap->total_docs > 0)

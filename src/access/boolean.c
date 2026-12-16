@@ -15,6 +15,7 @@
 
 #include "access/am.h"
 #include "access/boolean.h"
+#include "index/resolve.h"
 #include "memtable/chain_walker.h"
 #include "scoring/bmw.h"
 #include "segment/alive_bitset.h"
@@ -152,13 +153,14 @@ static void
 tp_boolean_check_config(Relation index, TpIndexMetaPage metap)
 {
 	Oid current_config = getTSCurrentConfig(true);
+	Oid index_config   = tp_resolve_index_text_config(index, metap, false);
 
-	if (metap->text_config_oid != current_config)
+	if (index_config != current_config)
 	{
 		char *current_config_name = DatumGetCString(DirectFunctionCall1(
 				regconfigout, ObjectIdGetDatum(current_config)));
 		char *index_config_name	  = DatumGetCString(DirectFunctionCall1(
-				  regconfigout, ObjectIdGetDatum(metap->text_config_oid)));
+				  regconfigout, ObjectIdGetDatum(index_config)));
 
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
