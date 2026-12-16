@@ -383,9 +383,10 @@ The ranking contract:
   later field anchored on the first key, that is the first key's text, not
   the requested field's column, so the result can differ from the same
   expression used as the query's `ORDER BY`. A window sharing a grouped
-  typed rank needs the scalar input grouped too: a group of equal ranks
-  need not contain equal text. A legacy query uses the same score in
-  both roles and can reuse the grouped rank;
+  typed rank needs the scalar inputs grouped too, even when the rank
+  occurs inside another expression: a group of equal ranks need not
+  contain equal text. A legacy query uses the same score in both roles
+  and can reuse the grouped rank;
 - the legacy `to_bm25query(text, index_name)` form remains supported and
   resolves key ordinal zero. Untyped queries, including `text <@> text`, must
   likewise be anchored on the first key; anchoring one on a later key is an

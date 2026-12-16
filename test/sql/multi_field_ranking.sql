@@ -1932,6 +1932,18 @@ EXECUTE mf_gw_key(:mf_gq) \gset
 DEALLOCATE mf_gw_key;
 SELECT :mf_score AS s, row_number() OVER (ORDER BY :mf_score)
 FROM mf_rank_fallback GROUP BY s ORDER BY s;
+-- Wrapping a shared rank does not make the scalar title a grouping key.
+SELECT (:mf_score)+0 AS s, row_number() OVER (ORDER BY (:mf_score)+0)
+FROM mf_rank_fallback GROUP BY s ORDER BY s;
+SELECT :mf_score AS s, row_number() OVER (PARTITION BY (:mf_score)+0)
+FROM mf_rank_fallback GROUP BY s ORDER BY s;
+SELECT array_agg(id ORDER BY pos) AS w, array_agg(id ORDER BY s,id) AS r
+FROM (
+    SELECT id, :mf_score AS s,
+           row_number() OVER (ORDER BY (:mf_score)+0,id) pos
+    FROM mf_rank_fallback GROUP BY id,title,body,s ORDER BY s
+) g \gset
+\echo Wrapped window: :w ranking: :r
 -- Only legacy values can reuse the grouped rank without the input text.
 PREPARE mf_shared(bm25query) AS
 SELECT array_agg(pos ORDER BY s) AS positions FROM (
@@ -1942,6 +1954,16 @@ EXECUTE mf_shared(to_bm25query('running','mf_rank_fallback_idx')) \gset
 \echo Legacy grouped window: :positions
 EXECUTE mf_shared(:mf_gq);
 DEALLOCATE mf_shared;
+PREPARE mf_wrapped(bm25query) AS
+SELECT array_agg(pos ORDER BY s) AS positions FROM (
+    SELECT (title <@> $1)+0 AS s,
+           row_number() OVER (ORDER BY (title <@> $1)+0) pos
+    FROM mf_rank_fallback GROUP BY s ORDER BY s
+) w;
+EXECUTE mf_wrapped(to_bm25query('running','mf_rank_fallback_idx')) \gset
+\echo Wrapped grouped window: :positions
+EXECUTE mf_wrapped(:mf_gq);
+DEALLOCATE mf_wrapped;
 -- Every arm has the same source, even when the index is a parameter.
 PREPARE mf_having(bm25query) AS
 SELECT title, count(*) AS n FROM (

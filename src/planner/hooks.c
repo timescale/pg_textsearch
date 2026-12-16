@@ -1547,11 +1547,12 @@ typedef struct PartitionScoreContext
 	List *ranked_scores;  /* every score a sort clause ranks by */
 	List *unbound_scores; /* run-time scores below opaque sort inputs */
 	List *set_scores;	  /* score projections used for set comparisons */
+	List *cte_path;		  /* outputs below a repeated NOT MATERIALIZED */
+	List *score_outputs;  /* those that actually supply a ranked score */
 	List *window_keys;
 	List *shared_window_scores; /* grouped rank without grouped scalar text */
 	bool  scalar;
 	bool  collecting_set;
-	bool  shared_cte;
 	bool  group_key;
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
@@ -2063,9 +2064,10 @@ collect_ordering_score(
 	Query			*subquery = NULL;
 	List			*substack = NIL;
 	TargetEntry		*tle;
-	bool			 preserved = context->rows_preserved;
-	bool			 reject	   = context->reject_field_input;
-	CommonTableExpr *cte	   = NULL;
+	bool			 preserved	= context->rows_preserved;
+	bool			 reject		= context->reject_field_input;
+	CommonTableExpr *cte		= NULL;
+	List			*saved_path = context->cte_path;
 
 	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
@@ -2079,6 +2081,9 @@ collect_ordering_score(
 					list_append_unique_ptr(context->set_scores, expr);
 			return;
 		}
+		if (context->cte_path)
+			context->score_outputs = list_concat_unique_ptr(
+					context->score_outputs, context->cte_path);
 		if (reject)
 		{
 			reject_unbound_score(expr, context);
@@ -2202,9 +2207,6 @@ collect_ordering_score(
 	if (rte->rtekind == RTE_SUBQUERY || rte->rtekind == RTE_CTE)
 	{
 		substack = score_subquery_stack(rte, query_stack, &cte);
-		if (!context->collecting_set && cte && cte->cterefcount > 1 &&
-			cte->ctematerialized == CTEMaterializeNever)
-			context->shared_cte = true;
 		if (substack != NIL)
 			subquery = linitial_node(Query, substack);
 	}
@@ -2278,8 +2280,22 @@ collect_ordering_score(
 	context->rows_preserved = preserved && !(cte && cte->cterecursive) &&
 							  (subquery->setOperations != NULL ||
 							   query_preserves_score_rows(subquery));
+	if (cte && !context->collecting_set)
+	{
+		if (cte->cterecursive ||
+			cte->ctematerialized == CTEMaterializeAlways ||
+			(cte->cterefcount > 1 &&
+			 cte->ctematerialized == CTEMaterializeDefault))
+			context->cte_path = NIL;
+		else if (saved_path || cte->cterefcount > 1)
+			context->cte_path = lcons(tle, list_copy(saved_path));
+	}
 	if (!column_followed(context, tle))
 		collect_ordering_score((Node *)tle->expr, substack, context);
+	else if (context->cte_path && list_member_ptr(context->score_outputs, tle))
+		context->score_outputs = list_concat_unique_ptr(
+				context->score_outputs, context->cte_path);
+	context->cte_path = saved_path;
 	list_free(substack);
 	context->rows_preserved = preserved;
 }
@@ -2421,23 +2437,25 @@ expand_score_ctes(Node *node, void *arg)
 		Query	 *query = (Query *)node;
 		ListCell *lc;
 
+		/* Expand nested definitions before copying the containing query. */
+		query_tree_walker(query, expand_score_ctes, arg, 0);
 		foreach (lc, query->cteList)
 		{
 			CommonTableExpr *cte	= lfirst_node(CommonTableExpr, lc);
 			ScoreCTE		 source = {cte, 0};
+			ListCell		*output;
 
-			if (!cte->cterefcount || cte->cterecursive ||
-				cte->ctematerialized == CTEMaterializeAlways ||
-				(cte->ctematerialized == CTEMaterializeDefault &&
-				 cte->cterefcount > 1) ||
-				score_cte_barrier(cte->ctequery, &source) ||
+			foreach (output, castNode(Query, cte->ctequery)->targetList)
+				if (list_member_ptr(arg, lfirst(output)))
+					break;
+			if (!output || score_cte_barrier(cte->ctequery, &source) ||
 				contain_volatile_functions(cte->ctequery))
 				continue;
 			query_tree_walker(
 					query, inline_score_cte, &source, QTW_EXAMINE_RTES_AFTER);
 			cte->cterefcount = 0;
 		}
-		return query_tree_walker(query, expand_score_ctes, arg, 0);
+		return false;
 	}
 	return expression_tree_walker(node, expand_score_ctes, arg);
 }
@@ -3586,17 +3604,70 @@ score_listed(List *scores, Query *query, Node *node)
 }
 
 static bool
-contains_ranked_score(Node *node, void *arg)
+is_group_key(Query *query, Node *node)
 {
-	PartitionScoreContext *context = arg;
+	ListCell *lc;
+
+	foreach (lc, query->groupClause)
+	{
+		Node *key = get_sortgroupclause_expr(lfirst(lc), query->targetList);
+
+		if (equal(node, group_input(query, key)))
+			return true;
+	}
+	return false;
+}
+
+typedef struct WindowKey
+{
+	PartitionScoreContext *context;
+	List				  *scores;
+	bool				   missing_input;
+} WindowKey;
+
+/* Copy the window expression, expanding only group keys that contain ranks.
+ * Recomputing such a key as a scalar needs all its inputs after grouping. */
+static Node *
+window_score_input(Node *node, void *arg)
+{
+	WindowKey			  *key	   = arg;
+	PartitionScoreContext *context = key->context;
+	Query				  *query   = context->query;
+	Node				  *input;
+	Node				  *copy;
+	int					   count = list_length(key->scores);
 
 	if (node == NULL || IsA(node, Aggref) || IsA(node, WindowFunc) ||
 		IsA(node, SubLink))
-		return false;
-	if (IsA(node, OpExpr) &&
-		score_listed(context->ranked_scores, context->query, node))
-		return true;
-	return expression_tree_walker(node, contains_ranked_score, arg);
+		return copyObject(node);
+
+	input = group_input(query, node);
+	if (IsA(input, OpExpr) &&
+		score_listed(context->ranked_scores, query, input))
+	{
+		key->scores = lappend(key->scores, input);
+		copy		= copyObject(input);
+	}
+	else
+		copy = expression_tree_mutator(input, window_score_input, arg);
+	if (list_length(key->scores) == count)
+		return input == node ? copy : copyObject(node);
+
+	if (is_group_key(query, input))
+	{
+		List	 *vars = pull_var_clause(input, 0);
+		ListCell *lc;
+
+		foreach (lc, vars)
+		{
+			Var *var = lfirst_node(Var, lc);
+
+			if (!grouped_score_column(query, var->varno, var->varattno))
+				key->missing_input = true;
+		}
+		list_free(vars);
+	}
+	return copy;
 }
 
 /* The parser can reuse a ranking's target for a scalar window sort key. */
@@ -3617,41 +3688,38 @@ separate_window_scores(Query *query, PartitionScoreContext *context)
 			SortGroupClause *sgc = lfirst_node(SortGroupClause, key);
 			TargetEntry *tle = get_sortgroupclause_tle(sgc, query->targetList);
 			TargetEntry *scalar;
-			Node		*expr = group_input(query, (Node *)tle->expr);
+			WindowKey	 input = {.context = context};
+			Node		*expr  = window_score_input((Node *)tle->expr, &input);
 
-			if (!contains_ranked_score(expr, context))
+			if (!input.scores)
 			{
 				if (is_bm25_score_opexpr((Node *)tle->expr, context->oids))
 					context->window_keys =
 							list_append_unique_ptr(context->window_keys, tle);
 				continue;
 			}
-			/* Grouping by the rank alone doesn't supply the scalar text. */
-			if (is_bm25_score_opexpr(expr, context->oids) &&
-				get_sortgroupref_clause_noerr(
-						tle->ressortgroupref, query->groupClause))
+			/* A grouped key, including a wrapper around several scores,
+			 * can be reused only if all its ranks are also scalar scores. */
+			if (input.missing_input)
 			{
-				OpExpr	*score = (OpExpr *)expr;
-				Var		*input = (Var *)strip_relabels(linitial(score->args));
-				TpQuery *value =
-						extract_tpquery_from_expr(expr, context->oids);
+				ListCell *lc_score;
 
-				if (IsA(input, Var) &&
-					!grouped_score_column(
-							query, input->varno, input->varattno))
+				foreach (lc_score, input.scores)
 				{
-					/* A legacy score is identical in both roles. Check a
-					 * parameter when its query format becomes known. */
+					Node	*score = lfirst(lc_score);
+					TpQuery *value =
+							extract_tpquery_from_expr(score, context->oids);
+
 					if (value && tpquery_is_multifield(value))
 						tp_report_cannot_bind_error();
 					if (!value)
 						context->shared_window_scores =
-								lappend(context->shared_window_scores, expr);
-					continue;
+								lappend(context->shared_window_scores, score);
 				}
+				continue;
 			}
 			scalar = makeTargetEntry(
-					(Expr *)copyObject(expr),
+					(Expr *)expr,
 					list_length(query->targetList) + 1,
 					NULL,
 					true);
@@ -3773,24 +3841,12 @@ bind_partition_score_mutator(Node *node, void *arg)
 	 * evaluated on input rows rather than on the resulting group. */
 	if (context->query && !context->row_level && !context->group_key &&
 		context->query->groupClause && !IsA(node, List) &&
-		!IsA(node, TargetEntry))
+		!IsA(node, TargetEntry) && is_group_key(context->query, node))
 	{
-		Query	 *owner = context->query;
-		ListCell *lc;
+		PartitionScoreContext row = *context;
 
-		foreach (lc, owner->groupClause)
-		{
-			Node *key =
-					get_sortgroupclause_expr(lfirst(lc), owner->targetList);
-
-			if (equal(node, group_input(owner, key)))
-			{
-				PartitionScoreContext row = *context;
-
-				row.group_key = true;
-				return bind_partition_score_mutator(node, &row);
-			}
-		}
+		row.group_key = true;
+		return bind_partition_score_mutator(node, &row);
 	}
 
 	if (context->query && is_bm25_score_opexpr(node, context->oids))
@@ -5632,9 +5688,9 @@ tp_planner_hook(
 		PartitionScoreContext context = {.oids = &oid_cache};
 
 		collect_ordering_scores_walker((Node *)parse, &context);
-		if (context.shared_cte)
+		if (context.score_outputs)
 		{
-			expand_score_ctes((Node *)parse, NULL);
+			expand_score_ctes((Node *)parse, context.score_outputs);
 			context = (PartitionScoreContext){.oids = &oid_cache};
 			collect_ordering_scores_walker((Node *)parse, &context);
 		}
