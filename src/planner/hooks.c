@@ -1551,6 +1551,7 @@ typedef struct PartitionScoreContext
 	List *shared_window_scores; /* grouped rank without grouped scalar text */
 	bool  scalar;
 	bool  collecting_set;
+	bool  shared_cte;
 	bool  group_key;
 	bool  row_level;
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
@@ -2201,6 +2202,9 @@ collect_ordering_score(
 	if (rte->rtekind == RTE_SUBQUERY || rte->rtekind == RTE_CTE)
 	{
 		substack = score_subquery_stack(rte, query_stack, &cte);
+		if (!context->collecting_set && cte && cte->cterefcount > 1 &&
+			cte->ctematerialized == CTEMaterializeNever)
+			context->shared_cte = true;
 		if (substack != NIL)
 			subquery = linitial_node(Query, substack);
 	}
@@ -2327,6 +2331,115 @@ collect_ordering_scores_walker(Node *node, void *arg)
 		return result;
 	}
 	return expression_tree_walker(node, collect_ordering_scores_walker, arg);
+}
+
+/*
+ * A NOT MATERIALIZED score can rank one reference but supply a scalar
+ * to another. Give each inlined reference its own Query before assigning
+ * roles. Match SS_process_ctes, including processing dependencies first;
+ * a singly referenced CTE can itself supply the shared score.
+ */
+typedef struct ScoreCTE
+{
+	CommonTableExpr *cte;
+	Index			 depth;
+} ScoreCTE;
+
+static bool
+score_cte_barrier(Node *node, void *arg)
+{
+	ScoreCTE *source = arg;
+
+	if (!node)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	*query = (Query *)node;
+		ScoreCTE sub   = {source->cte, source->depth + 1};
+
+		if (query->commandType != CMD_SELECT || query->rowMarks)
+			return true;
+		return query_tree_walker(
+				query, score_cte_barrier, &sub, QTW_EXAMINE_RTES_BEFORE);
+	}
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *)node;
+
+		/* Never duplicate a reference to an enclosing recursive CTE. */
+		return source->cte->cterefcount > 1 && rte->rtekind == RTE_CTE &&
+			   rte->self_reference && rte->ctelevelsup >= source->depth;
+	}
+	return expression_tree_walker(node, score_cte_barrier, arg);
+}
+
+static bool
+inline_score_cte(Node *node, void *arg)
+{
+	ScoreCTE *source = arg;
+
+	if (!node)
+		return false;
+	if (IsA(node, Query))
+	{
+		ScoreCTE sub = {source->cte, source->depth + 1};
+
+		return query_tree_walker(
+				(Query *)node, inline_score_cte, &sub, QTW_EXAMINE_RTES_AFTER);
+	}
+	if (IsA(node, RangeTblEntry))
+	{
+		RangeTblEntry *rte = (RangeTblEntry *)node;
+
+		if (rte->rtekind == RTE_CTE && rte->ctelevelsup == source->depth &&
+			strcmp(rte->ctename, source->cte->ctename) == 0)
+		{
+			Query *copy = copyObject(castNode(Query, source->cte->ctequery));
+
+			if (source->depth)
+				IncrementVarSublevelsUp((Node *)copy, source->depth, 1);
+			rte->rtekind		  = RTE_SUBQUERY;
+			rte->subquery		  = copy;
+			rte->security_barrier = false;
+			rte->ctename		  = NULL;
+			rte->ctelevelsup	  = 0;
+			rte->self_reference	  = false;
+			rte->coltypes = rte->coltypmods = rte->colcollations = NIL;
+		}
+		return false;
+	}
+	return expression_tree_walker(node, inline_score_cte, arg);
+}
+
+static bool
+expand_score_ctes(Node *node, void *arg)
+{
+	if (!node)
+		return false;
+	if (IsA(node, Query))
+	{
+		Query	 *query = (Query *)node;
+		ListCell *lc;
+
+		foreach (lc, query->cteList)
+		{
+			CommonTableExpr *cte	= lfirst_node(CommonTableExpr, lc);
+			ScoreCTE		 source = {cte, 0};
+
+			if (!cte->cterefcount || cte->cterecursive ||
+				cte->ctematerialized == CTEMaterializeAlways ||
+				(cte->ctematerialized == CTEMaterializeDefault &&
+				 cte->cterefcount > 1) ||
+				score_cte_barrier(cte->ctequery, &source) ||
+				contain_volatile_functions(cte->ctequery))
+				continue;
+			query_tree_walker(
+					query, inline_score_cte, &source, QTW_EXAMINE_RTES_AFTER);
+			cte->cterefcount = 0;
+		}
+		return query_tree_walker(query, expand_score_ctes, arg, 0);
+	}
+	return expression_tree_walker(node, expand_score_ctes, arg);
 }
 
 typedef struct RelScoreContext
@@ -5519,6 +5632,12 @@ tp_planner_hook(
 		PartitionScoreContext context = {.oids = &oid_cache};
 
 		collect_ordering_scores_walker((Node *)parse, &context);
+		if (context.shared_cte)
+		{
+			expand_score_ctes((Node *)parse, NULL);
+			context = (PartitionScoreContext){.oids = &oid_cache};
+			collect_ordering_scores_walker((Node *)parse, &context);
+		}
 		parse = (Query *)bind_partition_score_mutator((Node *)parse, &context);
 		planning_cache = AllocSetContextCreate(
 				CurrentMemoryContext,

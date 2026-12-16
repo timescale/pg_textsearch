@@ -2103,8 +2103,33 @@ WITH d AS NOT MATERIALIZED (:mf_rows)
 SELECT count(*) AS inline_retained FROM (
     SELECT 0::float8 AS s EXCEPT SELECT s FROM d ORDER BY s
 ) e \gset
-RESET enable_hashagg;
 \echo Projected scalar exclusion: :retained inlined: :inline_retained
+-- Each inlined reference has its own role. Row 3's body ranks like
+-- row 1's scalar title, not like row 1's body.
+\set mf_except 'SELECT s FROM d WHERE id=3 EXCEPT SELECT s FROM d WHERE id=1'
+SELECT count(*) AS expanded FROM (
+    SELECT s FROM (:mf_rows) a WHERE id=3
+    EXCEPT SELECT s FROM (:mf_rows) b WHERE id=1 ORDER BY s
+) e \gset
+WITH d AS NOT MATERIALIZED (:mf_rows)
+SELECT count(*) AS shared FROM (:mf_except ORDER BY s) e \gset
+SET enable_indexscan = off;
+WITH a AS (:mf_rows), d AS NOT MATERIALIZED (SELECT * FROM a)
+SELECT count(*) AS chained FROM (:mf_except ORDER BY s) e \gset
+-- Both titles match and neither body does. Only the left score is zero.
+WITH d AS NOT MATERIALIZED (:mf_rows)
+SELECT count(*) AS kept FROM (
+    SELECT s FROM d WHERE id=1 EXCEPT SELECT s FROM d WHERE id=4 ORDER BY s
+) e \gset
+-- A volatile CTE still computes one value shared by both references.
+WITH d AS NOT MATERIALIZED (
+    SELECT id, :mf_score AS s, random() FROM mf_rank_fallback
+)
+SELECT count(*) AS stored FROM (:mf_except ORDER BY s) e \gset
+RESET enable_indexscan;
+RESET enable_hashagg;
+\echo Exclusion rows: :expanded shared: :shared chained: :chained
+\echo Distinct roles: :kept stored: :stored
 SELECT jsonb_agg(r) = :'mf_bound'::jsonb AS nested_from_bound
 FROM (SELECT * FROM ((:mf_left UNION :mf_right) INTERSECT :mf_rows) u
       ORDER BY s, id) r;

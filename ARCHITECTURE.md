@@ -409,7 +409,10 @@ The ranking contract:
   position that carries the source OID in every `UNION` arm is sufficient.
   The right side of `EXCEPT` only excludes rows: the result's `ORDER BY`
   does not rank a score used for that comparison, even through an inlined
-  CTE or pulled-up projection. An `INTERSECT` can use a source proven by
+  CTE or pulled-up projection. Two inlined references to the same CTE
+  can therefore score different fields. A materialized CTE computes
+  one score per row and shares it across references.
+  An `INTERSECT` can use a source proven by
   either input because the other must match it. A matching literal is
   not proof, but either `tableoid` projection of the same fixed table is.
   Each bare column is checked against its own relation. A computed arm
