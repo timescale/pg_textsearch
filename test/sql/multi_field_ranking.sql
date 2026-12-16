@@ -55,12 +55,24 @@ RESET enable_seqscan;
 CREATE TEMP TABLE mf_saved(q bm25query);
 PREPARE mf_save AS INSERT INTO mf_saved
     VALUES (bm25_query('mf_two_orders_idx', bm25_field(2, 'beta')));
--- A folded score also depends on the index even with no table scan.
+-- A prepared score must follow the name even with no table scan.
 PREPARE mf_score AS SELECT (v <@> bm25_query('mf_two_orders_idx',
     bm25_field(2, 'beta'))) IS NOT NULL AS scored FROM (VALUES ('beta')) t(v);
 EXECUTE mf_save;
 EXECUTE mf_score \gset
 \echo Scored: :scored
+-- A new index earlier on the same search path does not invalidate the old
+-- index. Use a different table so the old table stays unchanged too.
+CREATE SCHEMA mf_early;
+CREATE TABLE mf_early.docs(title text);
+SET search_path = mf_early, public;
+EXECUTE mf_score \gset
+CREATE INDEX mf_two_orders_idx ON mf_early.docs USING bm25(title)
+WITH (text_config = 'simple');
+EXECUTE mf_score;
+RESET search_path;
+DROP TABLE mf_early.docs;
+DROP SCHEMA mf_early;
 ALTER INDEX mf_two_orders_idx RENAME TO mf_original_idx;
 CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title)
 WITH (text_config = 'simple');
@@ -71,6 +83,18 @@ FROM mf_saved \gset
 \echo Saved queries: :saved original index: :old
 DEALLOCATE mf_save;
 DEALLOCATE mf_score;
+-- Custom planning must not resolve the name in an unused CASE arm.
+PREPARE mf_optional(boolean, text) AS
+    SELECT CASE WHEN $1 THEN v <@> bm25_query($2, bm25_field(1, 'beta'))
+                ELSE 7 END AS fallback FROM (VALUES ('beta')) t(v);
+SET plan_cache_mode = force_custom_plan;
+EXECUTE mf_optional(false, 'mf_missing') \gset
+\echo Unused score: :fallback
+SET plan_cache_mode = force_generic_plan;
+EXECUTE mf_optional(false, 'mf_missing') \gset
+\echo Unused score: :fallback
+RESET plan_cache_mode;
+DEALLOCATE mf_optional;
 DROP TABLE mf_saved;
 DROP TABLE mf_two_orders;
 
@@ -2526,12 +2550,14 @@ INSERT INTO mf_rank_dom VALUES
 CREATE INDEX mf_rank_dom_idx ON mf_rank_dom USING bm25(title, tags)
 WITH (text_config='simple');
 SET enable_seqscan = off;
+\a
 EXPLAIN (COSTS OFF)
 SELECT id, round((title <@> bm25_query(
     'mf_rank_dom_idx', bm25_field(2, 'needle')))::numeric, 4) AS score
 FROM mf_rank_dom
 ORDER BY title <@> bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle'))
 LIMIT 2;
+\a
 SELECT id, round((title <@> bm25_query(
     'mf_rank_dom_idx', bm25_field(2, 'needle')))::numeric, 4) AS score
 FROM mf_rank_dom
@@ -2811,9 +2837,11 @@ USING bm25(title,(mf_acl_shout(body))) WITH(text_config='simple');
 RESET client_min_messages;
 GRANT SELECT(id,title) ON mf_acl_expr TO mf_acl_reader;
 SET enable_seqscan=off;
+\a
 EXPLAIN(COSTS off) SELECT id FROM mf_acl_docs
 ORDER BY title <@> bm25_query('mf_acl_idx',
     bm25_field(1,'public',0),bm25_field(2,'secretneedle')) LIMIT 2;
+\a
 SET ROLE mf_acl_reader;
 SELECT 'acl-allowed-title ' || count(*) FROM (
     SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(

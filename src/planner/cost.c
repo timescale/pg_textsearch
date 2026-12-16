@@ -212,9 +212,9 @@ tp_boolean_ranked_path_is_complete(
 	query_node = lsecond(orderby->args);
 	while (query_node != NULL && IsA(query_node, RelabelType))
 		query_node = (Node *)castNode(RelabelType, query_node)->arg;
-	if (query_node == NULL || !IsA(query_node, Const))
+	query_const = tp_scan_query_constant(query_node);
+	if (!query_const)
 		return false;
-	query_const = castNode(Const, query_node);
 	op_input_types(orderby->opno, &left_type, &right_type);
 	if (query_const->constisnull || query_const->consttype != right_type ||
 		right_type == TEXTOID)

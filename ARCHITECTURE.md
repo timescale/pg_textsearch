@@ -270,9 +270,10 @@ The ranking contract:
   A weight of another type is cast to `double precision` inside the
   constructor, which is `IMMUTABLE PARALLEL SAFE`, so that hidden cast must
   be immutable and parallel safe too (every built-in numeric, text and
-  `jsonb` cast is). Any other cast is refused rather than run where the
-  planner cannot see it; write it as `weight::double precision`, which the
-  planner evaluates according to the cast's own volatility;
+  `jsonb` cast is). The planner records the cast function dependency so a
+  replacement invalidates a cached weight. For other casts, write
+  `weight::double precision` explicitly so the planner can respect the
+  cast's volatility and parallel safety;
 - the `ORDER BY` left operand must be the index's *first* key. Anchoring on a
   later indexed column is an error rather than a silent wrong answer, because
   the access method is only asked for one ordering. A ranked query anchored on
@@ -289,10 +290,12 @@ The ranking contract:
   scan's candidates. A generic plan resolves an index name written literally
   in `bm25_query()` or `to_bm25query()`, but cannot see one inside a prepared
   `$1::bm25query` value. `bm25_query()` is `STABLE`: a prepared constructor
-  resolves the name again on execution. For a score with constant arguments
-  the planner can instead fold the constructor and record the index as a
-  plan dependency, so renaming or dropping it invalidates the plan. An
-  already stored query keeps its original index identity.
+  resolves the name again on execution. The planner inspects literal
+  arguments for scan checks but keeps the call in the plan: another index
+  can shadow that name without invalidating the original index. Like other
+  runtime query values, the call uses the default scan depth and backoff
+  rather than a constant's `LIMIT` hint. An already stored query keeps its
+  original index identity.
   A sibling or inheritance-child index (including a
   TimescaleDB chunk index) serves a query that names another index only when
   it is scored with the same analyzers and BM25 parameters: identical keys,

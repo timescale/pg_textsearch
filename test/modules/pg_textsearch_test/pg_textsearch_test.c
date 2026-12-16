@@ -288,7 +288,9 @@ test_plan_query(PlannedStmt *stmt)
 	scan = (IndexScan *)stmt->planTree->lefttree;
 	if (list_length(scan->indexorderby) != 1)
 		elog(ERROR, "expected one index ordering expression");
-	op	  = castNode(OpExpr, linitial(scan->indexorderby));
+	op = castNode(OpExpr, linitial(scan->indexorderby));
+	if (list_length(op->args) != 2 || !IsA(lsecond(op->args), Const))
+		elog(ERROR, "expected a query constant");
 	value = castNode(Const, lsecond(op->args));
 	if (value->constisnull || value->constbyval || value->constlen != -1)
 		elog(ERROR, "expected a variable-length query constant");

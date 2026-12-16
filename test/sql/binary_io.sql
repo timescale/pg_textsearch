@@ -371,6 +371,16 @@ SET ROLE binary_io_caster;
 SELECT (ROW(2.0)::binary_io_boxed)::float8 AS cast_weight,
        (bm25_field(1, 'a', ROW(2.0)::binary_io_boxed)).weight AS field_weight;
 RESET ROLE;
+-- The cached weight depends on the cast function just like an explicit cast.
+PREPARE binary_io_cast AS
+SELECT (bm25_field(1, 'a', ROW(2.0)::binary_io_boxed)).weight AS w;
+EXECUTE binary_io_cast \gset
+\echo Original weight: :w
+CREATE OR REPLACE FUNCTION binary_io_unbox(binary_io_boxed) RETURNS float8
+    LANGUAGE sql IMMUTABLE PARALLEL SAFE AS 'SELECT $1.v + 1';
+EXECUTE binary_io_cast \gset
+\echo New weight: :w
+DEALLOCATE binary_io_cast;
 DROP CAST (binary_io_boxed AS float8);
 DROP FUNCTION binary_io_unbox(binary_io_boxed);
 

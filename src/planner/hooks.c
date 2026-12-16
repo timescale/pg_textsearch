@@ -97,6 +97,7 @@ typedef struct BM25OidCache
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
+	Oid bm25_field_func_oid;
 	Oid bm25_query_func_oid;
 	Oid to_bm25query_func_oid;
 	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
@@ -277,13 +278,22 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 
 		if (OidIsValid(bm25field_oid))
 		{
-			Oid		   args[]	= {TEXTOID, get_array_type(bm25field_oid)};
-			oidvector *argtypes = buildoidvector(args, lengthof(args));
+			Oid		   args[]		= {TEXTOID, get_array_type(bm25field_oid)};
+			Oid		   field_args[] = {INT4OID, TEXTOID, ANYCOMPATIBLEOID};
+			oidvector *argtypes		= buildoidvector(args, lengthof(args));
 
 			cache->bm25_query_func_oid = GetSysCacheOid3(
 					PROCNAMEARGSNSP,
 					Anum_pg_proc_oid,
 					CStringGetDatum("bm25_query"),
+					PointerGetDatum(argtypes),
+					ObjectIdGetDatum(schema_oid));
+			pfree(argtypes);
+			argtypes = buildoidvector(field_args, lengthof(field_args));
+			cache->bm25_field_func_oid = GetSysCacheOid3(
+					PROCNAMEARGSNSP,
+					Anum_pg_proc_oid,
+					CStringGetDatum("bm25_field"),
 					PointerGetDatum(argtypes),
 					ObjectIdGetDatum(schema_oid));
 			pfree(argtypes);
@@ -818,35 +828,29 @@ create_opexpr(Oid opno, Node *left, Node *right, Oid inputcollid, int location)
 }
 
 /*
- * bm25_query resolves a name, so it is STABLE, not IMMUTABLE. Only a
- * score's constant RHS needs folding for field binding and Boolean paths.
- * At parse time use it for validation only; never save it in the Query.
+ * Inspect a literal bm25_query for scan checks, but keep the STABLE call
+ * in the plan. A new index earlier in search_path can shadow the name
+ * without invalidating the original index or the plan.
  */
-static Node *
-simplify_score_query(Node *right, BM25OidCache *oids, PlannerInfo *root)
+Const *
+tp_scan_query_constant(Node *right)
 {
-	Node	 *simple = eval_const_expressions(root, right);
-	FuncExpr *func;
-	Const	 *value;
+	BM25OidCache oids;
+	FuncExpr	*func;
 
-	if (!IsA(simple, FuncExpr))
-		return simple;
-	func = (FuncExpr *)simple;
-	if (func->funcid != oids->bm25_query_func_oid ||
+	if (right == NULL)
+		return NULL;
+	if (IsA(right, Const))
+		return (Const *)right;
+	if (!IsA(right, FuncExpr) || !get_bm25_oids(&oids))
+		return NULL;
+	func = (FuncExpr *)right;
+	if (func->funcid != oids.bm25_query_func_oid ||
 		list_length(func->args) != 2 || !IsA(linitial(func->args), Const) ||
 		!IsA(lsecond(func->args), Const))
-		return simple;
-	value = (Const *)evaluate_expr(
+		return NULL;
+	return (Const *)evaluate_expr(
 			(Expr *)func, func->funcresulttype, -1, func->funccollid);
-	if (root && !value->constisnull)
-	{
-		TpQuery *query = (TpQuery *)DatumGetPointer(value->constvalue);
-
-		record_plan_function_dependency(root, func->funcid);
-		root->glob->relationOids = list_append_unique_oid(
-				root->glob->relationOids, get_tpquery_index_oid(query));
-	}
-	return (Node *)value;
 }
 
 /*
@@ -877,13 +881,9 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 
 	/* Try to simplify function calls (e.g., to_bm25query()) to constants */
 	if (IsA(right, FuncExpr))
-		right = simplify_score_query(right, oids, NULL);
-
-	if (!IsA(right, Const))
-		return NULL;
-
-	constNode = (Const *)right;
-	if (constNode->consttype != oids->tpquery_type_oid ||
+		right = eval_const_expressions(NULL, right);
+	constNode = tp_scan_query_constant(right);
+	if (!constNode || constNode->consttype != oids->tpquery_type_oid ||
 		constNode->constisnull)
 		return NULL;
 
@@ -4501,10 +4501,22 @@ extract_tpquery_index_oid(Node *node, BM25OidCache *oids)
 	return InvalidOid;
 }
 
-/*
- * Find a TpQuery in a list of expressions.
- * Returns NULL if no bm25query constant found.
- */
+static TpQuery *
+scan_query_value(Node *node, BM25OidCache *oids)
+{
+	Const *value;
+
+	if (!is_bm25_score_opexpr(node, oids) ||
+		list_length(((OpExpr *)node)->args) != 2)
+		return NULL;
+	value = tp_scan_query_constant(lsecond(((OpExpr *)node)->args));
+	if (!value || value->constisnull ||
+		value->consttype != oids->tpquery_type_oid)
+		return NULL;
+	return (TpQuery *)DatumGetPointer(value->constvalue);
+}
+
+/* Find the first known query value in a scan's expressions. */
 static TpQuery *
 find_tpquery_in_list(List *exprlist, BM25OidCache *oids)
 {
@@ -4513,7 +4525,7 @@ find_tpquery_in_list(List *exprlist, BM25OidCache *oids)
 	foreach (lc, exprlist)
 	{
 		Node	*node	 = (Node *)lfirst(lc);
-		TpQuery *tpquery = extract_tpquery_from_expr(node, oids);
+		TpQuery *tpquery = scan_query_value(node, oids);
 
 		if (tpquery != NULL)
 			return tpquery;
@@ -4833,12 +4845,58 @@ typedef struct CollectExplicitIndexContext
 typedef struct ScorePreparation
 {
 	BM25OidCache *oids;
-	ParamListInfo params;
 	PlannerInfo	 *root;
 	bool		  found;
 } ScorePreparation;
 
-/* Only the planner's copy can contain a folded, index-dependent value. */
+/*
+ * bm25_field_weight performs the explicit float8 cast inside C. Record
+ * the same function dependency as a visible cast before core can fold
+ * the whole field to a constant. The float8 input function is built in.
+ */
+static void
+record_weight_cast(FuncExpr *field, ScorePreparation *prep)
+{
+	ListCell *lc;
+	Oid		  type;
+	Oid		  funcid;
+	bool	  varlena;
+
+	if (list_length(field->args) != 3)
+		return;
+	foreach (lc, field->args)
+	{
+		Node *arg = lfirst(lc);
+		int	  pos = IsA(arg, NamedArgExpr) ? ((NamedArgExpr *)arg)->argnumber
+										   : foreach_current_index(lc);
+
+		if (pos != 2)
+			continue;
+		type = getBaseType(exprType(arg));
+		if (type == FLOAT8OID)
+			return;
+		switch (find_coercion_pathway(
+				FLOAT8OID, type, COERCION_EXPLICIT, &funcid))
+		{
+		case COERCION_PATH_FUNC:
+			break;
+		case COERCION_PATH_COERCEVIAIO:
+			getTypeOutputInfo(type, &funcid, &varlena);
+			break;
+		default:
+			return;
+		}
+		if (!prep->root)
+		{
+			prep->root		 = makeNode(PlannerInfo);
+			prep->root->glob = makeNode(PlannerGlobal);
+		}
+		record_plan_function_dependency(prep->root, funcid);
+		return;
+	}
+}
+
+/* Find scores and field constructors, including in nested queries. */
 static bool
 prepare_score_walker(Node *node, void *context)
 {
@@ -4848,36 +4906,16 @@ prepare_score_walker(Node *node, void *context)
 	if (node == NULL)
 		return false;
 
-	if (IsA(node, OpExpr))
+	if (IsA(node, FuncExpr) &&
+		((FuncExpr *)node)->funcid == oids->bm25_field_func_oid)
+		record_weight_cast((FuncExpr *)node, prep);
+	else if (IsA(node, OpExpr))
 	{
 		OpExpr *opexpr = (OpExpr *)node;
 
-		if (is_bm25_score_opexpr(node, oids))
-		{
-			Node *right = lsecond(opexpr->args);
-
-			prep->found = true;
-			if (IsA(right, FuncExpr) &&
-				((FuncExpr *)right)->funcid == oids->bm25_query_func_oid)
-			{
-				/*
-				 * As in expression_planner_with_deps, also allowing core
-				 * to fold PARAM_FLAG_CONST arguments of custom plans.
-				 */
-				if (!prep->root)
-				{
-					prep->root					  = makeNode(PlannerInfo);
-					prep->root->glob			  = makeNode(PlannerGlobal);
-					prep->root->glob->boundParams = prep->params;
-				}
-				right = simplify_score_query(right, oids, prep->root);
-				if (IsA(right, Const))
-					lsecond(opexpr->args) = right;
-			}
-		}
-		else if (
-				opexpr->opno == oids->text_text_operator_oid ||
-				opexpr->opno == oids->textarray_text_operator_oid)
+		if (is_bm25_score_opexpr(node, oids) ||
+			opexpr->opno == oids->text_text_operator_oid ||
+			opexpr->opno == oids->textarray_text_operator_oid)
 			prep->found = true;
 	}
 
@@ -5257,10 +5295,7 @@ authorize_bm25_ranked_fields(
 		OpExpr	*op = lfirst_node(OpExpr, lc);
 		TpQuery *query;
 
-		if (!is_bm25_score_opexpr((Node *)op, oids) ||
-			exprType(lsecond(op->args)) != oids->tpquery_type_oid)
-			continue;
-		query = extract_tpquery_from_expr((Node *)op, oids);
+		query = scan_query_value((Node *)op, oids);
 		if (query != NULL && tpquery_is_multifield(query) &&
 			(get_tpquery_index_oid(query) == index->indexoid ||
 			 is_child_partition_index(
@@ -5744,7 +5779,7 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	ScorePreparation prep = {.oids = &oid_cache, .params = boundParams};
+	ScorePreparation prep = {.oids = &oid_cache};
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -5824,12 +5859,8 @@ tp_planner_hook(
 	PG_END_TRY();
 
 	if (prep.root)
-	{
-		result->relationOids = list_concat(
-				result->relationOids, prep.root->glob->relationOids);
 		result->invalItems =
 				list_concat(result->invalItems, prep.root->glob->invalItems);
-	}
 
 	/*
 	 * Post-process the plan if it may have BM25 index scans.
