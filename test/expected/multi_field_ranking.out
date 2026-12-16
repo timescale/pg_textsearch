@@ -132,10 +132,26 @@ RETURNS TABLE(id int, score float8) LANGUAGE sql STABLE AS $$
     SELECT d.id, d.title <@> bm25_query('mf_fn_idx', bm25_field(2, term))
     FROM mf_fn_docs d ORDER BY 2 LIMIT 1
 $$;
+CREATE FUNCTION mf_fn_outer() RETURNS TABLE(id int, score float8)
+LANGUAGE sql STABLE BEGIN ATOMIC SELECT * FROM mf_fn_rank(); END;
 SET enable_indexscan = off;
 SELECT id, round(score::numeric, 6) AS s FROM mf_fn_rank() \gset
 \echo Function heap: :id :s
 Function heap: 1 -0.630493
+SELECT id FROM mf_fn_outer() \gset
+\echo Nested function: :id
+Nested function: 1
+DROP FUNCTION mf_fn_outer();
+CREATE VIEW mf_fn_view AS SELECT d.id, d.title <@>
+    bm25_query('mf_fn_idx', bm25_field(2, 'needle')) AS score
+    FROM mf_fn_docs d ORDER BY 2 LIMIT 1;
+CREATE FUNCTION mf_fn_view_rank() RETURNS SETOF mf_fn_view
+LANGUAGE sql STABLE AS $$ SELECT * FROM mf_fn_view $$;
+SELECT id FROM mf_fn_view_rank() \gset
+\echo Function view: :id
+Function view: 1
+DROP FUNCTION mf_fn_view_rank();
+DROP VIEW mf_fn_view;
 -- Folding the dead volatile argument makes the function inlinable.
 SELECT id FROM mf_fn_rank(CASE WHEN false THEN random()::text
                               ELSE 'needle' END) \gset
@@ -182,10 +198,51 @@ EXECUTE mf_fn_call \gset
 Scalar function result: 2
 DEALLOCATE mf_fn_call;
 RESET enable_seqscan;
+-- An unused argument must stay unevaluated even inside a score.
+SELECT EXISTS (SELECT (SELECT id FROM mf_fn_rank((1/0)::text))) AS val \gset
+\echo Discarded score: :val
+Discarded score: t
+-- A function sorting a numeric argument cannot change the supplied value.
+CREATE FUNCTION mf_pass(s float8) RETURNS SETOF float8 LANGUAGE sql STABLE
+AS $$ SELECT s ORDER BY 1 LIMIT 1 $$;
+SELECT f.s AS passed FROM mf_fn_docs d CROSS JOIN LATERAL mf_pass(
+    d.title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+) f(s) WHERE d.id = 1 \gset
+\echo Score argument: :passed
+Score argument: 0
+CREATE OR REPLACE FUNCTION mf_pass(s float8) RETURNS SETOF float8
+LANGUAGE sql STABLE BEGIN ATOMIC SELECT s ORDER BY 1 LIMIT 1; END;
+SELECT f.s AS passed FROM mf_fn_docs d CROSS JOIN LATERAL mf_pass(
+    d.title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+) f(s) WHERE d.id = 1 \gset
+\echo SQL-standard argument: :passed
+SQL-standard argument: 0
+-- PostgreSQL discards these targets before considering function arguments.
+SELECT EXISTS (SELECT (SELECT * FROM mf_pass(1/0))) AS val \gset
+\echo Discarded target: :val
+Discarded target: t
+WITH a AS (SELECT * FROM mf_pass(1/0)), b AS (SELECT * FROM a)
+SELECT 42 AS val \gset
+\echo Unused CTE chain: :val
+Unused CTE chain: 42
+SELECT * FROM mf_pass(1/0);
+ERROR:  division by zero
+DROP FUNCTION mf_pass(float8);
+-- Only the integer invocation needs a valid function body.
+CREATE FUNCTION mf_add(v anyelement) RETURNS SETOF int LANGUAGE sql STABLE
+AS $$ SELECT v + 1 $$;
+SELECT EXISTS (SELECT (SELECT * FROM mf_add('unused'::text))) AS ok, val
+FROM mf_add(1) AS f(val) \gset
+\echo Active signature: :ok :val
+Active signature: t 2
+DROP FUNCTION mf_add(anyelement);
 DROP FUNCTION mf_fn_rank(text), mf_fn_score(text, bm25query);
 CREATE FUNCTION mf_unused() RETURNS SETOF int LANGUAGE sql STABLE
 AS $$ SELECT id FROM mf_fn_docs $$;
 DROP TABLE mf_fn_docs;
+SELECT EXISTS (SELECT (SELECT * FROM mf_unused())) AS val \gset
+\echo Unused function body: :val
+Unused function body: t
 -- The dead arm must not cause the function body to be planned.
 SELECT CASE WHEN false THEN (SELECT * FROM mf_unused() LIMIT 1)
             ELSE 7 END AS val \gset

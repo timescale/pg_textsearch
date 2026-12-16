@@ -383,9 +383,13 @@ The ranking contract:
 - only the query's own `ORDER BY` (including keys it reaches through
   `GROUP BY` or `DISTINCT`) is a ranking, as is an expression of a score in
   that ordering, such as a negation, cast, `COALESCE` or merged join column.
-  Inlining a SQL function does not change that distinction. A table
-  function can rank rows in its own `ORDER BY`, but sorting its output
-  cannot turn a scalar score into a rank. A scalar function wrapping
+  A SQL table function can rank rows in its own `ORDER BY`, but sorting
+  its output or a numeric argument cannot turn a scalar score into a rank.
+  When PostgreSQL considers inlining a SQL table function, the planner
+  checks its rewritten body with typed placeholders, not caller values.
+  Functions containing scores or hidden weight-cast dependencies keep
+  their own plan. So do calls with distinct signatures that the inlining
+  hook cannot distinguish by function OID. A scalar function wrapping
   `<@>` still scores the supplied text, even when sorted by the caller.
   Any other use of a score, such as an aggregate, a window `ORDER BY`, a
   sublink or scalar subquery (`ORDER BY (SELECT a.s)`, `s IN (SELECT ...)`),

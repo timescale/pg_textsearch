@@ -167,12 +167,15 @@ typedef struct PlanningContext
 {
 	BM25OidCache			 *oid_cache;	 /* Borrowed planner OIDs */
 	MemoryContext			  cache_context; /* Owns this invocation's cache */
+	List					 *functions;
+	bool					  probing;
 	ExplicitIndexRequirements first; /* First query; NULL root if unused */
 	HTAB *other_roots;				 /* Other queries' requirement lists */
 	List *index_matches;			 /* List of ExplicitIndexMatch */
 } PlanningContext;
 
-static PlanningContext *current_planning_context = NULL;
+static PlanningContext	   *current_planning_context = NULL;
+static needs_fmgr_hook_type prev_needs_fmgr_hook	 = NULL;
 
 /*
  * Context for query tree mutation
@@ -2069,8 +2072,7 @@ score_subquery_stack(RangeTblEntry *rte, List *stack, CommonTableExpr **source)
 	Query	 *owner;
 	ListCell *lc;
 
-	/* A caller sorts a function's result, not the function's inputs. */
-	if (rte->rtekind == RTE_SUBQUERY && !rte->functions)
+	if (rte->rtekind == RTE_SUBQUERY)
 		return lcons(rte->subquery, list_copy(stack));
 	if (rte->rtekind != RTE_CTE ||
 		rte->ctelevelsup >= (Index)list_length(stack))
@@ -4882,9 +4884,7 @@ typedef struct ScorePreparation
 {
 	BM25OidCache *oids;
 	PlannerInfo	 *root;
-	ParamListInfo params;
-	Node		 *condition;
-	List		 *guards;
+	List		 *functions;
 	bool		  found;
 } ScorePreparation;
 
@@ -4893,9 +4893,8 @@ score_preparation_root(ScorePreparation *prep)
 {
 	if (!prep->root)
 	{
-		prep->root					  = makeNode(PlannerInfo);
-		prep->root->glob			  = makeNode(PlannerGlobal);
-		prep->root->glob->boundParams = prep->params;
+		prep->root		 = makeNode(PlannerInfo);
+		prep->root->glob = makeNode(PlannerGlobal);
 	}
 	return prep->root;
 }
@@ -4942,11 +4941,10 @@ record_weight_cast(FuncExpr *field, ScorePreparation *prep)
 	}
 }
 
-static bool prepare_score_walker(Node *node, void *context);
-
 /*
- * Expose a table function's own ORDER BY before assigning score roles.
- * Let core simplify arguments, check eligibility and record dependencies.
+ * Remember only the signature of a potential SQL table function. Even
+ * parsing its body here could raise errors in a discarded EXISTS target.
+ * Typed placeholders keep caller expressions out of the body probe.
  */
 static void
 prepare_score_function(RangeTblEntry *rte, ScorePreparation *prep)
@@ -4954,9 +4952,6 @@ prepare_score_function(RangeTblEntry *rte, ScorePreparation *prep)
 	RangeTblFunction *rtfunc;
 	FuncExpr		 *func;
 	HeapTuple		  tuple;
-	Query			 *body;
-	ScorePreparation  sub = {.oids = prep->oids, .params = prep->params};
-	RangeTblEntry	  candidate;
 	ListCell		 *lc;
 
 	if (rte->rtekind != RTE_FUNCTION || rte->funcordinality ||
@@ -4977,41 +4972,19 @@ prepare_score_function(RangeTblEntry *rte, ScorePreparation *prep)
 		ReleaseSysCache(tuple);
 		return;
 	}
+	rtfunc	   = copyObject(rtfunc);
+	func	   = castNode(FuncExpr, rtfunc->funcexpr);
+	func->args = expand_function_arguments(
+			func->args, false, func->funcresulttype, tuple);
 	ReleaseSysCache(tuple);
-	/* Core folds a conditional before planning its SubLinks. It leaves
-	 * surviving Query pointers intact. Do not parse a dead arm's body. */
-	foreach (lc, prep->guards)
+	foreach (lc, func->args)
 	{
-		List *guard = lfirst(lc);
-		Node *live	= eval_const_expressions(
-				 score_preparation_root(&sub), linitial(guard));
+		Node *arg = lfirst(lc);
 
-		if (!contains_score_node(live, lsecond(guard)))
-			return;
+		lfirst(lc) = makeNullConst(
+				exprType(arg), exprTypmod(arg), exprCollation(arg));
 	}
-	candidate			= *rte;
-	candidate.functions = (List *)eval_const_expressions(
-			score_preparation_root(&sub), (Node *)rte->functions);
-#if PG_VERSION_NUM >= 190000
-	body = inline_function_in_from(sub.root, &candidate);
-#else
-	body = inline_set_returning_function(sub.root, &candidate);
-#endif
-	if (!body)
-		return;
-	prepare_score_walker((Node *)body, &sub);
-	if (!sub.found)
-		return;
-
-	/* As in preprocess_function_rtes, retain functions for whole-row Vars. */
-	rte->rtekind   = RTE_SUBQUERY;
-	rte->subquery  = body;
-	rte->functions = candidate.functions;
-	prep->found	   = true;
-	score_preparation_root(prep);
-	prep->root->glob->invalItems = list_concat(
-			prep->root->glob->invalItems, sub.root->glob->invalItems);
-	prep->root->glob->dependsOnRole |= sub.root->glob->dependsOnRole;
+	prep->functions = list_append_unique(prep->functions, rtfunc);
 }
 
 /* Find scores and field constructors, including in nested queries. */
@@ -5047,33 +5020,75 @@ prepare_score_walker(Node *node, void *context)
 		castNode(Query, ((CommonTableExpr *)node)->ctequery)->commandType ==
 				CMD_SELECT)
 		return false;
-	if (!prep->condition && (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
-							 IsA(node, BoolExpr)))
-	{
-		prep->condition = node;
-		expression_tree_walker(node, prepare_score_walker, prep);
-		prep->condition = NULL;
-		return false;
-	}
 	if (IsA(node, Query))
-	{
-		Node *condition = prep->condition;
-
-		if (condition)
-			prep->guards = lappend(prep->guards, list_make2(condition, node));
-		prep->condition = NULL;
-		query_tree_walker(
+		return query_tree_walker(
 				(Query *)node,
 				prepare_score_walker,
 				prep,
 				QTW_EXAMINE_RTES_AFTER);
-		prep->condition = condition;
-		if (condition)
-			prep->guards = list_delete_last(prep->guards);
-		return false;
-	}
 
 	return expression_tree_walker(node, prepare_score_walker, prep);
+}
+
+/*
+ * Veto inlining for SQL table functions with their own scores.
+ * Their normal planner pass sees expanded views and the function's own
+ * ORDER BY, without mistaking a caller's argument for a ranked score.
+ */
+static bool
+tp_needs_fmgr_hook(Oid funcid)
+{
+	PlanningContext	 *context	= current_planning_context;
+	RangeTblFunction *candidate = NULL;
+	RangeTblEntry	 *rte;
+	PlannerInfo		 *root;
+	ScorePreparation  body = {0};
+	Query			 *query;
+	MemoryContext	  old;
+	ListCell		 *lc;
+
+	if (prev_needs_fmgr_hook && prev_needs_fmgr_hook(funcid))
+		return true;
+	if (!context || context->probing || !context->functions)
+		return false;
+	foreach (lc, context->functions)
+	{
+		RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
+
+		if (castNode(FuncExpr, rtfunc->funcexpr)->funcid != funcid)
+			continue;
+		/* The hook supplies only an OID. With distinct polymorphic or
+		 * record signatures, probing the wrong call could raise errors. */
+		if (candidate)
+			return true;
+		candidate = rtfunc;
+	}
+	if (!candidate)
+		return false;
+	old				 = MemoryContextSwitchTo(context->cache_context);
+	rte				 = makeNode(RangeTblEntry);
+	rte->rtekind	 = RTE_FUNCTION;
+	rte->functions	 = list_make1(candidate);
+	root			 = makeNode(PlannerInfo);
+	root->glob		 = makeNode(PlannerGlobal);
+	context->probing = true;
+#if PG_VERSION_NUM >= 190000
+	query = inline_function_in_from(root, rte);
+#else
+	query = inline_set_returning_function(root, rte);
+#endif
+	context->probing = false;
+	if (query)
+	{
+		body.oids = context->oid_cache;
+		prepare_score_walker((Node *)query, &body);
+		if (body.functions)
+			context->functions =
+					list_union(context->functions, body.functions);
+	}
+	MemoryContextSwitchTo(old);
+	/* A hidden weight cast also needs its own plan dependency. */
+	return body.found || (body.root && body.root->glob->invalItems);
 }
 
 /*
@@ -5930,7 +5945,7 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	ScorePreparation prep = {.oids = &oid_cache, .params = boundParams};
+	ScorePreparation prep = {.oids = &oid_cache};
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -5965,6 +5980,9 @@ tp_planner_hook(
 			collect_ordering_scores_walker((Node *)parse, &context);
 		}
 		parse = (Query *)bind_partition_score_mutator((Node *)parse, &context);
+	}
+	if (prep.found || prep.functions)
+	{
 		planning_cache = AllocSetContextCreate(
 				CurrentMemoryContext,
 				"BM25 planner requirements",
@@ -5973,6 +5991,7 @@ tp_planner_hook(
 				planning_cache, sizeof(*planning_context));
 		planning_context->oid_cache		= &oid_cache;
 		planning_context->cache_context = planning_cache;
+		planning_context->functions		= prep.functions;
 	}
 	saved_context			 = current_planning_context;
 	current_planning_context = planning_context;
@@ -6010,11 +6029,8 @@ tp_planner_hook(
 	PG_END_TRY();
 
 	if (prep.root)
-	{
 		result->invalItems =
 				list_concat(result->invalItems, prep.root->glob->invalItems);
-		result->dependsOnRole |= prep.root->glob->dependsOnRole;
-	}
 
 	/*
 	 * Post-process the plan if it may have BM25 index scans.
@@ -6098,6 +6114,9 @@ tp_planner_hook(
 void
 tp_planner_hook_init(void)
 {
+	prev_needs_fmgr_hook = needs_fmgr_hook;
+	needs_fmgr_hook		 = tp_needs_fmgr_hook;
+
 	prev_post_parse_analyze_hook = post_parse_analyze_hook;
 	post_parse_analyze_hook		 = tp_post_parse_analyze_hook;
 
