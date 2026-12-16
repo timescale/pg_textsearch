@@ -249,8 +249,27 @@ used full MS MARCO and 100K Wikipedia. Its full benchmark job took
 15m27s: MS MARCO benchmark 5m14s, download 19s; Wikipedia preparation
 4m05s. These are **not paired-comparison runtime estimates**: the comparison
 builds/loads twice and runs standalone oracles absent from nightly timing.
-The longer limits accommodate those checks; runtime and noise still need
-measurement at this scale. Larger corpora alone do not eliminate noise.
+The longer limits accommodate those checks. Larger corpora alone do not
+eliminate noise.
+
+The [paired default validation](https://github.com/timescale/pg_textsearch/actions/runs/49771625695)
+passed on PostgreSQL 17.12: full MS MARCO **2h10m34s**, 100K Wikipedia
+**13m20s**, **2h10m49s** overall. This is a deliberate manual, longer-running
+comparison, not an automatic per-PR benchmark. Base was
+`c636671d8be0805065c95f7cfb67df0d334b0c88`; candidate/harness was
+`064414a0c0fb1b7d5c9d1956ffd1c597726be4f3`.
+Both reports were digest-checked and independently recomputed from their
+arm results with the trusted validator. All 800 queries, eight full-corpus
+oracles and three timing passes completed in both arms of each workload.
+
+MS MARCO's prepared TSV was 3,061,567,852 bytes; each private arm database
+was 12,673,373,875 bytes, with over 73.2 GB disk free after loading. Serial
+load/index time was 15m42s / 16m12s; correctness checks and the second arm
+explain why the complete comparison takes much longer than nightly timing.
+Wikipedia's 100K TSV was 110,670,990 bytes; databases were about 149.7 MB,
+with over 88.5 GB free after loading. These observations establish feasibility
+on those runners, not arbitrary-candidate resource guarantees or calibrated
+performance-regression thresholds.
 
 Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 
@@ -264,8 +283,8 @@ MS MARCO's 52 empty-query results were retained. Preparation took 28.29s
 and 212.74s respectively; private database sizes were 16,586,419 and
 34,330,291 bytes per arm. The runners initially had about 90.1 and 93.2 GB
 free, far below the full-English admission budget. These checks verify the
-pipeline, not a speedup or a full-size capacity/runtime claim. They do not
-validate the new full/100K comparison defaults.
+pipeline, not a speedup or a full-size capacity/runtime claim. The larger
+default validation above supersedes them for scale selection.
 
 This is **report-only**, not a merge gate or a full-scale performance claim.
 JIT is disabled in this fixed protocol. Each arm has one serial index build,
@@ -504,10 +523,12 @@ output. The `read_only_pgbench.*`, `mixed_reader_pgbench.*`, and
 
 ## CI Integration
 
-Benchmarks run automatically:
-- **On PR:** Cranfield only (quick validation)
-- **Nightly:** MS MARCO subset
-- **Weekly:** Full benchmark suite
+The existing workflow provides:
+- **On relevant PR changes:** lightweight benchmark-helper tests, not timings.
+- **Nightly:** existing full MS MARCO / 100K Wikipedia suites and retained
+  legacy Cranfield series.
+- **Manual `compare`:** paired full MS MARCO / 100K Wikipedia by default;
+  deprecated tiny workloads are explicit correctness/debug smoke only.
 
 See `.github/workflows/benchmark.yml` for configuration.
 
@@ -527,7 +548,7 @@ Each run produces:
 
 | Dataset | Expected Time (Release Build) |
 |---------|------------------------------|
-| Cranfield | < 5 seconds |
+| Cranfield (deprecated performance workload) | < 5 seconds |
 | MS MARCO | 15-60 minutes |
 | Wikipedia (100K) | 2-10 minutes |
 | Wikipedia (full) | 1-4 hours |
