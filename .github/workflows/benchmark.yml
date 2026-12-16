@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       dataset:
-        description: 'Dataset (compare all: Cranfield + 10K MS MARCO + 10K Wikipedia)'
+        description: 'Compare all: full MS MARCO + 100K Wikipedia; Cranfield deprecated'
         required: true
         default: 'all'
         type: choice
@@ -43,7 +43,7 @@ on:
           - wikipedia
           - all
       wikipedia_size:
-        description: 'Wikipedia size; compare: individual MS MARCO/Wikipedia only, all uses 10K'
+        description: 'Individual comparison size; all fixes MS MARCO=full, Wikipedia=100K; 10K deprecated'
         required: false
         default: '100K'
         type: choice
@@ -154,7 +154,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan-comparison.outputs.matrix) }}
     name: compare (${{ matrix.dataset }})
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.dataset != 'all' && matrix.dataset != 'cranfield' && 330 || 30 }}
+    timeout-minutes: ${{ matrix.dataset != 'cranfield' && 330 || 30 }}
     permissions:
       contents: read
     steps:
@@ -175,7 +175,7 @@ jobs:
       with:
         python-version: '3.10'
     - name: Compare reviewed upstream commits
-      timeout-minutes: ${{ inputs.dataset != 'all' && matrix.dataset != 'cranfield' && 300 || 25 }}
+      timeout-minutes: ${{ matrix.dataset != 'cranfield' && 300 || 25 }}
       env:
         BASE_SHA: ${{ inputs.compare_base }}
         HEAD_SHA: ${{ inputs.compare_head }}

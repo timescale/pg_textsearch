@@ -28,8 +28,8 @@ python3 run_build_memory.py
 ## Comparing a PR against its base
 
 The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
-By default it runs **all three workloads**: Cranfield (1,400 documents),
-MS MARCO (10,000 passages) and Simple Wikipedia (10,000 articles).
+By default it runs **full MS MARCO (8,841,823 passages) and Simple Wikipedia
+(100,000 articles)**, matching the existing nightly corpora.
 Each dataset builds two reviewed, full upstream commit SHAs on its own
 disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
 PR comments require explicit opt-in and an activated trusted reporter.
@@ -52,7 +52,7 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
-# Optional individual runs; explicitly select dataset and larger size.
+# Optional individual runs; explicitly select dataset and size.
 # The existing wikipedia_size input is reused for BOTH comparison datasets.
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
@@ -61,7 +61,7 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
-# Only the quickest workload
+# Deprecated correctness/debug smoke only, not a performance benchmark
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=cranfield \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
@@ -167,13 +167,20 @@ optimization; small movements do not establish a speedup or regression.
 
 ### Workload sizes, validation and resource limits
 
-`dataset=all` (the unchanged workflow input default) selects the fixed
-three-workload smoke matrix, **not full-size corpora**. It always uses `10K`
-for MS MARCO and Wikipedia, independently of `wikipedia_size`. Choose an
-individual dataset to request a larger size. Nightly and other suites keep
-their existing dataset/size defaults and behavior.
+`dataset=all` selects full MS MARCO and 100K Simple Wikipedia,
+independently of `wikipedia_size`. These are the largest existing corpora
+that fit the standard runner admission budgets: full MS MARCO needs
+28 GiB free; full English Wikipedia needs 160 GiB and is normally
+infeasible. Simple Wikipedia does not provide a million eligible articles.
+Choose an individual dataset to change its size.
 
-The three matrix jobs may run in parallel, but each has a different hosted
+**Cranfield and 10K subsets are deprecated as performance benchmarks.**
+They remain explicitly selectable only for correctness/debug smoke tests,
+not informative speedup/regression evidence, and are absent from comparison
+defaults. Historical nightly series and legacy scheduled workloads are
+preserved, not deleted or silently rewritten.
+
+The two matrix jobs may run in parallel, but each has a different hosted
 VM, checkout, installed extension and private cluster/socket directories.
 Within each job base and head run sequentially on that same VM, with
 isolated arm state. There is no cross-dataset shared installation or data
@@ -199,7 +206,7 @@ Intentional ranking changes invalidate the performance-only comparison.
 
 | Comparison | Explicit sizes | Corpus |
 |---|---|---|
-| Cranfield (quick default) | 1,400 | Checked-in collection |
+| Cranfield (deprecated smoke only) | 1,400 | Checked-in collection |
 | MS MARCO | `10K`, `100K`, `1M`, `full` | Ordered passage prefix, or all 8,841,823 passages |
 | Wikipedia | `10K`, `100K`, `full` | Pinned Simple Wikipedia prefix, or full English Wikipedia |
 
@@ -225,9 +232,9 @@ it never falls back to Simple Wikipedia. There is no larger-runner routing.
 Each stopped arm's private cluster is deleted before loading the next arm.
 Both arms consume the exact same once-prepared corpus and query harness.
 
-Cranfield and every default-matrix job have a 25-minute comparison-step
-limit and 30-minute job limit. Explicit individual MS MARCO/Wikipedia jobs
-have a 300-minute comparison-step limit and 330-minute job limit;
+Cranfield retains a 25-minute comparison-step limit and 30-minute job limit.
+MS MARCO/Wikipedia, including both default jobs, have a 300-minute
+comparison-step limit and 330-minute job limit;
 individual commands are
 capped at 75 minutes and the combined SQL preflight/warmup/timing statement
 at 60 minutes. Timeouts fail, never report partial samples as success.
@@ -236,7 +243,16 @@ can run; forced job cancellation or runner disk exhaustion can prevent
 uploads. Per-arm database bytes, load/index duration and remaining disk are
 retained for successful arms. Full-size runtime has not been calibrated.
 
-Representative end-to-end checks on PostgreSQL 17.12 (December 2026):
+Scale selection evidence: the successful
+[2026-12-16 nightly](https://github.com/timescale/pg_textsearch/actions/runs/49731373556)
+used full MS MARCO and 100K Wikipedia. Its full benchmark job took
+15m27s: MS MARCO benchmark 5m14s, download 19s; Wikipedia preparation
+4m05s. These are **not paired-comparison runtime estimates**: the comparison
+builds/loads twice and runs standalone oracles absent from nightly timing.
+The longer limits accommodate those checks; runtime and noise still need
+measurement at this scale. Larger corpora alone do not eliminate noise.
+
+Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 
 | Dataset | Rows / prepared TSV bytes | Queries / returned rows per pass | Comparison job |
 |---|---|---|---|
@@ -248,8 +264,8 @@ MS MARCO's 52 empty-query results were retained. Preparation took 28.29s
 and 212.74s respectively; private database sizes were 16,586,419 and
 34,330,291 bytes per arm. The runners initially had about 90.1 and 93.2 GB
 free, far below the full-English admission budget. These checks verify the
-pipeline, not a speedup or a full-size capacity/runtime claim. `100K`,
-MS MARCO `1M`/`full` and full English Wikipedia were not exercised.
+pipeline, not a speedup or a full-size capacity/runtime claim. They do not
+validate the new full/100K comparison defaults.
 
 This is **report-only**, not a merge gate or a full-scale performance claim.
 JIT is disabled in this fixed protocol. Each arm has one serial index build,
@@ -271,7 +287,8 @@ python3 -m unittest discover -s benchmarks/runner -v
 
 ## Datasets
 
-### Cranfield Collection (Quick Validation)
+### Cranfield Collection (Deprecated Performance Benchmark)
+- **Status:** Correctness/debug smoke only; not a performance default.
 - **Size:** 1,400 aerodynamics abstracts, 225 queries
 - **Purpose:** Quick validation of BM25 correctness and basic performance
 - **Time:** ~1-2 minutes total

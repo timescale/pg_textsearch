@@ -26,11 +26,13 @@ def source_run():
 
 def documents(dataset="cranfield", size="10K"):
     large = dataset != "cranfield"
+    count = ({"10K": 10000, "100K": 100000, "full": 8841823}[size]
+             if large else 1400)
     base, head = arm(), arm()
     for result, sha in ((base, BASE), (head, HEAD)):
         result["sha"] = sha
         result["compatibility"].update(
-            dataset=dataset, documents=10000 if large else 1400, protocol=2,
+            dataset=dataset, documents=count, protocol=2,
             settings={"pg_textsearch.compress_segments": "on"},
             hashes={"compare_cranfield.py": "d" * 64,
                     "compare_cranfield.sql": "e" * 64})
@@ -53,7 +55,7 @@ def documents(dataset="cranfield", size="10K"):
         "base/result.json": base, "head/result.json": head,
         "comparison.json": compare(base, head),
         "dataset.json": {"dataset": dataset,
-                         "documents": 10000 if large else 1400,
+                         "documents": count,
                          **({"requested_size": size, "corpus_bytes": 1000,
                              "corpus_sha256": "f" * 64} if large else {})},
         "provenance.json": {
@@ -194,7 +196,7 @@ class FakeGitHub:
             f"commits/{HEAD}/pulls": [self.pr],
             "pulls/659": self.pr, "branches/main": {"commit": {"sha": BASE}},
         }
-        datasets = ("cranfield", "msmarco", "wikipedia") if dataset == "all" \
+        datasets = ("msmarco", "wikipedia") if dataset == "all" \
             else (dataset,)
         self.jobs = [
             {"name": name, "status": "completed", "conclusion": "success",
@@ -203,7 +205,9 @@ class FakeGitHub:
                          *(f"compare ({d})" for d in datasets))]
         self.artifacts, self.blobs = [], {}
         for i, name in enumerate(datasets, 1):
-            files = documents(name)
+            size = ({"msmarco": "full", "wikipedia": "100K"}[name]
+                    if dataset == "all" else "10K")
+            files = documents(name, size)
             files["summary.md"] = "::error::DO NOT EXECUTE $(touch /tmp/bad)"
             blob, digest = archive(files)
             self.blobs[i] = blob
@@ -263,7 +267,9 @@ class PublicationTest(unittest.TestCase):
         body = self.publish(api)
         self.assertIn("MS MARCO", body)
         self.assertIn("Wikipedia", body)
-        self.assertIn("Cranfield", body)
+        self.assertNotIn("| Cranfield", body)
+        self.assertIn("8,841,823", body)
+        self.assertIn("100,000", body)
         self.assertNotIn("DO NOT EXECUTE", body)
         self.assertEqual(len(api.writes), 1)
         self.publish(api)

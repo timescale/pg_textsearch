@@ -78,11 +78,10 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(base, head)
 
-    def test_default_matrix_is_three_independent_bounded_workloads(self):
+    def test_default_matrix_matches_feasible_nightly_corpora(self):
         expected = {"include": [
-            {"dataset": "cranfield", "size": "10K"},
-            {"dataset": "msmarco", "size": "10K"},
-            {"dataset": "wikipedia", "size": "10K"},
+            {"dataset": "msmarco", "size": "full"},
+            {"dataset": "wikipedia", "size": "100K"},
         ]}
         self.assertEqual(comparison_matrix(), expected)
         self.assertEqual(comparison_matrix("all", "full"), expected)
