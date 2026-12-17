@@ -1623,6 +1623,10 @@ find_inherited_row_index(Relation parent, Oid table_oid)
 	/* An unrelated value is handled by the scorer's normal anchor check. */
 	if (!inherited)
 		return parent_index_oid;
+
+	/* A later parent row must see the generation named by the first row,
+	 * even when that row scores against a child's own statistics. */
+	tp_scoring_snapshot_get(parent, NULL, 0, NULL);
 	child	= table_open(table_oid, AccessShareLock);
 	indexes = RelationGetIndexList(child);
 	foreach (lc, indexes)
