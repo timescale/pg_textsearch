@@ -881,16 +881,19 @@ score_sum(float8 sum, float8 contribution, bool legacy_float4)
 }
 
 /*
- * Bounds follow traversal order, not query order. Cover rounding in both
- * nonnegative sums (including the grouped block/non-pivot sum), then round
- * outward once more. This only loosens pruning; exact scores are unchanged.
+ * A lower TF can round above the block maximum. Allow for five float4
+ * roundings on each side (numerator, denominator, division, IDF, query
+ * frequency), then for the two float8 summation orders. Tiny weights can
+ * make the sum subnormal, where a relative allowance alone isn't enough.
  */
 static inline float8
 score_bound(float8 sum, int term_count, bool legacy_float4)
 {
-	if (legacy_float4 || sum == 0.0)
+	double roundoff = 8.0 * FLT_EPSILON + 4.0 * term_count * DBL_EPSILON;
+
+	if (legacy_float4)
 		return sum;
-	return nextafter(sum / (1.0 - 4.0 * term_count * DBL_EPSILON), INFINITY);
+	return nextafter(Max(sum, DBL_MIN) / (1.0 - roundoff), INFINITY);
 }
 
 /*
