@@ -8,7 +8,7 @@ Modern ranked text search for Postgres.
 
 - Simple syntax: `ORDER BY content <@> 'search terms'`
 - BM25 ranking with configurable `k1` and `b`
-- Search multiple fields with a separate analyzer and weight for each
+- Search multiple fields with different weights
 - PostgreSQL text search configurations
 - Expression, partial, and partitioned indexes
 - Fast top-k queries with Block-Max WAND
@@ -106,8 +106,6 @@ rank first.
 
 `<@>` can also score rows outside a BM25 index scan. This is standalone
 scoring; it still uses corpus statistics from the selected BM25 index.
-For [multi-field ranking](#multi-field-ranking), standalone scoring
-supports one `bm25_field()` clause at a time.
 
 The index is detected from the column. Specify it explicitly when needed:
 
@@ -123,88 +121,40 @@ Supported operations:
 
 ### Multi-Field Ranking
 
-Index `title` and `body` separately to search them with different text
-search configurations and give matches in the title more weight:
+On an `articles` table with `title` and `body` text columns, give title
+matches twice the weight of body matches:
 
 ```sql
-CREATE TABLE articles (
-    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    title text,
-    body text
-);
 CREATE INDEX articles_bm25 ON articles USING bm25 (
-    title text_bm25_ops (text_config = 'english'),
+    title,
     body text_bm25_ops (text_config = 'simple')
 ) WITH (text_config = 'english');
 
-SELECT id, title,
-       title <@> bm25_query(
-           'articles_bm25',
-           bm25_field(1, 'running', 2.0),
-           bm25_field(2, 'ERR-1042')
-       ) AS score
+SELECT title, title <@> bm25_query('articles_bm25',
+    bm25_field(1, 'running', 2.0),
+    bm25_field(2, 'running')
+) AS score
 FROM articles
 ORDER BY score
 LIMIT 10;
 ```
 
-`bm25_query()` takes the index name and one or more `bm25_field()` clauses.
-Number fields from **1 in `CREATE INDEX` order**, not table order. Here,
-field 1 searches `title` for `running` using `english`, and field 2 searches
-`body` for `ERR-1042` using `simple`. The index scan returns matches from
-either field.
+`bm25_field()` numbers fields from 1 in `CREATE INDEX` order. Here `title`
+uses the index default (`english`), so `running` also matches `run`.
+`body` uses `simple`, which keeps the two words distinct.
 
-Each clause gets a BM25 score using that field's own statistics. The
-example doubles the title score, adds the body score and returns the
-negative of that sum. Weights default to 1 and must be finite and
-nonnegative. A weight of 0 still includes matches from that field.
-In stored expressions such as generated columns, write
-`weight::double precision` for a custom function cast from a collatable
-type such as `varchar`.
+A match in either field counts. `<@>` returns the negative sum of the
+weighted BM25 scores. Weights default to 1 and must be finite and
+nonnegative. A weight of 0 still includes matches.
 
-Put the **first indexed field** (`title`) to the left of `<@>`, even when
-searching only `body` with `bm25_field(2, ...)`. Use `ORDER BY score` as
-above to return the score used for ranking. A plain search string or
-`to_bm25query()` searches just the first field.
+Put the first indexed field (`title`) to the left of `<@>`, even when
+searching only `body`. A plain search string searches just the first field.
 
-**When to check the plan.** Two or more clauses require an ordered BM25
-index scan, even if they search the same field. Check `EXPLAIN` for an
-`Index Scan` with `Order By`. If PostgreSQL instead sorts a sequential
-scan (common on small tables), the query raises an error. Multiple clauses
-also cannot be used to rank rows under `FOR UPDATE` or `FOR SHARE`, or
-in `UPDATE`, `DELETE` or `MERGE`.
-
-With **one clause**, PostgreSQL can also score rows without an ordered
-index scan. In `ORDER BY`, `bm25_field(2, ...)` ranks the row's `body`;
-a missing body contributes zero. Without that ordering, the same expression
-scores the text on the left of `<@>` (`title`) using `body`'s configuration
-and statistics. A sequential scan can return nonmatching rows with score
-zero, so use a [Boolean filter](#boolean-filtering) to require a match.
-
-**Prepared statements.** Keep the index name in the SQL and pass the
-search terms as parameters:
-
-```sql
-PREPARE article_search(text, text) AS
-SELECT id FROM articles
-ORDER BY title <@> bm25_query(
-    'articles_bm25', bm25_field(1, $1, 2.0), bm25_field(2, $2)
-)
-LIMIT 10;
-
-EXECUTE article_search('running', 'ERR-1042');
-```
-
-This lets PostgreSQL see which index to use even with a generic plan.
-Passing the entire query as `$1::bm25query` hides the name. If several
-indexes start with `title`, PostgreSQL may choose an incompatible one
-and the query will fail with an index mismatch.
-
-An index supports up to 32 fields on a standard PostgreSQL build, or 25
-with 4 KiB blocks. See
-[scoring and tie handling](ARCHITECTURE.md#query-surface-today),
-[upgrade requirements](UPGRADING.md#v170-in-development), and the
-[SQL gold fixture and optional benchmark](benchmarks/README.md).
+Two or more `bm25_field()` clauses require an ordered BM25 index scan,
+even if they search the same field. If the query fails on a small table,
+[check the plan](#verifying-index-usage) for an `Index Scan` with `Order By`.
+Standalone scoring supports one clause. See
+[how scores are calculated](ARCHITECTURE.md#ranking-and-standalone-scoring).
 
 ### Boolean Filtering
 
@@ -242,20 +192,13 @@ ORDER BY content <@> 'postgres search'
 LIMIT 10;
 ```
 
-For a search string or `to_bm25query()`, the combined scan requires
-constant queries and a filter that guarantees every matching row contains
-a ranking term. Otherwise, PostgreSQL can filter and sort the rows itself.
+The combined scan requires constant queries. For a search string or
+`to_bm25query()`, the filter must guarantee a match on a ranking term.
+Otherwise PostgreSQL can filter and sort the rows itself.
 
-With `bm25_query()`, the ordered scan can apply one constant `@@` filter
-on one field. Use a constant ranking query and exact terms with at least
-one required positive match. A row that passes the filter but matches no
-ranking terms gets a score of zero.
-
-PostgreSQL may need a separate sort for phrases, prefixes, weight
-restrictions or a filter containing only exclusions. Check `EXPLAIN`
-when combining `@@` with [multiple ranking clauses](#multi-field-ranking).
-If PostgreSQL must score those clauses outside the ordered scan, the query
-fails. The index cannot combine `@@` filters across fields in one scan.
+With `bm25_query()`, the scan can apply one `@@` filter on one field.
+Use exact terms and require at least one positive match. Rows that pass
+the filter without matching a ranking term score zero.
 
 ### Verifying Index Usage
 
@@ -686,16 +629,11 @@ Parent index names use the scored row's leaf partition, including for
 standalone scoring. Score rows where the partitioned table is scanned, before
 grouping or set operations; otherwise, name a leaf index explicitly.
 
-Before creating an index on the parent or attaching a partition or its
-index, check that any existing BM25 index on the partition uses the same
-`text_config` for each field and the same `k1` and `b` as the parent.
-PostgreSQL can reuse that index without comparing these settings. If they
-differ, recreate the partition index with matching settings before
-[attaching it](ARCHITECTURE.md#query-surface-today).
-
-If you use `CREATE INDEX ... ON ONLY`, attach an index for every partition.
-Until then, the parent index is invalid and a query that reaches an
-unattached partition can fail with `BM25 index ... is not valid`.
+PostgreSQL can reuse a partition index without checking `k1`, `b` or each
+field's `text_config`. Recreate mismatched indexes before creating the
+parent index or attaching a partition or index. If you use
+`CREATE INDEX ... ON ONLY`, attach every partition's index before querying
+the parent.
 
 ### Token and Document Limits
 
@@ -704,16 +642,13 @@ data, long URLs, and concatenated identifiers.
 
 pg_textsearch splits raw inputs larger than 256 KiB at whitespace or
 multibyte-character boundaries before tokenization, then merges the term
-frequencies. PostgreSQL's `tsvector` position limits apply separately to
-each chunk. A single `to_tsvector()` over a large field can therefore give
-different frequencies, document lengths and scores. Text arrays are
-flattened with spaces before this processing and do not preserve element
-boundaries.
+frequencies. PostgreSQL applies its `tsvector` position limits per chunk,
+so a single `to_tsvector()` call can give different counts and scores.
+Text arrays are flattened with spaces before this processing and do not
+preserve element boundaries.
 
-Within one indexed field, a term's frequency after merging chunks cannot
-exceed 65,535. A larger value fails the build or write rather than changing
-the score when the document moves to a segment. This is a per-term limit,
-not a limit on the total number of tokens in a document.
+Index builds and writes fail if a term occurs more than 65,535 times
+across all chunks of one field in a document.
 
 ### PL/pgSQL and Stored Procedures
 

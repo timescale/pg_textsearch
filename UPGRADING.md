@@ -166,56 +166,33 @@ not require rebuilding indexes.
 
 ### v1.7.0 (in development)
 
-**Keep your existing indexes.** On the same PostgreSQL cluster, v1.7.0
-can read and maintain single-field indexes with metapages v6-v9 and
-segments V3-V5. The new formats alone do not require `REINDEX`. Earlier
-rebuild requirements still apply. If you are also upgrading PostgreSQL,
-see [pg_upgrade](#v170-text-search-configuration-oids-after-pg_upgrade) below.
+On the same cluster, v1.7.0 can read and maintain indexes with header
+versions 6 through 9. The format change alone doesn't require REINDEX.
+To [search multiple fields](README.md#multi-field-ranking), update the
+extension in each database and create a new index.
 
-**Upgrade every replica before allowing writes or index maintenance.**
-Older binaries cannot read the v10 headers or V6 segments that the new
-library can write even before `ALTER EXTENSION`.
+Upgrade all replicas before allowing writes or index maintenance. Even
+before `ALTER EXTENSION`, the new library can write version 10 headers
+and V6 segments that older servers can't read.
 
-Run `ALTER EXTENSION pg_textsearch UPDATE;` in each database to enable
-[multi-field queries](README.md#multi-field-ranking). To search more
-fields, create a new index. `REINDEX` does not add fields.
+Older segments could store an incorrect count if a term appeared more than
+65,535 times in one field. Builds, writes and spills now enforce this
+[limit](README.md#token-and-document-limits). Shorten or split those
+documents and rebuild affected indexes.
 
-**Very large documents.** A term occurring more than 65,535 times in one
-field after [chunking](README.md#token-and-document-limits) could lose
-frequency information in older segments. New builds, writes and spills
-reject that case. If affected, shorten or split those documents and rebuild
-the index. Updating the extension does not correct existing postings.
+In `ORDER BY`, use the index's first field to the left of `<@>`. Queries
+on unrelated columns now fail. If several indexes start with that field,
+pass the index name literally: a generic plan can pick an index with a
+different predicate or scoring settings and fail. After changing `k1`, `b`
+or `text_config`, rebuild the parent and child or chunk indexes with
+matching settings.
 
-**Check existing queries:**
-
-- Put the index's first field to the left of `<@>` in `ORDER BY`. Ranking
-  an unrelated column now raises an error even for prepared queries and
-  `varchar` columns cast to `text`.
-- If several indexes start with the same field, pass the index name
-  literally to `bm25_query()` or `to_bm25query()`. A generic plan taking
-  `$1::bm25query` can choose a different index. A different `k1`, `b` or
-  `WHERE` predicate now causes an index mismatch even with the same fields.
-- After changing `text_config`, `k1` or `b` on an inheritance parent or
-  hypertable index, `REINDEX` the parent and every child or chunk index
-  with matching settings.
-
-**Stored queries.** `bm25query` still accepts the old text input. Its
-[text output](ARCHITECTURE.md#query-surface-today) now includes a version
-prefix and schema-qualified index names. Update clients that parse this
-output and upgrade logical subscribers before sending them the new text.
-
-When restoring stored queries that name an index, create the index before
-loading those queries. A default restore loads table data first. For
-example, if `public.saved` references `public.docs_bm`, use a custom dump:
-
-```sh
-pg_dump -Fc -f backup.dump source_db
-pg_restore -l backup.dump > restore.list
-# Move the TABLE DATA line for public.saved immediately after the INDEX
-# line for public.docs_bm. Leave the other entries in dependency order.
-createdb -T template0 target_db
-pg_restore --exit-on-error -L restore.list -d target_db backup.dump
-```
+`bm25query` still reads the old text format. Update clients that parse
+its [new output](ARCHITECTURE.md#bm25query-text-format) and upgrade logical
+subscribers before sending them these values. Restore indexes before
+loading stored queries that name them. For a custom dump, use `pg_restore -l`
+to list entries, move the relevant `TABLE DATA` entries after `INDEX` and
+pass the edited list to `pg_restore -L`.
 
 ### v1.7.0: text search configuration OIDs after `pg_upgrade`
 
@@ -252,10 +229,9 @@ cluster: built-in configurations are resolved by their saved name, not their
 OID. Update the index's `text_config` reloption to the new qualified name and
 REINDEX it after the rename.
 
-The reader also preserves the saved identity on single-field v9 pages
-written by development builds. Promoting an unnamed page to v10 does not
-recover its original name. Recreate an index to change an opclass-level
-configuration name; changing the index-level default cannot override it.
+Upgrading an older header to version 10 doesn't recover a missing name.
+To change a field's own `text_config`, recreate the index. Changing the
+index default has no effect on fields that override it.
 
 REINDEX to avoid the remaining identity edge cases: recreating a configuration
 under the same name rebinds a named index; changing or resetting
