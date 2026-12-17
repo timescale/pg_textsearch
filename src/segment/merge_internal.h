@@ -137,8 +137,6 @@ extern void posting_source_init_fast(
 extern void posting_source_free(TpPostingMergeSource *ps);
 extern bool posting_source_advance(TpPostingMergeSource *ps);
 extern bool posting_source_advance_fast(TpPostingMergeSource *ps);
-extern int
-find_min_posting_source(TpPostingMergeSource *sources, int num_sources);
 
 /*
  * Docmap merge operations

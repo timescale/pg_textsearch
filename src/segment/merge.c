@@ -738,37 +738,6 @@ posting_source_advance_fast(TpPostingMergeSource *ps)
 	return true;
 }
 
-/*
- * Find the posting source with the smallest current CTID.
- * Returns -1 if all sources are exhausted.
- */
-int
-find_min_posting_source(TpPostingMergeSource *sources, int num_sources)
-{
-	int				min_idx = -1;
-	ItemPointerData min_ctid;
-	int				i;
-
-	for (i = 0; i < num_sources; i++)
-	{
-		ItemPointerData ctid;
-
-		if (sources[i].exhausted)
-			continue;
-
-		/* Copy to avoid unaligned access from packed struct */
-		memcpy(&ctid, &sources[i].current.ctid, sizeof(ItemPointerData));
-
-		if (min_idx < 0 || ItemPointerCompare(&ctid, &min_ctid) < 0)
-		{
-			min_idx = i;
-			memcpy(&min_ctid, &ctid, sizeof(ItemPointerData));
-		}
-	}
-
-	return min_idx;
-}
-
 /* TpMergeDocMapping is defined in merge_internal.h */
 
 /*
@@ -1405,36 +1374,53 @@ write_merged_segment_to_sink(
 		else
 		{
 			/*
-			 * Standard N-way merge: compare CTIDs across sources.
+			 * Standard N-way merge, ordered by merged doc ID.  Within one
+			 * source, build_merged_docmap assigns increasing IDs in that
+			 * source's doc ID order, and no two sources share an ID, so this
+			 * order is sorted even when a source's doc IDs are not in CTID
+			 * order, as after a serial build over HOT chains whose root line
+			 * pointer comes after the live tuple.
 			 */
 			psources = init_term_posting_sources(
 					&terms[i], sources, &num_psources);
 
 			while (true)
 			{
-				int min_idx = find_min_posting_source(psources, num_psources);
+				int	   min_idx = -1;
+				uint32 min_id  = TP_MERGE_DOC_DEAD;
+
+				for (int src = 0; src < num_psources; src++)
+				{
+					uint32 *old_to_new =
+							doc_mapping.old_to_new[terms[i].segment_refs[src]
+														   .segment_idx];
+					uint32 new_id = TP_MERGE_DOC_DEAD;
+
+					/* Skip the postings of deleted documents. */
+					while (!psources[src].exhausted)
+					{
+						new_id = old_to_new[psources[src].current.old_doc_id];
+						if (new_id != TP_MERGE_DOC_DEAD)
+							break;
+						posting_source_advance(&psources[src]);
+					}
+
+					if (!psources[src].exhausted &&
+						(min_idx < 0 || new_id < min_id))
+					{
+						min_idx = src;
+						min_id	= new_id;
+					}
+				}
 				if (min_idx < 0)
 					break;
 
-				{
-					int src_idx = terms[i].segment_refs[min_idx].segment_idx;
-					uint32 old_doc_id = psources[min_idx].current.old_doc_id;
-					uint32 new_id =
-							doc_mapping.old_to_new[src_idx][old_doc_id];
-
-					if (new_id == TP_MERGE_DOC_DEAD)
-					{
-						posting_source_advance(&psources[min_idx]);
-						continue;
-					}
-
-					block_buf[block_count].doc_id = new_id;
-					block_buf[block_count].frequency =
-							psources[min_idx].current.frequency;
-					block_buf[block_count].fieldnorm =
-							psources[min_idx].current.fieldnorm;
-					block_buf[block_count].reserved = 0;
-				}
+				block_buf[block_count].doc_id = min_id;
+				block_buf[block_count].frequency =
+						psources[min_idx].current.frequency;
+				block_buf[block_count].fieldnorm =
+						psources[min_idx].current.fieldnorm;
+				block_buf[block_count].reserved = 0;
 				block_count++;
 				doc_count++;
 
