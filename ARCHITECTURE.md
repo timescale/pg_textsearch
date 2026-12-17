@@ -267,18 +267,25 @@ The ranking contract:
   indexed with;
 - `weight` defaults to `1.0` and must be finite and nonnegative. Per-clause
   scores are multiplied by it and summed into one `float8` score per document.
-  A weight of another type is cast to `double precision` inside the
-  constructor, which is `IMMUTABLE PARALLEL SAFE`, so that hidden cast must
-  be immutable and parallel safe too (every built-in numeric, text and
-  `jsonb` cast is). The cast sees the original domain and the weight
+  A weight of another type is cast to `double precision`. The constructor
+  is `IMMUTABLE PARALLEL SAFE`, so the cast must be immutable and parallel
+  safe too (every built-in numeric, text and `jsonb` cast is). The cast
+  sees the original domain and the weight
   expression's collation. As with `weight::double precision`, PostgreSQL
   drops an outer `COLLATE` on the weight, not the column's own collation.
-  A scalar SQL wrapper with a three-argument `bm25_field` call keeps its
-  own plan so inlining cannot fold away that distinction. The planner
-  records the cast function dependency so a replacement invalidates a
-  cached weight. For other casts, write
-  `weight::double precision` explicitly so the planner can respect the
-  cast's volatility and parallel safety;
+  The planner follows `pg_depend` to find functions that can supply a
+  constructor through omitted arguments. It expands those defaults before
+  simplifying weights, including calls through other defaults. A scalar SQL
+  wrapper that supplies a weight directly or by default keeps its own plan
+  so inlining cannot fold away the collation distinction. The planner records
+  the cast function dependency so a replacement invalidates a cached weight.
+  For collatable inputs the planner exposes function casts before folding.
+  Stored expressions such as generated columns bypass that step. Folding a
+  `CASE` can leave just a column or constant with a different collation,
+  indistinguishable from a direct argument. Such expressions must use
+  `weight::double precision` for function casts on collatable types.
+  Write the cast explicitly for any non-immutable or parallel-unsafe
+  conversion too, so the planner can account for it;
 - the `ORDER BY` left operand must be the index's *first* key. Anchoring on a
   later indexed column is an error rather than a silent wrong answer, because
   the access method is only asked for one ordering. A ranked query anchored on

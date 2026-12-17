@@ -25,7 +25,12 @@ class MultiFieldBenchmarkTest(unittest.TestCase):
             root = Path(directory)
             corpus = root / "docs.tar"
             queries = root / "queries.tsv"
-            queries.write_text("1\talpha's title\n2\tbeta\n", encoding="utf-8")
+            # The two field clauses repeat this input in EXPLAIN, making
+            # one plan exceed the CSV reader's default 128 KiB limit.
+            queries.write_text(
+                "1\talpha's title\n2\tbeta" + " the" * 36000 + "\n",
+                encoding="utf-8",
+            )
             documents = [
                 {"docid": "d1", "title": 'a "title"\t', "body": "line\nbody"},
                 {"docid": "d2", "title": "", "body": "beta"},
@@ -140,17 +145,17 @@ class MultiFieldBenchmarkTest(unittest.TestCase):
             sha256 = {}
             for name, text in (("documents.csv", '"d1","t","b"\n'),
                                ("queries.csv", "1,t\n")):
-                (data / name).write_text(text, encoding="utf-8")
+                (data / name).write_bytes(text.encode())
                 sha256[name] = hashlib.sha256(text.encode()).hexdigest()
             (data / "manifest.json").write_text(
                 json.dumps({"queries": 1, "sha256": sha256}),
                 encoding="utf-8")
             marker = root / "psql-invoked"
-            psql = root / "psql"
+            psql = root / ("psql.cmd" if os.name == "nt" else "psql")
             psql.write_text(
-                f"#!{sys.executable}\nimport sys\n"
-                f"open({str(marker)!r}, 'w').write(repr(sys.argv))\n"
-                "sys.exit(3)\n", encoding="utf-8")
+                f'@echo %* > "{marker}"\n@exit /b 3\n' if os.name == "nt"
+                else f'#!/bin/sh\necho "$@" > "{marker}"\nexit 3\n',
+                encoding="utf-8")
             psql.chmod(0o755)
             command = [
                 sys.executable, str(RUNNER), "run", "--data", str(data),
@@ -170,13 +175,31 @@ class MultiFieldBenchmarkTest(unittest.TestCase):
             if subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
                               capture_output=True).returncode:
                 return
-            # Control: the same sentinel records a targeted connection.
+            # The target reaches psql, but neither source of connection
+            # options belongs in the report or a process-error traceback.
+            targeted = root / "targeted"
             result = subprocess.run(
-                command + ["--output", str(root / "targeted"),
-                           "--dbname", "disposable_bench"],
+                command + ["--output", str(targeted),
+                           "--dbname", "dbname=cli_target"],
+                capture_output=True, text=True,
+                env={**env, "PGDATABASE": "dbname=env_target"})
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("-d dbname=cli_target", marker.read_text())
+            report = (targeted / "summary.json").read_text()
+            self.assertEqual(json.loads(report)["status"], "error")
+            for target in ("cli_target", "env_target"):
+                self.assertNotIn(target, report + result.stderr)
+            marker.unlink()
+            (data / "manifest.json").write_text('{"sha256": null}')
+            malformed = root / "malformed"
+            result = subprocess.run(
+                command + ["--output", str(malformed), "--dbname", "unused"],
                 capture_output=True, text=True, env=env)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("'-d', 'disposable_bench'", marker.read_text())
+            self.assertFalse(marker.exists())
+            self.assertEqual(json.loads(
+                (malformed / "summary.json").read_text()
+            )["status"], "error")
 
 
 if __name__ == "__main__":

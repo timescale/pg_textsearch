@@ -262,7 +262,7 @@ tp_build_context_add_document(
 						ctx->arena,
 						&entry->expull,
 						doc_id,
-						(uint16)field->frequencies[i],
+						tp_posting_frequency(field->frequencies[i]),
 						norm);
 			}
 		}

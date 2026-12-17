@@ -180,6 +180,12 @@ Run `ALTER EXTENSION pg_textsearch UPDATE;` in each database to enable
 [multi-field queries](README.md#multi-field-ranking). To search more
 fields, create a new index. `REINDEX` does not add fields.
 
+**Very large documents.** A term occurring more than 65,535 times in one
+field after [chunking](README.md#token-and-document-limits) could lose
+frequency information in older segments. New builds, writes and spills
+reject that case. If affected, shorten or split those documents and rebuild
+the index. Updating the extension does not correct existing postings.
+
 **Check existing queries:**
 
 - Put the index's first field to the left of `<@>` in `ORDER BY`. Ranking

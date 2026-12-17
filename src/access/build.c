@@ -1483,6 +1483,15 @@ tp_analyze_fields(
 	}
 }
 
+/* Never append a document that cannot subsequently spill. */
+static void
+check_memtable_frequencies(uint32 length, const int32 *freqs, uint32 count)
+{
+	if (length > PG_UINT16_MAX)
+		for (uint32 i = 0; i < count; i++)
+			(void)tp_posting_frequency(freqs[i]);
+}
+
 /*
  * Core document processing: convert text to terms and add to posting lists.
  * This is shared between CREATE INDEX build (heap scan) and DML inserts
@@ -1529,6 +1538,7 @@ tp_process_document_text(
 		char	 *index_name = get_rel_name(RelationGetRelid(index_rel));
 		TpVector *tpvec;
 
+		check_memtable_frequencies(doc_length, frequencies, term_count);
 		tpvec = create_tpvector_from_strings(
 				index_name, term_count, (const char **)terms, frequencies);
 		pfree(index_name);
@@ -2022,6 +2032,11 @@ tp_insert(
 			ALLOCSET_DEFAULT_SIZES);
 	oldctx = MemoryContextSwitchTo(per_doc_ctx);
 	tp_analyze_fields(descriptors, field_count, values, isnull, fields);
+	for (TpFieldId i = 0; i < field_count; i++)
+		check_memtable_frequencies(
+				fields[i].token_count,
+				fields[i].frequencies,
+				fields[i].term_count);
 	MemoryContextSwitchTo(oldctx);
 
 	if (field_count == 1)

@@ -122,7 +122,8 @@ Set `PGUSER`/`.pgpass` as needed, never put passwords in arguments. The
 runner refuses to connect unless `--dbname` (a database name or libpq
 conninfo), `PGDATABASE` or `PGSERVICE` names the target explicitly; it
 then records the resolved database, role, server address/port and
-postmaster start time in `versions.csv` and `summary.json`. For a
+postmaster start time in `versions.csv` and `summary.json`, not raw
+connection arguments or environment variables. For a
 remote server, `--hardware` must describe the **server**, not the client.
 Include VM/container CPU and memory limits and disk type. Both output
 directories must be new. The runner creates `pgts_mf_bench` and refuses to

@@ -22,6 +22,7 @@
 #include <catalog/partition.h>
 #include <catalog/pg_aggregate.h>
 #include <catalog/pg_am.h>
+#include <catalog/pg_depend.h>
 #include <catalog/pg_extension.h>
 #include <catalog/pg_index.h>
 #include <catalog/pg_inherits.h>
@@ -34,6 +35,7 @@
 #include <commands/defrem.h>
 #include <commands/extension.h>
 #include <executor/executor.h>
+#include <executor/functions.h>
 #include <limits.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
@@ -51,9 +53,11 @@
 #include <parser/parse_agg.h>
 #include <parser/parse_clause.h>
 #include <parser/parse_coerce.h>
+#include <parser/parse_collate.h>
 #include <parser/parse_func.h>
 #include <parser/parse_oper.h>
 #include <parser/parse_relation.h>
+#include <parser/parse_target.h>
 #include <parser/parser.h>
 #include <parser/parsetree.h>
 #include <partitioning/partdesc.h>
@@ -128,7 +132,8 @@ typedef enum
 
 static CacheState	oid_cache_state = CACHE_UNKNOWN;
 static BM25OidCache cached_oids;
-static bool			invalidation_registered = false;
+static List *field_providers = NIL; /* Constructor, then default callers */
+static bool	 invalidation_registered = false;
 
 /*
  * Structure to track explicit index requirements for a relation/column.
@@ -382,6 +387,69 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 	return true;
 }
 
+/* Defaults are catalog expressions, not arguments in the parsed call.
+ * Follow pg_depend backwards, including defaults calling other defaults.
+ * Normally only the constructor is present. PROCOID invalidation refreshes
+ * the list with the other OIDs. */
+static void
+cache_field_providers(Oid field_oid)
+{
+	List		 *funcs = NIL;
+	MemoryContext old;
+
+	if (OidIsValid(field_oid))
+	{
+		Relation  deps = table_open(DependRelationId, AccessShareLock);
+		ListCell *lc;
+
+		funcs = list_make1_oid(field_oid);
+		foreach (lc, funcs)
+		{
+			ScanKeyData keys[2];
+			SysScanDesc scan;
+			HeapTuple	tuple;
+
+			/* PG17 rewrites the scan keys' attribute numbers in place. */
+			ScanKeyInit(
+					&keys[0],
+					Anum_pg_depend_refclassid,
+					BTEqualStrategyNumber,
+					F_OIDEQ,
+					ObjectIdGetDatum(ProcedureRelationId));
+			ScanKeyInit(
+					&keys[1],
+					Anum_pg_depend_refobjid,
+					BTEqualStrategyNumber,
+					F_OIDEQ,
+					ObjectIdGetDatum(lfirst_oid(lc)));
+			scan = systable_beginscan(
+					deps, DependReferenceIndexId, true, NULL, 2, keys);
+			while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+			{
+				Form_pg_depend dep = (Form_pg_depend)GETSTRUCT(tuple);
+				HeapTuple	   proc;
+
+				if (dep->classid != ProcedureRelationId ||
+					list_member_oid(funcs, dep->objid))
+					continue;
+				proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(dep->objid));
+				if (!HeapTupleIsValid(proc))
+					continue;
+				if (((Form_pg_proc)GETSTRUCT(proc))->pronargdefaults)
+					funcs = lappend_oid(funcs, dep->objid);
+				ReleaseSysCache(proc);
+			}
+			systable_endscan(scan);
+		}
+		table_close(deps, AccessShareLock);
+	}
+	old	  = MemoryContextSwitchTo(CacheMemoryContext);
+	funcs = list_copy(funcs);
+	MemoryContextSwitchTo(old);
+	list_free(field_providers);
+	field_providers = funcs;
+}
+
 /*
  * Get BM25 OIDs with caching.
  * Returns false if extension is not installed.
@@ -433,6 +501,7 @@ get_bm25_oids(BM25OidCache *cache)
 		return false;
 	}
 
+	cache_field_providers(cache->bm25_field_func_oid);
 	cached_oids		= *cache;
 	oid_cache_state = CACHE_VALID;
 	return true;
@@ -865,6 +934,7 @@ tp_scan_query_constant(Node *right)
  * coerce_to_target_type drops outer COLLATEs when casting to float8.
  * Peel them before simplification turns them into a Const or RelabelType.
  * Keep the collation of the underlying expression, including a column.
+ * Return the original argument for dependency tracking and SQL body probes.
  */
 static Node *
 field_weight_arg(FuncExpr *field)
@@ -875,7 +945,8 @@ field_weight_arg(FuncExpr *field)
 		return NULL;
 	foreach (lc, field->args)
 	{
-		Node		 *arg	= lfirst(lc);
+		Node		 *arg = lfirst(lc);
+		Node		 *input;
 		NamedArgExpr *named = IsA(arg, NamedArgExpr) ? (NamedArgExpr *)arg
 													 : NULL;
 
@@ -885,13 +956,62 @@ field_weight_arg(FuncExpr *field)
 			arg = (Node *)named->arg;
 		while (IsA(arg, CollateExpr))
 			arg = (Node *)((CollateExpr *)arg)->arg;
+		input = arg;
+		/*
+		 * Simplifying CASE can turn a derived collation into the same
+		 * relabel as an outer COLLATE, or erase it altogether. Expose
+		 * the cast now. Leave unsafe casts to the normal error path.
+		 */
+		if (OidIsValid(get_typcollation(exprType(arg))))
+		{
+			Oid cast;
+
+			if (find_coercion_pathway(
+						FLOAT8OID,
+						getBaseType(exprType(arg)),
+						COERCION_EXPLICIT,
+						&cast) == COERCION_PATH_FUNC &&
+				func_volatile(cast) == PROVOLATILE_IMMUTABLE &&
+				func_parallel(cast) == PROPARALLEL_SAFE)
+			{
+				arg = coerce_to_target_type(
+						NULL,
+						arg,
+						exprType(arg),
+						FLOAT8OID,
+						-1,
+						COERCION_EXPLICIT,
+						COERCE_EXPLICIT_CAST,
+						-1);
+				assign_expr_collations(NULL, arg);
+			}
+		}
 		if (named)
 			named->arg = (Expr *)arg;
 		else
 			lfirst(lc) = arg;
-		return arg;
+		return input;
 	}
 	return NULL;
+}
+
+/* Let the same walkers see constructors in omitted arguments before core
+ * expands and immediately simplifies them, including named calls. */
+static void
+expand_field_defaults(FuncExpr *call)
+{
+	HeapTuple tuple;
+
+	if (list_length(field_providers) <= 1 ||
+		!list_member_oid(field_providers, call->funcid))
+		return;
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(call->funcid));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for function %u", call->funcid);
+	if (list_length(call->args) < ((Form_pg_proc)GETSTRUCT(tuple))->pronargs)
+		call->args = expand_function_arguments(
+				call->args, false, call->funcresulttype, tuple);
+	ReleaseSysCache(tuple);
 }
 
 /* Post-parse literal inspection precedes the normal planner pass. */
@@ -902,9 +1022,15 @@ prepare_literal_weight(Node *node, void *context)
 
 	if (!node)
 		return false;
-	if (IsA(node, FuncExpr) &&
-		((FuncExpr *)node)->funcid == oids->bm25_field_func_oid)
-		field_weight_arg((FuncExpr *)node);
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr *call = (FuncExpr *)node;
+
+		if (call->funcid == oids->bm25_field_func_oid)
+			field_weight_arg(call);
+		else
+			expand_field_defaults(call);
+	}
 	return expression_tree_walker(node, prepare_literal_weight, context);
 }
 
@@ -960,6 +1086,8 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 	/* Try to simplify function calls (e.g., to_bm25query()) to constants */
 	if (IsA(right, FuncExpr))
 	{
+		/* Inspection must not freeze a catalog default in a stored query. */
+		right = copyObject(right);
 		prepare_literal_weight(right, oids);
 		right = fold_score_expression(right, oids);
 	}
@@ -5062,9 +5190,15 @@ prepare_score_walker(Node *node, void *context)
 	if (node == NULL)
 		return false;
 
-	if (IsA(node, FuncExpr) &&
-		((FuncExpr *)node)->funcid == oids->bm25_field_func_oid)
-		prepare_weight_cast((FuncExpr *)node, prep);
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr *call = (FuncExpr *)node;
+
+		if (call->funcid == oids->bm25_field_func_oid)
+			prepare_weight_cast(call, prep);
+		else
+			expand_field_defaults(call);
+	}
 	else if (IsA(node, OpExpr))
 	{
 		OpExpr *opexpr = (OpExpr *)node;
@@ -5127,6 +5261,166 @@ tp_executor_start(QueryDesc *query, int eflags)
 	PG_END_TRY();
 }
 
+/* Avoid parsing unrelated bodies. Quoting can escape part of a name. */
+static bool
+mentions_field_provider(const char *sql)
+{
+	ListCell *lc;
+
+	foreach (lc, field_providers)
+	{
+		Oid			oid	 = lfirst_oid(lc);
+		const char *func = oid == planning_field_oid ? "bm25_field"
+													 : get_func_name(oid);
+		size_t		len;
+
+		if (!func)
+			continue;
+		if (strchr(func, '"'))
+			return true;
+		len = strlen(func);
+		for (const char *p = sql; *p; p++)
+			if (pg_strncasecmp(p, func, len) == 0 ||
+				pg_strncasecmp(p, "U&\"", 3) == 0)
+				return true;
+	}
+	return false;
+}
+
+/* An earlier schema's identical signature need not accept the same
+ * argument names or defaults. Let core match the actual call shape. */
+static bool
+raw_weight_call(List *name, int nargs, List *argnames, bool expand_variadic)
+{
+	FuncCandidateList candidate;
+#if PG_VERSION_NUM >= 190000
+	int flags;
+
+	candidate = FuncnameGetCandidates(
+			name, nargs, argnames, expand_variadic, true, false, true, &flags);
+#else
+	candidate = FuncnameGetCandidates(
+			name, nargs, argnames, expand_variadic, true, false, true);
+#endif
+	for (; candidate; candidate = candidate->next)
+	{
+		if (!list_member_oid(field_providers, candidate->oid))
+			continue;
+		if (candidate->oid == planning_field_oid ? nargs == 3
+												 : candidate->ndargs > 0)
+			return true;
+	}
+	return false;
+}
+
+/* Match sql_fn_post_column_ref: function.arg wins over arg.field.
+ * Report how many names belong to the parameter, not a projection. */
+static Oid
+sql_argument_type(Node *node, SQLFunctionParseInfoPtr info, int *consumed)
+{
+	*consumed = 0;
+	if (IsA(node, ParamRef))
+	{
+		int n = ((ParamRef *)node)->number;
+
+		if (n > 0 && n <= info->nargs)
+			return info->argtypes[n - 1];
+	}
+	else if (IsA(node, ColumnRef) && info->argnames)
+	{
+		List	   *fields = ((ColumnRef *)node)->fields;
+		const char *first;
+		const char *qualified = NULL;
+		Oid			type	  = InvalidOid;
+
+		if (!IsA(linitial(fields), String))
+			return InvalidOid;
+		first	  = strVal(linitial(fields));
+		*consumed = 1;
+		if (list_length(fields) > 1 && IsA(lsecond(fields), String) &&
+			strcmp(first, info->fname) == 0)
+			qualified = strVal(lsecond(fields));
+		for (int i = 0; i < info->nargs; i++)
+		{
+			const char *name = info->argnames[i];
+
+			if (!name)
+				continue;
+			if (qualified && strcmp(qualified, name) == 0)
+			{
+				*consumed = 2;
+				return info->argtypes[i];
+			}
+			if (strcmp(first, name) == 0)
+				type = info->argtypes[i];
+		}
+		return type;
+	}
+	return InvalidOid;
+}
+
+static bool
+uses_polymorphic_arg(Node *node, void *context)
+{
+	int consumed;
+
+	if (!node)
+		return false;
+	if (IsA(node, ParamRef) || IsA(node, ColumnRef))
+	{
+		Oid type = sql_argument_type(node, context, &consumed);
+
+		return IsPolymorphicType(type);
+	}
+	return raw_expression_tree_walker(node, uses_polymorphic_arg, context);
+}
+
+static bool
+raw_weight_candidate(Node *node, SQLFunctionParseInfoPtr info)
+{
+	ListCell *lc;
+	List	 *fields;
+	int		  skip = 0;
+
+	if (IsA(node, FuncCall))
+	{
+		FuncCall *call	   = (FuncCall *)node;
+		List	 *argnames = NIL;
+
+		foreach (lc, call->args)
+			if (IsA(lfirst(lc), NamedArgExpr))
+				argnames =
+						lappend(argnames, lfirst_node(NamedArgExpr, lc)->name);
+		return raw_weight_call(
+				call->funcname,
+				list_length(call->args),
+				argnames,
+				!call->func_variadic);
+	}
+
+	/* Both d.f and ($1).f can call f(d) with omitted defaults. */
+	if (list_length(field_providers) <= 1)
+		return false;
+	if (IsA(node, ColumnRef))
+	{
+		fields = ((ColumnRef *)node)->fields;
+		sql_argument_type(node, info, &skip);
+	}
+	else if (IsA(node, A_Indirection))
+		fields = ((A_Indirection *)node)->indirection;
+	else
+		return false;
+	for_each_from(lc, fields, skip)
+	{
+		Node *field = lfirst(lc);
+
+		if (IsA(field, String) &&
+			raw_weight_call(list_make1(field), 1, NIL, true))
+			return true;
+	}
+	return false;
+}
+
 /*
  * Scalar SQL inlining simplifies the body before our planner can see
  * the weight. Keep weighted constructors in their own plan. Inspect
@@ -5140,20 +5434,38 @@ contains_weight(Node *node, void *raw)
 		return false;
 	if (raw)
 	{
-		if (IsA(node, FuncCall))
-		{
-			FuncCall *call = (FuncCall *)node;
+		ParseState			   *pstate = raw;
+		SQLFunctionParseInfoPtr info   = pstate->p_ref_hook_state;
+		ResTarget			   *target;
+		List				   *typed;
 
-			if (list_length(call->args) == 3 &&
-				strcmp(strVal(llast(call->funcname)), "bm25_field") == 0)
+		if (IsA(node, SubLink)) /* Not inlineable; different name scope. */
+			return false;
+		if (!raw_weight_candidate(node, info))
+			return raw_expression_tree_walker(node, contains_weight, raw);
+
+		/* Resolve this expression alone. An unrelated polymorphic input
+		 * must not turn a real attribute into an inlining veto. */
+		if (uses_polymorphic_arg(node, info))
+			return true;
+		target		= makeNode(ResTarget);
+		target->val = node;
+		typed		= transformTargetList(
+				  pstate, list_make1(target), EXPR_KIND_SELECT_TARGET);
+		return contains_weight((Node *)typed, NULL);
+	}
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr *call = (FuncExpr *)node;
+
+		if (call->funcid == planning_field_oid)
+		{
+			if (list_length(call->args) == 3)
 				return true;
 		}
-		return raw_expression_tree_walker(node, contains_weight, raw);
+		else
+			expand_field_defaults(call);
 	}
-	if (IsA(node, FuncExpr) &&
-		((FuncExpr *)node)->funcid == planning_field_oid &&
-		list_length(((FuncExpr *)node)->args) == 3)
-		return true;
 	return expression_tree_walker(node, contains_weight, raw);
 }
 
@@ -5167,29 +5479,49 @@ sql_body_has_weight(HeapTuple tuple)
 
 	if (isnull)
 	{
-		Datum src =
+		Form_pg_proc			proc = (Form_pg_proc)GETSTRUCT(tuple);
+		SelectStmt			   *query;
+		ParseState			   *pstate;
+		SQLFunctionParseInfoPtr info;
+		FuncExpr				signature = {.xpr.type = T_FuncExpr};
+		Datum					src =
 				SysCacheGetAttrNotNull(PROCOID, tuple, Anum_pg_proc_prosrc);
-		char	   *sql = TextDatumGetCString(src);
-		const char *p	= sql;
-		List	   *stmts;
+		char *sql = TextDatumGetCString(src);
+		List *stmts;
+		bool  found;
 
-		/* Avoid parsing unrelated functions. A Unicode-escaped identifier
-		 * may spell the name without containing it literally. */
-		while (*p && pg_strncasecmp(p, "bm25_field", 10) != 0 &&
-			   pg_strncasecmp(p, "U&\"", 3) != 0)
-			p++;
-		if (!*p)
+		if (!mentions_field_provider(sql))
 			return false;
 		stmts = raw_parser(sql, RAW_PARSE_DEFAULT);
 		if (list_length(stmts) != 1)
 			return false;
 		stmt = linitial_node(RawStmt, stmts)->stmt;
-		return IsA(stmt, SelectStmt) && !((SelectStmt *)stmt)->fromClause &&
-			   contains_weight((Node *)((SelectStmt *)stmt)->targetList, stmt);
+		if (!IsA(stmt, SelectStmt))
+			return false;
+		/* These bodies cannot be inlined. Their names would be out of
+		 * scope when resolving a target expression on its own. */
+		query = (SelectStmt *)stmt;
+		if (query->fromClause || query->withClause || query->windowClause)
+			return false;
+
+		/* The hook supplies no call expression. Use declared types. */
+		for (int i = 0; i < proc->pronargs; i++)
+			signature.args = lappend(
+					signature.args,
+					makeNullConst(
+							proc->proargtypes.values[i], -1, InvalidOid));
+		info = prepare_sql_fn_parse_info(
+				tuple, (Node *)&signature, InvalidOid);
+		pstate				 = make_parsestate(NULL);
+		pstate->p_sourcetext = sql;
+		sql_fn_parser_setup(pstate, info);
+		found = contains_weight((Node *)query->targetList, pstate);
+		free_parsestate(pstate);
+		return found;
 	}
+	stmt = stringToNode(TextDatumGetCString(body));
 
 	/* RETURN stores one Query; BEGIN ATOMIC stores a list of statements. */
-	stmt = stringToNode(TextDatumGetCString(body));
 	if (IsA(stmt, List))
 	{
 		List *stmts = linitial_node(List, (List *)stmt);
@@ -5278,11 +5610,8 @@ tp_needs_fmgr_hook(Oid funcid)
 	query = inline_set_returning_function(root, rte);
 #endif
 	context->probing = false;
-	if (query)
-	{
-		body.oids = context->oid_cache;
-		prepare_score_walker((Node *)query, &body);
-	}
+	body.oids		 = context->oid_cache;
+	prepare_score_walker((Node *)query, &body);
 	/* A hidden weight cast also needs its own plan dependency. */
 	veto = body.found || (body.root && body.root->glob->invalItems);
 	if (!veto && body.functions)

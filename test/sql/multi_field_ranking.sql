@@ -1609,15 +1609,9 @@ INSERT INTO multi_field_rank_docs VALUES
     (5, 'running', NULL),
     (6, 'running', NULL);
 
--- Weighted-oracle coverage.  Each weight case is a fully-constant public
--- literal bm25_query() naming its index, so the planner constant-folds it and
--- binds it to the multi_field_rank_idx ordered index scan (first-key anchor,
--- explicit-index and score-cache paths all apply at plan time).  A parameterised
--- weight cannot be constant-folded, so its ORDER BY operand is not index-
--- orderable and would fall back to a standalone multi-clause score (unsupported);
--- keeping every clause literal is what makes the shape planner-bindable.  The
--- oracle side carries no bm25query, so it is factored into one helper; the
--- ORDER BY score, ctid ordering keeps ties deterministic.
+-- The planner inspects these literal clauses to bind multi_field_rank_idx
+-- without folding the STABLE bm25_query() call. The oracle uses a separate
+-- specification and orders by score, ctid to keep ties deterministic.
 CREATE FUNCTION oracle_field_rank(spec text)
 RETURNS TABLE(id integer, score numeric, rank bigint)
 LANGUAGE sql

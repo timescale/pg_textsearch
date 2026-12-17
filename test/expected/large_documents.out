@@ -68,4 +68,36 @@ LIMIT 1;
 DELETE FROM large_docs WHERE id IN (2, 4);
 VACUUM large_docs;
 DROP TABLE large_docs;
+-- Each full chunk contributes 254 positions. The segment posting and
+-- block maximum must both represent the merged frequency without wrapping.
+CREATE TABLE large_tf (id int, title text, body text);
+INSERT INTO large_tf VALUES
+    (1, 'a', repeat(rpad(repeat('x ', 254), 262144, ' '), 258)
+             || repeat('x ', 4));
+CREATE INDEX large_tf_idx ON large_tf USING bm25 (title, body)
+    WITH (text_config = 'simple', b = 0);
+ERROR:  bm25 term frequency exceeds 65535 in one field
+HINT:  Shorten the field or split the document into rows.
+TRUNCATE large_tf;
+CREATE INDEX large_tf_idx ON large_tf USING bm25 (title, body)
+    WITH (text_config = 'simple', b = 0);
+INSERT INTO large_tf VALUES
+    (1, 'a', repeat(rpad(repeat('x ', 254), 262144, ' '), 258)
+             || repeat('x ', 4));
+ERROR:  bm25 term frequency exceeds 65535 in one field
+HINT:  Shorten the field or split the document into rows.
+-- The largest representable frequency (65,535) must still work.
+INSERT INTO large_tf VALUES
+    (2, 'a', repeat(rpad(repeat('x ', 254), 262144, ' '), 258)
+             || repeat('x ', 3)),
+    (3, 'a', 'x');
+SELECT bm25_spill_index('large_tf_idx') AS spilled \gset
+SET enable_seqscan = off;
+SELECT id AS winner FROM large_tf
+ORDER BY title <@> bm25_query('large_tf_idx', bm25_field(2, 'x'))
+LIMIT 1 \gset
+\echo Highest frequency: :winner
+Highest frequency: 2
+RESET enable_seqscan;
+DROP TABLE large_tf;
 DROP EXTENSION pg_textsearch CASCADE;

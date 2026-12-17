@@ -197,11 +197,8 @@ def run(args):
         "status": "running",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "hardware": args.hardware, "client_platform": platform.platform(),
-        "python": platform.python_version(), "command": sys.argv,
+        "python": platform.python_version(),
         "extension_build_revision": args.extension_revision,
-        "connection": {k: os.environ[k] for k in
-                       ("PGSERVICE", "PGHOST", "PGPORT", "PGDATABASE")
-                       if k in os.environ},
         "top_k": args.top_k, "repetitions": args.repetitions,
         "title_weight": 2.0, "body_weight": 1.0,
         "warmup": "one result-capturing execution per query",
@@ -224,17 +221,23 @@ def run(args):
         script = workload(args)
         (args.output / "run.sql").write_text(script, encoding="utf-8")
         with (args.output / "psql.log").open("w", encoding="utf-8") as log:
-            subprocess.run(
+            result = subprocess.run(
                 [args.psql, "-X", "-w", "-v", "ON_ERROR_STOP=1"] +
                 (["-d", args.dbname] if args.dbname else []) +
                 ["-f", str(args.output / "run.sql")],
-                stdout=log, stderr=subprocess.STDOUT, check=True,
+                stdout=log, stderr=subprocess.STDOUT,
                 env={**os.environ, "PGCLIENTENCODING": "UTF8"},
             )
+            # CalledProcessError would include the full libpq conninfo.
+            if result.returncode:
+                raise RuntimeError(f"psql exited {result.returncode}; "
+                                   "see psql.log")
         with (args.output / "versions.csv").open(
             encoding="utf-8", newline=""
         ) as versions:
-            report["server_identity"] = next(csv.DictReader(versions))
+            report["server_identity"] = next(csv.DictReader(versions), None)
+            if not report["server_identity"]:
+                raise ValueError("missing server identity")
         timings = {}
         with (args.output / "samples.csv").open(
             encoding="utf-8", newline=""
@@ -253,7 +256,8 @@ def run(args):
         }
         report["status"] = "ok"
     except (
-        OSError, ValueError, KeyError, subprocess.CalledProcessError
+        OSError, ValueError, KeyError, TypeError, RuntimeError, csv.Error,
+        subprocess.CalledProcessError,
     ) as error:
         report.update(status="error", error=str(error))
         raise
@@ -262,6 +266,8 @@ def run(args):
 
 
 def main():
+    # A query, or the plan that repeats it, may exceed CSV's 128 KiB limit.
+    csv.field_size_limit(1 << 30)  # PostgreSQL's field size limit
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     prep = commands.add_parser("prepare", help="convert a local document tar")

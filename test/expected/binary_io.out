@@ -417,6 +417,8 @@ SELECT 'pg_textsearch.query.v3:public.binary_io_idx:{5:1:alpha}'::bm25query;
 ERROR:  bm25 field position 5 exceeds index field count 2 at character 8
 SELECT 'pg_textsearch.query.v3::{bogus}'::bm25query;
 ERROR:  invalid input syntax for bm25query at character 8
+SELECT 'pg_textsearch.query.v3::{1:1:x;}'::bm25query;
+ERROR:  invalid input syntax for bm25query at character 8
 SELECT 'pg_textsearch.query.v3::{}'::bm25query;
 ERROR:  invalid input syntax for bm25query at character 8
 SELECT 'pg_textsearch.query.v3::not-braced'::bm25query;
@@ -612,7 +614,9 @@ $$;
 CREATE CAST (varchar AS float8) WITH FUNCTION binary_io_grade(varchar);
 CREATE DOMAIN binary_io_grade_type AS varchar;
 CREATE TEMP TABLE binary_io_grades(w varchar COLLATE "C",
-    p varchar COLLATE "POSIX", d binary_io_grade_type);
+    p varchar COLLATE "POSIX", d binary_io_grade_type,
+    stored_weight float8 GENERATED ALWAYS AS
+        ((bm25_field(1, 'a', (p COLLATE "C")::float8)).weight) STORED);
 INSERT INTO binary_io_grades VALUES ('Z', 'Z', 'Z');
 SELECT w::float8 AS direct,
        (bm25_field(1, 'a' COLLATE "POSIX", w)).weight AS implicit,
@@ -621,14 +625,54 @@ FROM binary_io_grades \gset
 \echo Collated weight: :direct :implicit :explicit
 Collated weight: 7 7 7
 -- A cast to a noncollatable type drops an outer COLLATE clause.
-SELECT (p COLLATE "C")::float8 AS direct,
+SELECT stored_weight, (p COLLATE "C")::float8 AS direct,
        (bm25_field(1, 'a', p COLLATE "C")).weight AS implicit,
        (bm25_field(weight => w COLLATE "POSIX", field_position => 1,
                    query_text => 'a')).weight AS named,
        (w COLLATE "POSIX")::float8 AS explicit
 FROM binary_io_grades \gset
-\echo Outer COLLATE: :direct :implicit :named :explicit
-Outer COLLATE: 2 2 7 7
+\echo Outer COLLATE: :stored_weight :direct :implicit :named :explicit
+Outer COLLATE: 2 2 2 7 7
+ALTER TABLE binary_io_grades DROP COLUMN stored_weight;
+-- Expression-only planning can make the next two inputs identical.
+-- Require an explicit cast rather than guessing the stored collation.
+ALTER TABLE binary_io_grades ADD COLUMN relabeled float8 GENERATED ALWAYS AS
+    ((bm25_field(1, 'a', p COLLATE "C")).weight) STORED;
+ERROR:  cannot determine the original collation of a bm25_field weight
+ALTER TABLE binary_io_grades ADD COLUMN simplified float8 GENERATED ALWAYS AS
+    ((bm25_field(1, 'a', CASE WHEN true THEN p COLLATE "C" ELSE p END))
+        .weight) STORED;
+ERROR:  cannot determine the original collation of a bm25_field weight
+SELECT (bm25_field(1, 'a', CASE WHEN true THEN p COLLATE "C" ELSE p END))
+           .weight AS ordinary,
+       (CASE WHEN true THEN p COLLATE "C" ELSE p END)::float8 AS native
+FROM binary_io_grades \gset
+\echo CASE weight: :ordinary :native
+CASE weight: 7 7
+-- A genuinely derived collation must survive folding, whereas the
+-- expression-only planner loses the origin of a folded constant.
+CREATE FUNCTION binary_io_derived() RETURNS SETOF float8
+LANGUAGE sql STABLE AS $$
+    SELECT (bm25_field(1, 'a', upper('z' COLLATE "C")::varchar)).weight
+$$;
+SELECT (bm25_field(1, 'a', upper('z' COLLATE "C")::varchar)).weight
+       AS derived, w AS wrapped FROM binary_io_derived() w \gset
+\echo Derived weight: :derived :wrapped
+Derived weight: 7 7
+DROP FUNCTION binary_io_derived();
+ALTER TABLE binary_io_grades ADD COLUMN folded float8 GENERATED ALWAYS AS
+    ((bm25_field(1, 'a', 'Z'::varchar COLLATE "C")).weight) STORED;
+ERROR:  cannot determine the original collation of a bm25_field weight
+-- Even the default label can hide an inner collation after folding.
+ALTER TABLE binary_io_grades ADD COLUMN masked float8 GENERATED ALWAYS AS
+    ((bm25_field(1, 'a',
+        ('z' COLLATE "C" || '')::varchar COLLATE "default")).weight) STORED;
+ERROR:  cannot determine the original collation of a bm25_field weight
+SELECT (bm25_field(1, 'a',
+           ('z' COLLATE "C" || '')::varchar COLLATE "default")).weight
+       AS unmasked \gset
+\echo Unmasked weight: :unmasked
+Unmasked weight: 7
 -- Inlining either SQL body would fold the COLLATE before the cast.
 CREATE FUNCTION binary_io_wrapped(w varchar) RETURNS float8
     LANGUAGE sql STABLE AS $$
@@ -641,11 +685,131 @@ FROM binary_io_grades \gset
 \echo Wrapped weight: :wrapped :stored
 Wrapped weight: 2 2
 DROP FUNCTION binary_io_wrapped(varchar), binary_io_return(varchar);
+-- Non-inlineable bodies need their own CTE and window namespaces.
+CREATE FUNCTION binary_io_cte(int) RETURNS float8 LANGUAGE sql STABLE AS $$
+    WITH src(w) AS (VALUES ($1))
+    SELECT (bm25_field(1, 'a', (SELECT w FROM src))).weight
+$$;
+CREATE FUNCTION binary_io_window(int) RETURNS float8 LANGUAGE sql STABLE AS $$
+    SELECT (bm25_field(1, 'a', $1 + row_number() OVER win)).weight
+    WINDOW win AS ()
+$$;
+SELECT binary_io_cte(i) AS cte FROM generate_series(2, 2) s(i) \gset
+SELECT binary_io_window(i) AS win FROM generate_series(2, 2) s(i) \gset
+\echo Scoped weights: :cte :win
+Scoped weights: 2 3
+DROP FUNCTION binary_io_cte(int), binary_io_window(int);
+-- Neither an unrelated overload nor a default that was overridden
+-- should block SQL inlining and hide a primary-key lookup.
+CREATE SCHEMA binary_io_other;
+CREATE FUNCTION binary_io_other.bm25_field(int, int, int) RETURNS int
+    LANGUAGE sql IMMUTABLE RETURN $1;
+SET search_path = binary_io_other, public;
+CREATE FUNCTION binary_io_key_arg(i int,
+    w bm25field DEFAULT public.bm25_field(1, 'a', 2),
+    flag boolean DEFAULT false)
+    RETURNS int LANGUAGE sql STABLE RETURN i;
+-- The .id here is a composite field, not the polymorphic parameter.
+CREATE FUNCTION binary_io_key(payload binary_io_docs, id anyelement) RETURNS int
+LANGUAGE sql STABLE AS $$
+    SELECT binary_io_key_arg(
+        binary_io_other.bm25_field(bm25_field(payload.id, 0, 0), 0, 0),
+        w => NULL::bm25field)
+$$;
+-- Neither a qualified parameter nor a real attribute calls id(), even
+-- when another parameter in the same expression is polymorphic.
+CREATE FUNCTION id(binary_io_parent,
+    f bm25field DEFAULT public.bm25_field(1, 'a', 2))
+    RETURNS int LANGUAGE sql STABLE RETURN (f).position;
+CREATE FUNCTION binary_io_ident(id anyelement) RETURNS anyelement
+    LANGUAGE sql IMMUTABLE AS 'SELECT binary_io_ident.id';
+CREATE FUNCTION binary_io_attr(binary_io_docs, anyelement) RETURNS int
+    LANGUAGE sql STABLE AS $$
+    SELECT CASE WHEN $2 IS NULL THEN 0 ELSE ($1).id END
+$$;
+DO $$
+DECLARE line text;
+BEGIN
+    SET LOCAL enable_seqscan = off;
+    FOR line IN EXPLAIN (COSTS OFF)
+        SELECT id FROM binary_io_docs
+        WHERE binary_io_ident(binary_io_attr(ROW(
+            binary_io_key(ROW(id, NULL, NULL)::binary_io_docs, 0),
+            NULL, NULL)::binary_io_docs, 0)) = 1
+    LOOP
+        IF line LIKE '%Index Cond:%' THEN
+            RETURN;
+        END IF;
+    END LOOP;
+    RAISE EXCEPTION 'unrelated wrapper blocked the primary-key lookup';
+END $$;
+DROP FUNCTION binary_io_key(binary_io_docs, anyelement),
+    binary_io_ident(anyelement), binary_io_attr(binary_io_docs, anyelement),
+    id(binary_io_parent, bm25field),
+    binary_io_key_arg(int, bm25field, boolean),
+    binary_io_other.bm25_field(int, int, int);
+RESET search_path;
+-- Defaults arrive after parse analysis. Test invalidation without a
+-- visible cast in the cached statement to supply the dependency for us.
+CREATE FUNCTION binary_io_default(
+    f bm25field DEFAULT bm25_field(1, 'a', 'Z'::varchar COLLATE "C")
+) RETURNS float8 LANGUAGE sql STABLE RETURN (f).weight;
+CREATE FUNCTION binary_io_indirect() RETURNS float8 LANGUAGE sql STABLE AS $$
+    SELECT binary_io_default()
+$$;
+-- Same argument types, but the earlier schema's functions cannot accept
+-- the argument names or supply the omitted default used by these wrappers.
+CREATE FUNCTION binary_io_other.bm25_field(p int, q text, v anycompatible)
+    RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT $1';
+CREATE FUNCTION binary_io_other.binary_io_default(f bm25field)
+    RETURNS float8 LANGUAGE sql STABLE RETURN 42::float8;
+SET search_path = binary_io_other, public;
+CREATE FUNCTION binary_io_named(varchar) RETURNS float8
+LANGUAGE sql STABLE AS $$
+    SELECT (bm25_field(1, 'a', weight => $1)).weight
+$$;
+SELECT binary_io_named(w) AS named FROM binary_io_grades \gset
+SELECT binary_io_indirect() AS omitted \gset
+\echo Shadowed signatures: :named :omitted
+Shadowed signatures: 7 2
+DROP FUNCTION binary_io_named(varchar),
+    binary_io_other.bm25_field(int, text, anycompatible),
+    binary_io_other.binary_io_default(bm25field);
+RESET search_path;
+DROP SCHEMA binary_io_other;
+-- Composite field notation can call a function with a default argument.
+CREATE FUNCTION binary_io_project(binary_io_docs,
+    f bm25field DEFAULT bm25_field(1, 'a', 'Z'::varchar COLLATE "C"))
+    RETURNS float8 LANGUAGE sql STABLE RETURN (f).weight;
+CREATE FUNCTION binary_io_path(d binary_io_docs) RETURNS float8
+    LANGUAGE sql STABLE AS 'SELECT d.binary_io_project';
+CREATE FUNCTION binary_io_path_poly(anyelement) RETURNS float8
+    LANGUAGE sql STABLE AS 'SELECT ($1).binary_io_project';
+SELECT binary_io_project(d) AS direct, binary_io_path(d) AS named,
+       binary_io_path_poly(d) AS positional
+FROM binary_io_docs d LIMIT 1 \gset
+\echo Computed field: :direct :named :positional
+Computed field: 2 2 2
+DROP FUNCTION binary_io_path(binary_io_docs), binary_io_path_poly(anyelement),
+    binary_io_project(binary_io_docs, bm25field);
+PREPARE binary_io_omitted AS SELECT binary_io_default() AS w;
+PREPARE binary_io_nested AS SELECT binary_io_indirect() AS nested;
+EXECUTE binary_io_omitted \gset
+EXECUTE binary_io_nested \gset
+\echo Default weight: :w :nested
+Default weight: 2 2
 -- Even the parser's literal index check must use the uncollated weight.
 CREATE OR REPLACE FUNCTION binary_io_grade(w varchar) RETURNS float8
     LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
-    SELECT CASE COLLATION FOR (w) WHEN '"C"' THEN -1::float8 ELSE 2 END
+    SELECT CASE COLLATION FOR (w) WHEN '"C"' THEN -1::float8 ELSE 3 END
 $$;
+EXECUTE binary_io_omitted \gset
+EXECUTE binary_io_nested \gset
+\echo Updated default: :w :nested
+Updated default: 3 3
+DEALLOCATE binary_io_omitted;
+DEALLOCATE binary_io_nested;
+DROP FUNCTION binary_io_indirect(), binary_io_default(bm25field);
 SELECT count(*) AS n FROM (
     SELECT 1 FROM binary_io_docs ORDER BY title <@>
         bm25_query('binary_io_idx',

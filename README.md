@@ -158,6 +158,9 @@ Each clause gets a BM25 score using that field's own statistics. The
 example doubles the title score, adds the body score and returns the
 negative of that sum. Weights default to 1 and must be finite and
 nonnegative. A weight of 0 still includes matches from that field.
+In stored expressions such as generated columns, write
+`weight::double precision` for a custom function cast from a collatable
+type such as `varchar`.
 
 Put the **first indexed field** (`title`) to the left of `<@>`, even when
 searching only `body` with `bm25_field(2, ...)`. Use `ORDER BY score` as
@@ -706,6 +709,11 @@ each chunk. A single `to_tsvector()` over a large field can therefore give
 different frequencies, document lengths and scores. Text arrays are
 flattened with spaces before this processing and do not preserve element
 boundaries.
+
+Within one indexed field, a term's frequency after merging chunks cannot
+exceed 65,535. A larger value fails the build or write rather than changing
+the score when the document moves to a segment. This is a per-term limit,
+not a limit on the total number of tokens in a document.
 
 ### PL/pgSQL and Stored Procedures
 

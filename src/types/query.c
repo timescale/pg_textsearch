@@ -838,7 +838,7 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 	rest	= spec;
 	clauses = palloc_array(TpFieldInput, capacity);
 
-	while (rest != NULL && *rest != '\0')
+	while (rest != NULL)
 	{
 		char		 *clause_text;
 		char		 *clause_rest;
@@ -890,11 +890,6 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 		clause->query_text = query_text;
 		clause->weight	   = weight;
 	}
-
-	if (count == 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-				 errmsg("invalid input syntax for bm25query")));
 
 	if (OidIsValid(index_oid))
 		tpquery_validate_constructor_bounds(index_oid, clauses, count);
@@ -1341,6 +1336,15 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 						 "the casts it applies must be too."),
 				 errhint("Cast the weight explicitly, as weight::double "
 						 "precision.")));
+	/* The query planner exposes collatable function casts before folding.
+	 * A stored expression bypasses that hook; even a plain Var here can
+	 * be the surviving arm of a CASE with a different collation. */
+	if (IsA(expr, FuncExpr) && OidIsValid(get_typcollation(type)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot determine the original collation of a "
+						"bm25_field weight"),
+				 errhint("Cast the weight explicitly to double precision.")));
 	/* The executor checks EXECUTE on a cast function, as SQL would. */
 	result = (Const *)evaluate_expr((Expr *)expr, FLOAT8OID, -1, InvalidOid);
 	if (!result->constisnull)
@@ -2414,7 +2418,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	PG_END_TRY();
 
 	/* Return negative score for PostgreSQL ASC ordering compatibility */
-	PG_RETURN_FLOAT8((result > 0) ? -result : result);
+	PG_RETURN_FLOAT8(result == 0 ? 0.0 : -fabs(result));
 }
 
 /*

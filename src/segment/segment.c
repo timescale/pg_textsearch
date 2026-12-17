@@ -2318,6 +2318,11 @@ validate_terms(TermInfo *terms, uint32 num_terms)
 					 errmsg("segment terms are not sorted by "
 							"(field_id, lexeme)")));
 
+		/* Older writers did not check the limit before appending to L0.
+		 * Reject an oversized frequency before allocating segment pages. */
+		for (uint32 j = 0; j < terms[i].count; j++)
+			(void)tp_posting_frequency(terms[i].freqs[j]);
+
 		if (tp_string_pool_offset_overflows(string_pos, entry_size))
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),

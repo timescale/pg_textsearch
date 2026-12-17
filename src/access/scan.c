@@ -14,6 +14,7 @@
 #include <catalog/namespace.h>
 #include <executor/executor.h>
 #include <fmgr.h>
+#include <math.h>
 #include <miscadmin.h>
 #include <nodes/execnodes.h>
 #include <nodes/nodeFuncs.h>
@@ -978,7 +979,7 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 		raw_score				 = so->is_multifield_query
 										 ? so->multifield_result_scores[so->current_pos]
 										 : (float8)so->result_scores[so->current_pos];
-		bm25_score				 = (raw_score > 0) ? -raw_score : raw_score;
+		bm25_score				 = raw_score == 0 ? 0.0 : -fabs(raw_score);
 		scan->xs_orderbyvals[0]	 = Float8GetDatum((float8)bm25_score);
 		scan->xs_orderbynulls[0] = false;
 
