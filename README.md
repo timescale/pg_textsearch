@@ -647,8 +647,8 @@ so a single `to_tsvector()` call can give different counts and scores.
 Text arrays are flattened with spaces before this processing and do not
 preserve element boundaries.
 
-Index builds and writes fail if a term occurs more than 65,535 times
-across all chunks of one field in a document.
+If a term occurs more than 65,535 times across all chunks of one field in a
+document, its count is capped at 65,535.
 
 ### PL/pgSQL and Stored Procedures
 

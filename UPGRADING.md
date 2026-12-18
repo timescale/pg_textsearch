@@ -176,9 +176,8 @@ before `ALTER EXTENSION`, the new library can write version 10 headers
 and V6 segments that older servers can't read.
 
 Older segments could store an incorrect count if a term appeared more than
-65,535 times in one field. Builds, writes and spills now enforce this
-[limit](README.md#token-and-document-limits). Shorten or split those
-documents and rebuild affected indexes.
+65,535 times in one field. New builds and writes cap that count at the
+[limit](README.md#token-and-document-limits). Rebuild affected indexes.
 
 In `ORDER BY`, use the index's first field to the left of `<@>`. Queries
 on unrelated columns now fail. If several indexes start with that field,

@@ -69,18 +69,11 @@ typedef struct TpSegmentPosting
 #endif
 
 /* Chunked analysis sums positions in int32. Segment postings and their
- * block maxima must both be able to hold the result. */
+ * block maxima hold at most 65,535, so larger counts saturate. */
 static inline uint16
 tp_posting_frequency(int32 frequency)
 {
-	if (frequency > PG_UINT16_MAX)
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("bm25 term frequency exceeds %u in one field",
-						PG_UINT16_MAX),
-				 errhint("Shorten the field or split the document into "
-						 "rows.")));
-	return (uint16)frequency;
+	return (uint16)Min(frequency, PG_UINT16_MAX);
 }
 
 /* Version-aware struct size helpers */
