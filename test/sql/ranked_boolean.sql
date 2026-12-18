@@ -198,6 +198,14 @@ SELECT array_agg(id ORDER BY id) AS merged_matches FROM (
     LIMIT 2000
 ) s;
 
+-- A large SQL limit must not become an oversized initial scoring batch.
+SELECT count(*) AS large_limit_matches FROM (
+    SELECT id FROM ranked_boolean_docs
+    WHERE body @@ 'alpha & beta'::tsquery
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
+    LIMIT 200000000
+) s;
+
 DROP TABLE ranked_boolean_docs;
 
 CREATE TABLE ranked_disjoint_docs (id integer PRIMARY KEY, body text);

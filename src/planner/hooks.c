@@ -59,6 +59,7 @@
 
 #include "access/boolean.h"
 #include "compat.h"
+#include "constants.h"
 #include "index/limit.h"
 #include "planner/hooks.h"
 #include "scoring/bm25.h"
@@ -3182,6 +3183,9 @@ tp_attach_seed_hint(
 		return;
 	if (!tp_ranked_indexquals_are_exact(scan))
 		return;
+	/* A large Boolean LIMIT can grow through the usual executor backoff. */
+	if (scan->indexqual != NIL)
+		k = Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
 	rte = rt_fetch(scan->scan.scanrelid, rtable);
 	if (rte == NULL || !OidIsValid(rte->relid))
 		return;
