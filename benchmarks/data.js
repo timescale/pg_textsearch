@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797577085621,
+  "lastUpdate": 1797577089810,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -173911,6 +173911,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "wikipedia_gin_concurrent - Concurrent Insert Time",
             "value": 18664.933456,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kunal Singh",
+            "username": "the-osiris",
+            "email": "91742676+the-osiris@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c636671d8be0805065c95f7cfb67df0d334b0c88",
+          "message": "Add optional manual pg_textsearch review skill (#657)\n\n## Summary\n\nAdd an optional, repository-owned skill for manually reviewing\npg_textsearch changes in Copilot. It complements existing reviewers; it\ndoes not replace them or claim better review quality.\n\n- Invoke `/pg-textsearch-reviewer` with the requirement, target branch\nor PR, and local-change scope. `disable-model-invocation: true` requires\nmanual invocation.\n- Ground reviews in complete net diffs and concrete build, analyzer,\nplanner, scoring, memory, WAL, reclaim, privilege, upgrade, and\ncompatibility invariants.\n- Require actionable, source-backed findings and an explicit account of\nevidence and coverage limits.\n- Before returning findings, apply a short in-place critique: recheck\nbase/head evidence, seek counter-evidence and alternative explanations,\nexpose conditions and runtime uncertainty, recalibrate\nseverity/actionability, then retain, qualify, or withdraw. Optional\ntest-coverage suggestions are not production defects.\n\nThe skill instructs read-only inspection: no edits, builds, tests,\ndatabase access, delegation, remote comments, approvals, or merges.\nThese are instructions, not enforced tool permissions or a sandbox. No\nautomatic triggers, workflow, bot, or agent wrapper is added.\n\n## Validation\n\n- Checked supported repository skill location and frontmatter against\nthe official VS Code documentation.\n- Checked name/directory consistency, manual-invocation metadata,\ndescription length, formatting, source anchors, whitespace, and\nsingle-file scope.\n- Native manual invocation of the pre-checklist skill was live-tested in\nCopilot CLI 1.0.124. VS Code UI discovery remains untested; the skill\ndocuments how to check discovery.\n- The new final critique checklist received text/frontmatter and diff\nchecks, not a new reviewer-quality run.\n- No extension builds or tests were run: this change adds only review\ninstructions.\n\n## Matched pilot (exploratory, source-only)\n\nBoth reviewers used `gpt-6.1-sol` with `high` reasoning on the same\nthree frozen public cases, with fresh contexts and account memory\ndisabled. PAW used its full single-model, multi-stage/delegated review\nworkflow, including critic and final feedback response, with local-only\nfeedback and no hosted reviews/comments. The pilot exercised the skill\n**before** this final critique checklist was added.\n\n| Case | Reviewed base | Reviewed head |\n| --- | --- | --- |\n| A: #637 initial revision | `8cba8a2859ebc0d30042197f6fceba7b2e69ba8c`\n| `c7d9db2f3a61f753f5e0d5439d20fbe677aedec2` |\n| B: #637 intermediate revision |\n`8cba8a2859ebc0d30042197f6fceba7b2e69ba8c` |\n`99f53fcc8bd637896c900af0d5963202936ebe91` |\n| C: #620 clean-control candidate |\n`151848ace3f015a456ca6d3b2e3a19ed69983d30` |\n`e18ff97a307b116716d5cb3720fd0c66429afd9e` |\n\nPreliminary source-matched observations:\n\n- The skill identified the predeclared E2 (unchecked cross-type btree\noperator-family support callbacks) and E3 (unchecked hashed-SubPlan\nsupport callbacks) families on both A and B. These are two families\nrepeated across correlated revisions, not four independent defects.\n- PAW did not identify E2/E3 in its finalized feedback. It surfaced a\nseparate plausible, conditional enclosing-domain-check callback finding\non A that still needs further independent validation. This is neither a\nconfirmed PAW false positive nor a validated runtime defect.\n- PAW B retained an optional inner-IndexOnlyScan coverage assertion\nsuggestion, not a production correctness defect.\n- Both reviewers returned no actionable finding on C. This bounded\ncontrol result is not proof of bug absence.\n\nFor the two bug cases A/B, accepted-run medians were:\n\n| Measure | Skill | Full PAW workflow |\n| --- | --- | --- |\n| Submitted-prompt-to-final elapsed | about 5:09 | about 40:31 (about\n8x) |\n| Native metered AIU | 33.48 | 371.29 (about 11x) |\n\nElapsed times exclude startup, failed setup/retry attempts, and idle\nlauncher time. AIU values come from the accepted runs' native meters,\nnot estimated dollar costs. PAW's full multi-stage/delegated workflow\ndoes substantially more work: this is **not a like-for-like estimate of\nthe cost of adding a short critique checklist**. No reviewer-quality or\ncost result is claimed for the new checklist itself.\n\n**Limitations:** tiny convenience sample; A/B are correlated revisions\nof one PR; known-report-contaminated case selection and source\nadjudication; possible historical/training contamination; source-only\ninspection with no tests or runtime reproductions. Independent\nadjudication of every claim is not complete. These observations are not\nproof of general superiority or statistically meaningful recall.\n\n---------\n\nCo-authored-by: Todd J. Green <tjgreen@gmail.com>",
+          "timestamp": "2026-12-16T10:02:16Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/c636671d8be0805065c95f7cfb67df0d334b0c88"
+        },
+        "date": 1797577089160,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "wikipedia_gin_concurrent - Index Build Time",
+            "value": 0.528,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_gin_concurrent - Concurrent Insert Time",
+            "value": 20313.58977,
             "unit": "ms"
           }
         ]
