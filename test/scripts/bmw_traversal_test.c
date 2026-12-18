@@ -50,11 +50,7 @@ main(void)
 		for (int b = 0; b < (int)lengthof(b_values); b++)
 			for (int a = 0; a < (int)lengthof(averages); a++)
 			{
-				for (int n = 0; n < (int)lengthof(norms); n++)
-					norms[n] = 1.0f - b_values[b] +
-							   b_values[b] * ((float4)(int32)decode_fieldnorm(
-													  (uint8)n) /
-											  averages[a]);
+				fill_len_norms(norms, b_values[b], averages[a]);
 
 				for (int n = 0; n < (int)lengthof(norms); n++)
 					for (int f = 0; f < (int)lengthof(frequencies); f++)

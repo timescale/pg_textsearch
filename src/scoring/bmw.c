@@ -390,6 +390,21 @@ compute_bm25_score_from_norm(float4 idf, int32 tf, float4 len_norm, float4 k1)
 }
 
 static inline float4
+compute_len_norm(int32 doc_len, float4 b, float4 avg_doc_len)
+{
+	return 1.0f - b + b * ((float4)doc_len / avg_doc_len);
+}
+
+/* Normalize all fieldnorm buckets once, not every scored posting. */
+static void
+fill_len_norms(float4 *len_norms, float4 b, float4 avg_doc_len)
+{
+	for (int i = 0; i < (int)lengthof(FIELDNORM_DECODE_TABLE); i++)
+		len_norms[i] = compute_len_norm(
+				(int32)decode_fieldnorm((uint8)i), b, avg_doc_len);
+}
+
+static inline float4
 compute_bm25_score(
 		float4 idf,
 		int32  tf,
@@ -398,7 +413,7 @@ compute_bm25_score(
 		float4 b,
 		float4 avg_doc_len)
 {
-	float4 len_norm = 1.0f - b + b * ((float4)doc_len / avg_doc_len);
+	float4 len_norm = compute_len_norm(doc_len, b, avg_doc_len);
 
 	return compute_bm25_score_from_norm(idf, tf, len_norm, k1);
 }
@@ -1647,13 +1662,7 @@ score_segment_multi_term_bmw(
 	/* Sort terms by current doc_id for WAND traversal */
 	sort_terms_by_doc_id(terms, term_count);
 
-	/* Normalize the 256 length buckets once, not every scored posting. */
-	for (int i = 0; i < (int)lengthof(len_norms); i++)
-	{
-		int32 doc_len = (int32)decode_fieldnorm((uint8)i);
-
-		len_norms[i] = 1.0f - b + b * ((float4)doc_len / avg_doc_len);
-	}
+	fill_len_norms(len_norms, b, avg_doc_len);
 
 	/* WAND main loop */
 	while (active_count > 0)

@@ -187,13 +187,7 @@ test-mixed-update-query-benchmark:
 test-bmw-traversal:
 	@set -eu; \
 	tmp_dir=$$(mktemp -d); \
-	cleanup() { \
-		rm -f "$$tmp_dir/bmw_traversal_test" \
-			"$$tmp_dir/bmw_traversal_test.o" \
-			"$$tmp_dir/bmw_traversal_test.gcno" \
-			"$$tmp_dir/bmw_traversal_test.gcda"; \
-		rmdir "$$tmp_dir"; \
-	}; \
+	cleanup() { rm -rf "$$tmp_dir"; }; \
 	trap cleanup EXIT; \
 	$(CC) $(CFLAGS) $(CPPFLAGS) -std=gnu11 \
 		-ffunction-sections -fdata-sections \
