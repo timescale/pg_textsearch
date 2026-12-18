@@ -161,12 +161,20 @@ INSERT INTO bmw_shallow_ties VALUES
     (8193, repeat('alpha beta ', 100));
 CREATE INDEX bmw_shallow_ties_idx ON bmw_shallow_ties USING bm25(content)
 WITH (text_config = 'simple');
-INSERT INTO bmw_shallow_ties VALUES (8194, 'alpha beta keep');
--- Equal scores can replace the memtable seed with an earlier heap TID.
+INSERT INTO bmw_shallow_ties VALUES (8194, 'padding'), (8195, 'alpha beta keep');
+SELECT bm25_spill_index('bmw_shallow_ties_idx') IS NOT NULL AS ties_spilled;
+-- An older segment's equal score can win the heap's tie-break.
+SET default_text_search_config = 'pg_catalog.simple';
+EXPLAIN (COSTS OFF)
 SELECT id FROM bmw_shallow_ties
-WHERE content @@ 'keep'::tsquery
+WHERE content @@ 'alpha & keep'::tsquery
 ORDER BY content <@> to_bm25query('alpha beta', 'bmw_shallow_ties_idx')
 LIMIT 1;
+SELECT id FROM bmw_shallow_ties
+WHERE content @@ 'alpha & keep'::tsquery
+ORDER BY content <@> to_bm25query('alpha beta', 'bmw_shallow_ties_idx')
+LIMIT 1;
+RESET default_text_search_config;
 DROP TABLE bmw_shallow_ties;
 
 CREATE TABLE bmw_shallow_sparse (id int, content text);
