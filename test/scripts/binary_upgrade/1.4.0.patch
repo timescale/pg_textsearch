@@ -94,17 +94,34 @@
  (4 rows)
  
  -- Verify the returned scores are all non-zero (would fail if planner hook broken)
+--- a/test/sql/segment_reclaim.sql
++++ b/test/sql/segment_reclaim.sql
+@@ -101,9 +101,6 @@
+ SELECT pg_relation_size('reclaim_idx') / current_setting('block_size')::int
+     > :blocks_before_vacuum_drop AS vacuum_tombstone_extended;
+ 
+--- VACUUM should park the dropped segment's pages, not recycle them yet.
+-SELECT bm25_pending_free_pages('reclaim_idx') > 0 AS parked_after_vacuum_drop;
+-
+ -- Once the xid horizon advances, a later VACUUM drains the parked pages.
+ SELECT txid_current() IS NOT NULL AS vt1;
+ SELECT txid_current() IS NOT NULL AS vt2;
 --- a/test/expected/segment_reclaim.out
 +++ b/test/expected/segment_reclaim.out
-@@ -161,7 +161,7 @@
+@@ -161,12 +161,7 @@
  SELECT pg_relation_size('reclaim_idx') / current_setting('block_size')::int
      > :blocks_before_vacuum_drop AS vacuum_tombstone_extended;
  vacuum_tombstone_extended
 -t
+-(1 row)
+--- VACUUM should park the dropped segment's pages, not recycle them yet.
+-SELECT bm25_pending_free_pages('reclaim_idx') > 0 AS parked_after_vacuum_drop;
+-parked_after_vacuum_drop
+-t
 +f
  (1 row)
- -- VACUUM should park the dropped segment's pages, not recycle them yet.
- SELECT bm25_pending_free_pages('reclaim_idx') > 0 AS parked_after_vacuum_drop;
+ -- Once the xid horizon advances, a later VACUUM drains the parked pages.
+ SELECT txid_current() IS NOT NULL AS vt1;
 --- a/test/expected/vacuum_bitmap.out
 +++ b/test/expected/vacuum_bitmap.out
 @@ -328,7 +328,7 @@
