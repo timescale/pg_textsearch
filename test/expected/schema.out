@@ -53,6 +53,68 @@ NOTICE:  BM25 index scan: tid=(0,3), BM25_score=-0.4471
 
 -- Reset search_path
 SET search_path = public;
+-- Test 3b: A bm25query names an index outside the search path with its
+-- schema, so its text reads back as the same index, not as an index of the
+-- same name on the search path
+CREATE TABLE articles (id int, content text);
+CREATE INDEX articles_idx ON articles USING bm25(content)
+  WITH (text_config='english');
+NOTICE:  BM25 index build started for relation articles_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+SELECT to_bm25query('hello', 'docs.articles_idx');
+      to_bm25query       
+-------------------------
+ docs.articles_idx:hello
+(1 row)
+
+SELECT to_bm25query('hello', 'docs.articles_idx')::text::bm25query
+    = to_bm25query('hello', 'docs.articles_idx') AS reads_back;
+ reads_back 
+------------
+ t
+(1 row)
+
+SET search_path = docs, public;
+SELECT to_bm25query('hello', 'articles_idx');
+    to_bm25query    
+--------------------
+ articles_idx:hello
+(1 row)
+
+SET search_path = public;
+DROP TABLE articles;
+-- A name that needs quotes, and a dot in the name of a visible index
+CREATE INDEX "Articles.Idx" ON docs.articles USING bm25(content)
+  WITH (text_config='english');
+NOTICE:  BM25 index build started for relation Articles.Idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.67
+SELECT to_bm25query('hello', 'docs."Articles.Idx"');
+       to_bm25query        
+---------------------------
+ docs."Articles.Idx":hello
+(1 row)
+
+SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
+    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
+ reads_back 
+------------
+ t
+(1 row)
+
+SET search_path = docs, public;
+SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
+    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
+ reads_back 
+------------
+ t
+(1 row)
+
+SET search_path = public;
+DROP INDEX docs."Articles.Idx";
 -- Test 4: Table in public schema works with unqualified names
 CREATE TABLE public_articles (
     id SERIAL PRIMARY KEY,

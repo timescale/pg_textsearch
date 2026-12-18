@@ -41,6 +41,31 @@ ORDER BY content <@> to_bm25query('hello', 'articles_idx'), id;
 -- Reset search_path
 SET search_path = public;
 
+-- Test 3b: A bm25query names an index outside the search path with its
+-- schema, so its text reads back as the same index, not as an index of the
+-- same name on the search path
+CREATE TABLE articles (id int, content text);
+CREATE INDEX articles_idx ON articles USING bm25(content)
+  WITH (text_config='english');
+SELECT to_bm25query('hello', 'docs.articles_idx');
+SELECT to_bm25query('hello', 'docs.articles_idx')::text::bm25query
+    = to_bm25query('hello', 'docs.articles_idx') AS reads_back;
+SET search_path = docs, public;
+SELECT to_bm25query('hello', 'articles_idx');
+SET search_path = public;
+DROP TABLE articles;
+-- A name that needs quotes, and a dot in the name of a visible index
+CREATE INDEX "Articles.Idx" ON docs.articles USING bm25(content)
+  WITH (text_config='english');
+SELECT to_bm25query('hello', 'docs."Articles.Idx"');
+SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
+    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
+SET search_path = docs, public;
+SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
+    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
+SET search_path = public;
+DROP INDEX docs."Articles.Idx";
+
 -- Test 4: Table in public schema works with unqualified names
 CREATE TABLE public_articles (
     id SERIAL PRIMARY KEY,

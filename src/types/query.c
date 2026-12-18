@@ -332,6 +332,17 @@ tpquery_out(PG_FUNCTION_ARGS)
 		char *index_name = get_rel_name(tpquery->index_oid);
 		char *query_text = get_tpquery_text(tpquery);
 
+		/*
+		 * Qualify an index the search path does not reach, as regclass
+		 * does, so that the text reads back as the same index.  A name
+		 * with a dot is qualified too: the input reads it as schema.name.
+		 */
+		if (index_name && (!RelationIsVisible(tpquery->index_oid) ||
+						   strchr(index_name, '.') != NULL))
+			index_name = quote_qualified_identifier(
+					get_namespace_name(get_rel_namespace(tpquery->index_oid)),
+					index_name);
+
 		if (index_name)
 			appendStringInfo(str, "%s:%s", index_name, query_text);
 		else
