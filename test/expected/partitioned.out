@@ -88,7 +88,7 @@ LIMIT 1;
 ----------------------------------------------------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using partition_2024_content_idx on partition_2024 partitioned_docs
-         Order By: (content <@> 'partitioned_bm25_idx:data'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.partitioned_bm25_idx:data'::bm25query)
          Filter: ((created_at >= 'Mon Jan 01 00:00:00 2024'::timestamp without time zone) AND (created_at < 'Wed Jan 01 00:00:00 2025'::timestamp without time zone))
 (4 rows)
 
@@ -388,16 +388,16 @@ SELECT content,
 FROM partitioned_scoring
 ORDER BY content <@> to_bm25query('database', 'scoring_bm25_idx')
 LIMIT 5;
-                                               QUERY PLAN                                                
----------------------------------------------------------------------------------------------------------
+                                                    QUERY PLAN                                                    
+------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Result
          ->  Merge Append
                Sort Key: (bm25_get_current_score((3)::internal))
                ->  Index Scan using partition_small_content_idx on partition_small partitioned_scoring_1
-                     Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                     Order By: (content <@> 'pg_textsearch.query.v2:public.scoring_bm25_idx:database'::bm25query)
                ->  Index Scan using partition_large_content_idx on partition_large partitioned_scoring_2
-                     Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                     Order By: (content <@> 'pg_textsearch.query.v2:public.scoring_bm25_idx:database'::bm25query)
 (8 rows)
 
 -- Verify scores are non-zero when querying via parent table
@@ -589,4 +589,156 @@ ERROR:  42809
 RESET enable_indexscan;
 DROP TABLE leaf_parent CASCADE;
 RESET enable_seqscan;
+-- An unattached leaf index stands in for the partitioned index only when it
+-- is scored like the attached leaf index.
+CREATE TABLE pt(id int, title text) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100);
+INSERT INTO pt VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (4, 'walking only');
+CREATE INDEX pt_idx ON pt USING bm25 (title) WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation pt1_title_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+CREATE INDEX pt1_extra ON pt1 USING bm25 (title)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation pt1_extra
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.75
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE pt_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM pt ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((4)::internal)), pt.id
+               Presorted Key: (bm25_get_current_score((4)::internal))
+               ->  Index Scan using pt1_extra on pt1 pt
+                     Order By: (title <@> $1)
+(7 rows)
+
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+ id |    s    
+----+---------
+  1 | -0.3370
+  2 | -0.3370
+  3 | -0.3370
+(3 rows)
+
+DROP INDEX pt1_extra;
+CREATE INDEX pt1_simple ON pt1 USING bm25 (title)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation pt1_simple
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=2.00
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+                               QUERY PLAN                               
+------------------------------------------------------------------------
+ Limit
+   ->  Result
+         ->  Incremental Sort
+               Sort Key: (bm25_get_current_score((4)::internal)), pt.id
+               Presorted Key: (bm25_get_current_score((4)::internal))
+               ->  Index Scan using pt1_simple on pt1 pt
+                     Order By: (title <@> $1)
+(7 rows)
+
+-- Before the fix, this returned only row 2, scored by pt1_simple.
+\set VERBOSITY sqlstate
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+ERROR:  22023
+\set VERBOSITY default
+DEALLOCATE pt_q;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+DROP TABLE pt;
+-- A partitioned index created ON ONLY its table stays invalid until every
+-- partition's index is attached.
+CREATE TABLE pt(id int, title text) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10);
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20);
+INSERT INTO pt VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (11, 'run run'), (12, 'walking only');
+CREATE INDEX pt_idx ON ONLY pt USING bm25 (title)
+    WITH (text_config = 'english');
+CREATE INDEX pt1_idx ON pt1 USING bm25 (title)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation pt1_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+CREATE INDEX pt2_idx ON pt2 USING bm25 (title)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation pt2_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=1.50
+ALTER INDEX pt_idx ATTACH PARTITION pt1_idx;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'pt_idx'::regclass;
+ indisvalid 
+------------
+ f
+(1 row)
+
+-- Before the fix, these three plans each raised a different, less specific
+-- error.
+SELECT id FROM pt
+ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+ERROR:  BM25 index "pt_idx" is not valid
+DETAIL:  Not every partition of table "pt" has an index attached to it.
+HINT:  Attach an index of each remaining partition with ALTER INDEX ... ATTACH PARTITION.
+SET enable_seqscan = off;
+SELECT id FROM pt
+ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+ERROR:  BM25 index "pt_idx" is not valid
+DETAIL:  Not every partition of table "pt" has an index attached to it.
+HINT:  Attach an index of each remaining partition with ALTER INDEX ... ATTACH PARTITION.
+SET plan_cache_mode = force_generic_plan;
+PREPARE pt_q(bm25query) AS
+    SELECT id FROM pt ORDER BY title <@> $1, id LIMIT 10;
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+ERROR:  BM25 index "pt_idx" is not valid
+DETAIL:  Not every partition of table "pt" has an index attached to it.
+HINT:  Attach an index of each remaining partition with ALTER INDEX ... ATTACH PARTITION.
+DEALLOCATE pt_q;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+-- The attached partition still scores its own rows.
+SELECT id, round((title <@> to_bm25query('run', 'pt_idx'))::numeric, 4) AS s
+FROM pt1 ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+ id |    s    
+----+---------
+  1 | -0.1335
+  2 | -0.1335
+  3 | -0.1335
+(3 rows)
+
+ALTER INDEX pt_idx ATTACH PARTITION pt2_idx;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'pt_idx'::regclass;
+ indisvalid 
+------------
+ t
+(1 row)
+
+SELECT id, round((title <@> to_bm25query('run', 'pt_idx'))::numeric, 4) AS s
+FROM pt ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+ id |    s    
+----+---------
+ 11 | -0.8714
+  1 | -0.1335
+  2 | -0.1335
+  3 | -0.1335
+ 12 |  0.0000
+(5 rows)
+
+DROP TABLE pt;
 DROP EXTENSION pg_textsearch CASCADE;

@@ -32,6 +32,7 @@
 #include <access/transam.h>
 #include <catalog/index.h>
 #include <catalog/pg_type.h>
+#include <common/int.h>
 #include <fmgr.h>
 #include <funcapi.h>
 #include <miscadmin.h>
@@ -47,6 +48,7 @@
 #include <utils/relcache.h>
 #include <utils/varlena.h>
 
+#include "access/build_context.h"
 #include "compat.h"
 #include "constants.h"
 #include "debug/injection.h"
@@ -56,6 +58,7 @@
 #include "index/state.h"
 #include "memtable/log.h"
 #include "memtable/page.h"
+#include "types/vector.h"
 
 /*
  * Read meta.memtable_tail_blkno under SHARED lock on the
@@ -120,6 +123,7 @@ memtable_bootstrap_and_append(
 		Relation			rel,
 		TpSharedIndexState *shared,
 		ItemPointer			ctid,
+		uint16				flags,
 		int32				doc_length,
 		const char		   *vector_bytes,
 		uint32				vector_len)
@@ -153,7 +157,7 @@ memtable_bootstrap_and_append(
 
 	tp_memtable_page_init(newpage_local);
 	tp_memtable_page_append(
-			newpage_local, ctid, doc_length, vector_bytes, vector_len);
+			newpage_local, ctid, flags, doc_length, vector_bytes, vector_len);
 
 	/*
 	 * v6 -> v7 in-place upgrade (issue #383): no-op on v7 pages;
@@ -199,6 +203,7 @@ memtable_extend_and_append(
 		TpSharedIndexState *shared,
 		Buffer				tailbuf,
 		ItemPointer			ctid,
+		uint16				flags,
 		int32				doc_length,
 		const char		   *vector_bytes,
 		uint32				vector_len)
@@ -227,7 +232,7 @@ memtable_extend_and_append(
 
 	tp_memtable_page_init(newpage_local);
 	tp_memtable_page_append(
-			newpage_local, ctid, doc_length, vector_bytes, vector_len);
+			newpage_local, ctid, flags, doc_length, vector_bytes, vector_len);
 
 	tp_memtable_page_set_next(tailpage_local, newblk);
 
@@ -297,6 +302,7 @@ memtable_append_fragment(
 		TpSharedIndexState *shared,
 		Buffer				old_tailbuf,
 		ItemPointer			ctid,
+		uint16				flags,
 		int32				doc_length,
 		const char		   *vector_bytes,
 		uint32				vector_len)
@@ -391,6 +397,7 @@ memtable_append_fragment(
 		tp_memtable_page_append_fragment_head(
 				page_local,
 				ctid,
+				flags,
 				doc_length,
 				vector_bytes,
 				inline_len,
@@ -481,6 +488,7 @@ BlockNumber
 tp_memtable_append(
 		Relation	rel,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *vector_bytes,
 		uint32		vector_len)
@@ -493,6 +501,9 @@ tp_memtable_append(
 	Assert(rel != NULL);
 	Assert(ctid != NULL);
 	Assert(vector_len == 0 || vector_bytes != NULL);
+	Assert((flags & ~(TP_MEMTABLE_RECORD_FLAG_FRAGMENT |
+					  TP_MEMTABLE_RECORD_FLAG_FIELDS)) == 0);
+	Assert((flags & TP_MEMTABLE_RECORD_FLAG_FRAGMENT) == 0);
 
 	/*
 	 * Acquire the per-index LWLock in SHARED mode.  Spill takes
@@ -589,6 +600,7 @@ tp_memtable_append(
 					index_state->shared,
 					fragment_old_tail,
 					ctid,
+					flags,
 					doc_length,
 					vector_bytes,
 					vector_len);
@@ -605,6 +617,7 @@ tp_memtable_append(
 					rel,
 					index_state->shared,
 					ctid,
+					flags,
 					doc_length,
 					vector_bytes,
 					vector_len);
@@ -657,6 +670,7 @@ tp_memtable_append(
 			tp_memtable_page_append(
 					tailpage_local,
 					ctid,
+					flags,
 					doc_length,
 					vector_bytes,
 					vector_len);
@@ -672,6 +686,7 @@ tp_memtable_append(
 				index_state->shared,
 				tailbuf,
 				ctid,
+				flags,
 				doc_length,
 				vector_bytes,
 				vector_len);
@@ -729,13 +744,15 @@ tp_memtable_append(
 
 void
 tp_spill_finalize(
-		TpLocalIndexState *local_state,
-		Relation		   rel,
-		BlockNumber		   new_segment_root,
-		uint64			   docs_delta,
-		uint64			   len_delta,
-		uint32			   segment_capacity,
-		bool			  *published)
+		TpLocalIndexState  *local_state,
+		Relation			rel,
+		BlockNumber			new_segment_root,
+		uint64				docs_delta,
+		uint64				len_delta,
+		uint16				field_count,
+		const TpFieldStats *field_stats,
+		uint32				segment_capacity,
+		bool			   *published)
 {
 	Buffer			  metabuf;
 	Buffer			  seg_buf = InvalidBuffer;
@@ -744,9 +761,11 @@ tp_spill_finalize(
 	TpIndexMetaPage	  metap;
 	BlockNumber		  old_l0_head;
 	TpMemtable		 *memtable = NULL;
+	TpFieldId		  field_id;
 
 	Assert(rel != NULL);
 	Assert(segment_capacity > 0 && segment_capacity <= PG_UINT16_MAX);
+	Assert(field_stats != NULL);
 
 	/*
 	 * Step 1: bump the cache's spill-generation token BEFORE we
@@ -777,6 +796,13 @@ tp_spill_finalize(
 	metap = (TpIndexMetaPage)PageGetContents(metapage);
 
 	old_l0_head = metap->level_heads[0];
+	if (field_count != metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("spill field count %u does not match metapage field "
+						"count %u",
+						field_count,
+						metap->field_count)));
 
 	if (new_segment_root != InvalidBlockNumber)
 	{
@@ -802,8 +828,22 @@ tp_spill_finalize(
 
 	metap->memtable_head_blkno = InvalidBlockNumber;
 	metap->memtable_tail_blkno = InvalidBlockNumber;
-	metap->total_docs += docs_delta;
-	metap->total_len += len_delta;
+	if (pg_add_u64_overflow(
+				metap->total_docs, docs_delta, &metap->total_docs) ||
+		pg_add_u64_overflow(metap->total_len, len_delta, &metap->total_len))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("bm25 metapage totals overflow during spill")));
+	for (field_id = 0; field_id < field_count; field_id++)
+	{
+		if (!tp_field_stats_add(
+					&metap->field_stats[field_id],
+					field_stats[field_id].populated_docs,
+					field_stats[field_id].total_tokens))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("bm25 field statistics overflow during spill")));
+	}
 
 	GenericXLogFinish(state);
 	*published = true;
@@ -1027,10 +1067,115 @@ tp_add_document_terms(
 		int				   term_count,
 		int32			   doc_length)
 {
-	tp_memtable_append(rel, ctid, doc_length, vector_bytes, vector_len);
+	tp_memtable_append(rel, ctid, 0, doc_length, vector_bytes, vector_len);
 
 	/* Track terms added in this transaction for bulk load detection. */
 	local_state->terms_added_this_xact += term_count;
+}
+
+void
+tp_add_document_fields(
+		TpLocalIndexState	  *local_state,
+		Relation			   rel,
+		ItemPointer			   ctid,
+		const TpAnalyzedField *fields,
+		uint16				   field_count)
+{
+	TpVector *vectors[INDEX_MAX_KEYS]	  = {0};
+	uint32	  vector_lens[INDEX_MAX_KEYS] = {0};
+	Size	  payload_size				  = sizeof(TpMemtableFieldsHeader);
+	char	 *payload;
+	char	 *cursor;
+	char	 *index_name  = RelationGetRelationName(rel);
+	uint64	  total_len	  = 0;
+	int64	  total_terms = 0;
+
+	if (field_count == 0 || field_count > INDEX_MAX_KEYS)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid bm25 memtable field count %u", field_count)));
+
+	for (TpFieldId field_id = 0; field_id < field_count; field_id++)
+	{
+		const TpAnalyzedField *field = &fields[field_id];
+
+		if (field->field_id != field_id)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 analyzed field ID %u does not match ordinal "
+							"%u",
+							field->field_id,
+							field_id)));
+		if (field->term_count > INT_MAX)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many terms in bm25 field %u", field_id)));
+
+		if (field->term_count > 0)
+		{
+			vectors[field_id] = create_tpvector_from_strings(
+					index_name,
+					(int)field->term_count,
+					(const char **)field->terms,
+					field->frequencies);
+			vector_lens[field_id] = (uint32)VARSIZE(vectors[field_id]);
+		}
+
+		payload_size = add_size(payload_size, sizeof(TpMemtableFieldHeader));
+		payload_size = add_size(payload_size, vector_lens[field_id]);
+		total_len += field->token_count;
+		if (pg_add_s64_overflow(
+					total_terms, (int64)field->term_count, &total_terms))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("too many terms in bm25 memtable document")));
+	}
+	if (payload_size > PG_UINT32_MAX || total_len > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("bm25 memtable document is too large")));
+
+	payload = palloc(payload_size);
+	cursor	= payload;
+	{
+		TpMemtableFieldsHeader header = {
+				.version	 = TP_MEMTABLE_FIELDS_VERSION,
+				.field_count = field_count,
+		};
+
+		memcpy(cursor, &header, sizeof(header));
+		cursor += sizeof(header);
+	}
+
+	for (TpFieldId field_id = 0; field_id < field_count; field_id++)
+	{
+		TpMemtableFieldHeader header = {
+				.field_id	 = field_id,
+				._padding	 = 0,
+				.token_count = fields[field_id].token_count,
+				.vector_len	 = vector_lens[field_id],
+		};
+
+		memcpy(cursor, &header, sizeof(header));
+		cursor += sizeof(header);
+		if (header.vector_len > 0)
+		{
+			memcpy(cursor, vectors[field_id], header.vector_len);
+			cursor += header.vector_len;
+			pfree(vectors[field_id]);
+		}
+	}
+	Assert(cursor == payload + payload_size);
+
+	tp_memtable_append(
+			rel,
+			ctid,
+			TP_MEMTABLE_RECORD_FLAG_FIELDS,
+			(int32)total_len,
+			payload,
+			(uint32)payload_size);
+	local_state->terms_added_this_xact += total_terms;
+	pfree(payload);
 }
 
 /* ---------------------------------------------------------------------
@@ -1158,7 +1303,7 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 		ItemPointerSet(&ctid, 100, 1);
 		test_fill_vector(vec, sizeof(vec), 1);
 
-		blk = tp_memtable_append(rel, &ctid, 12345, vec, sizeof(vec));
+		blk = tp_memtable_append(rel, &ctid, 0, 12345, vec, sizeof(vec));
 		if (blk == InvalidBlockNumber)
 			TEST_FAIL("single append returned InvalidBlockNumber");
 
@@ -1191,7 +1336,7 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 			ItemPointerSet(
 					&ctid, (BlockNumber)(200 + i), (OffsetNumber)(i + 1));
 			test_fill_vector(vec, sizeof(vec), (uint32)(i + 7));
-			tp_memtable_append(rel, &ctid, 100 + i, vec, sizeof(vec));
+			tp_memtable_append(rel, &ctid, 0, 100 + i, vec, sizeof(vec));
 		}
 
 		metap = tp_get_metapage(rel);
@@ -1226,7 +1371,7 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 			ItemPointerData ctid;
 			ItemPointerSet(
 					&ctid, (BlockNumber)(300 + i), (OffsetNumber)(i + 1));
-			tp_memtable_append(rel, &ctid, 500 + i, vec, vec_len);
+			tp_memtable_append(rel, &ctid, 0, 500 + i, vec, vec_len);
 		}
 		pfree(vec);
 
@@ -1253,7 +1398,8 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 
 			ItemPointerSet(&ctid, 999, 1);
 			test_fill_vector(small_vec, sizeof(small_vec), 99);
-			tp_memtable_append(rel, &ctid, 777, small_vec, sizeof(small_vec));
+			tp_memtable_append(
+					rel, &ctid, 0, 777, small_vec, sizeof(small_vec));
 
 			metap = tp_get_metapage(rel);
 			if (metap->memtable_head_blkno != head_blkno)
@@ -1284,7 +1430,7 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 			ItemPointerSet(
 					&ctid, (BlockNumber)(400 + i), (OffsetNumber)(i + 1));
 			test_fill_vector(vec, vec_len, (uint32)(i * 17 + 3));
-			tp_memtable_append(rel, &ctid, 800 + i, vec, vec_len);
+			tp_memtable_append(rel, &ctid, 0, 800 + i, vec, vec_len);
 		}
 
 		metap = tp_get_metapage(rel);
@@ -1411,13 +1557,13 @@ bm25_test_memtable_append(PG_FUNCTION_ARGS)
 		test_fill_vector(large_vec, large_len, 22);
 
 		ItemPointerSet(&ctid1, 1, 1);
-		tp_memtable_append(rel, &ctid1, 10, small_vec, small_len);
+		tp_memtable_append(rel, &ctid1, 0, 10, small_vec, small_len);
 
 		ItemPointerSet(&ctid2, 2, 1);
-		tp_memtable_append(rel, &ctid2, 20, large_vec, large_len);
+		tp_memtable_append(rel, &ctid2, 0, 20, large_vec, large_len);
 
 		ItemPointerSet(&ctid3, 3, 1);
-		tp_memtable_append(rel, &ctid3, 30, small_vec, small_len);
+		tp_memtable_append(rel, &ctid3, 0, 30, small_vec, small_len);
 
 		metap	 = tp_get_metapage(rel);
 		head_blk = metap->memtable_head_blkno;

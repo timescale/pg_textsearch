@@ -571,6 +571,108 @@ RESET pg_textsearch.memtable_pages_threshold;
 RESET pg_textsearch.bulk_load_threshold;
 DROP TABLE compaction_uncombinable_tail CASCADE;
 RESET pg_textsearch.segments_per_level;
+-- Multi-field indexes participate in the same spill/build convergence as
+-- single-field indexes: automatic compaction merges field-aware segments
+-- and field-zero ranking survives.
+SET pg_textsearch.segments_per_level = 64;
+CREATE TABLE compaction_mf (id serial PRIMARY KEY, title text, body text);
+CREATE INDEX compaction_mf_idx ON compaction_mf USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body  text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'simple', compaction = 'manual');
+DO $$
+DECLARE
+    n integer;
+BEGIN
+    FOR n IN 1..4 LOOP
+        INSERT INTO compaction_mf (title, body)
+        SELECT format('mf title batch %s document %s filler', n, i),
+               format('mf body batch %s document %s filler', n, i)
+        FROM generate_series(1, 20) i;
+        PERFORM bm25_spill_index('compaction_mf_idx');
+    END LOOP;
+END
+$$;
+SET pg_textsearch.segments_per_level = 2;
+SELECT bm25_level_counts('compaction_mf_idx'::regclass) =
+           ARRAY[4, 0, 0, 0, 0, 0, 0, 0]
+       AND bm25_needs_compaction('compaction_mf_idx'::regclass)
+       AS mf_starts_with_debt;
+mf_starts_with_debt
+t
+(1 row)
+SELECT bm25_compact('compaction_mf_idx'::regclass);
+bm25_compact
+
+(1 row)
+SELECT NOT bm25_needs_compaction('compaction_mf_idx'::regclass)
+       AS mf_full_compaction_converged;
+mf_full_compaction_converged
+t
+(1 row)
+SELECT field_id, populated_docs, total_tokens
+FROM bm25_test_metapage_fields('compaction_mf_idx')
+ORDER BY field_id;
+field_id|populated_docs|total_tokens
+0|80|560
+1|80|560
+(2 rows)
+SELECT count(*) = 80 AS mf_preserves_documents
+FROM (
+    SELECT 1
+    FROM compaction_mf
+    ORDER BY title <@> to_bm25query('filler', 'compaction_mf_idx')
+) ranked;
+mf_preserves_documents
+t
+(1 row)
+RESET pg_textsearch.segments_per_level;
+DROP TABLE compaction_mf CASCADE;
+-- Automatic convergence: multi-field spills run the same inline compaction
+-- step from tp_finish_spill() as single-field spills, so repeated spills
+-- promote segments instead of accumulating L0 debt.  Asserted at the
+-- segment level: a restored multi-field early return would leave four L0
+-- segments here.
+SET pg_textsearch.segments_per_level = 2;
+CREATE TABLE compaction_mf_auto (id serial PRIMARY KEY, title text, body text);
+CREATE INDEX compaction_mf_auto_idx ON compaction_mf_auto USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body  text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'simple');
+DO $$
+DECLARE
+    n integer;
+BEGIN
+    FOR n IN 1..4 LOOP
+        INSERT INTO compaction_mf_auto (title, body)
+        SELECT format('mf auto title batch %s document %s filler', n, i),
+               format('mf auto body batch %s document %s filler', n, i)
+        FROM generate_series(1, 20) i;
+        PERFORM bm25_spill_index('compaction_mf_auto_idx');
+    END LOOP;
+END
+$$;
+SELECT bm25_level_counts('compaction_mf_auto_idx'::regclass) AS mf_auto_levels;
+mf_auto_levels
+{0,1,0,0,0,0,0,0}
+(1 row)
+SELECT (bm25_level_counts('compaction_mf_auto_idx'::regclass))[1] = 0
+       AND NOT bm25_needs_compaction('compaction_mf_auto_idx'::regclass)
+       AS mf_auto_spill_converged;
+mf_auto_spill_converged
+t
+(1 row)
+SELECT count(*) = 80 AS mf_auto_preserves_documents
+FROM (
+    SELECT 1
+    FROM compaction_mf_auto
+    ORDER BY title <@> to_bm25query('filler', 'compaction_mf_auto_idx')
+) ranked;
+mf_auto_preserves_documents
+t
+(1 row)
+RESET pg_textsearch.segments_per_level;
+DROP TABLE compaction_mf_auto CASCADE;
 DROP TABLE compaction_partitioned CASCADE;
 DROP TABLE compaction_full CASCADE;
 DROP TABLE compaction_step CASCADE;

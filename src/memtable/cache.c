@@ -62,6 +62,7 @@
 #include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/cache.h"
+#include "memtable/chain_source.h"
 #include "memtable/chain_walker.h"
 #include "memtable/posting.h"
 #include "memtable/stringtable.h"
@@ -496,22 +497,20 @@ global_cap_check(TpRegistryKey caller_key)
  * Decoded view of one chain record's payload, ready to feed
  * into tp_cache_apply_document().
  *
- * The arrays are palloc'd in CurrentMemoryContext (typically a
- * short-lived per-record context); the caller frees them via
+ * The document's field views are palloc'd in the given (typically
+ * short-lived per-record) context; the caller frees them via
  * MemoryContextReset on the parent context.
  */
 typedef struct DecodedDoc
 {
-	char **terms;		/* term_count entries, NUL-terminated */
-	int32 *frequencies; /* term_count entries */
-	int	   term_count;
-	uint64 estimated_size; /* upper bound to charge to estimated_bytes */
+	TpMemtableDocument document;
+	uint64			   estimated_size;
 } DecodedDoc;
 
 /*
- * Decode an on-disk TpVector payload into (terms[], freqs[]).
+ * Decode an on-disk chain record into its per-field document views.
  *
- * The on-disk byte stream IS a full v2 TpVector (varlena header,
+ * Each field's byte stream IS a full v2 TpVector (varlena header,
  * magic, index name, entry stream) — see tp_memtable_append()
  * + create_tpvector_from_strings().  Fragment payloads are
  * already bounds-checked by the walker; inline payloads are
@@ -522,7 +521,7 @@ typedef struct DecodedDoc
  * estimated_size is an UPPER BOUND on the bytes the apply will
  * push into the DSA arena:
  *
- *   - sizeof(TpDocLengthEntry) for the doclength insert
+ *   - sizeof(TpDocLengthEntry) per field for the doclength inserts
  *   - per term: lexeme bytes (with NUL) + sizeof(TpStringHashEntry)
  *               for the dshash key + sizeof(TpPostingEntry) for
  *               the per-doc posting slot.
@@ -536,56 +535,38 @@ typedef struct DecodedDoc
  * anyway.
  */
 static void
-decode_record(const char *vector_bytes, uint32 vector_len, DecodedDoc *out)
+decode_record(
+		const TpChainWalkerRecord *record,
+		uint16					   expected_field_count,
+		MemoryContext			   mcxt,
+		DecodedDoc				  *out)
 {
-	TpVector	  *vec;
-	TpVectorEntry *entry;
-	int			   n;
-	uint64		   sz;
+	uint64 sz;
 
-	if (vector_len == 0)
+	tp_memtable_decode_document(
+			record, expected_field_count, mcxt, &out->document);
+	sz = (uint64)out->document.field_count * sizeof(TpDocLengthEntry);
+
+	for (TpFieldId field_id = 0; field_id < out->document.field_count;
+		 field_id++)
 	{
-		out->terms			= NULL;
-		out->frequencies	= NULL;
-		out->term_count		= 0;
-		out->estimated_size = sizeof(TpDocLengthEntry);
-		return;
-	}
+		const TpMemtableFieldView *field = &out->document.fields[field_id];
+		TpVector				  *vec;
+		TpVectorEntry			  *entry;
 
-	vec = (TpVector *)vector_bytes;
-	n	= vec->entry_count;
+		if (field->vector_len == 0)
+			continue;
+		vec	  = (TpVector *)field->vector_bytes;
+		entry = get_tpvector_first_entry(vec);
+		for (int i = 0; i < vec->entry_count; i++)
+		{
+			TpVectorEntryView view;
 
-	out->term_count	 = n;
-	out->terms		 = (n > 0) ? palloc(sizeof(char *) * n) : NULL;
-	out->frequencies = (n > 0) ? palloc(sizeof(int32) * n) : NULL;
-
-	sz = sizeof(TpDocLengthEntry);
-
-	entry = get_tpvector_first_entry(vec);
-	for (int i = 0; i < n; i++)
-	{
-		TpVectorEntryView v;
-		char			 *term_cstr;
-
-		entry = tpvector_entry_decode_advance(entry, &v);
-
-		term_cstr = palloc(v.lexeme_len + 1);
-		memcpy(term_cstr, v.lexeme, v.lexeme_len);
-		term_cstr[v.lexeme_len] = '\0';
-
-		out->terms[i]		= term_cstr;
-		out->frequencies[i] = (int32)v.frequency;
-
-		/*
-		 * Per-term charge: lexeme bytes (+ NUL) for the interned
-		 * string, plus the dshash key entry, plus the posting
-		 * slot.  Underestimates the dshash bucket overhead and
-		 * the posting list's growth amortisation; that's the
-		 * "soft" in soft cap.
-		 */
-		sz += v.lexeme_len + 1;
-		sz += sizeof(TpStringHashEntry);
-		sz += sizeof(TpPostingEntry);
+			entry = tpvector_entry_decode_advance(entry, &view);
+			sz += view.lexeme_len + 1;
+			sz += sizeof(TpStringHashEntry);
+			sz += sizeof(TpPostingEntry);
+		}
 	}
 
 	out->estimated_size = sz;
@@ -612,8 +593,6 @@ static bool
 apply_one_record(
 		TpLocalIndexState *local_state,
 		TpMemtable		  *memtable,
-		ItemPointer		   ctid,
-		int32			   doc_length,
 		const DecodedDoc  *doc,
 		uint64			   soft_cap)
 {
@@ -626,13 +605,7 @@ apply_one_record(
 			return false;
 	}
 
-	tp_cache_apply_document(
-			local_state,
-			ctid,
-			doc->terms,
-			doc->frequencies,
-			doc->term_count,
-			doc_length);
+	tp_cache_apply_document(local_state, &doc->document);
 
 	account_bytes_add(memtable, doc->estimated_size);
 	return true;
@@ -670,6 +643,7 @@ tp_cache_apply_to_tail(TpLocalIndexState *local_state, Relation rel)
 	MemoryContext		decode_cxt;
 	MemoryContext		walker_cxt;
 	MemoryContext		oldcxt;
+	uint16				field_count;
 	bool				budget_ok = true;
 
 	Assert(local_state != NULL);
@@ -682,6 +656,7 @@ tp_cache_apply_to_tail(TpLocalIndexState *local_state, Relation rel)
 			 "pg_textsearch cache apply: memtable not allocated for "
 			 "index oid=%u",
 			 local_state->shared->index_oid);
+	field_count = tp_index_field_count(rel);
 
 	if (cache_drop_unusable(local_state, rel, memtable))
 		return TP_CACHE_APPLY_DROPPED;
@@ -776,16 +751,10 @@ tp_cache_apply_to_tail(TpLocalIndexState *local_state, Relation rel)
 
 		MemoryContextReset(decode_cxt);
 		oldcxt = MemoryContextSwitchTo(decode_cxt);
-		decode_record(rec.vector_bytes, rec.vector_len, &doc);
+		decode_record(&rec, field_count, decode_cxt, &doc);
 		MemoryContextSwitchTo(oldcxt);
 
-		if (!apply_one_record(
-					local_state,
-					memtable,
-					&rec.ctid,
-					rec.doc_length,
-					&doc,
-					soft_cap))
+		if (!apply_one_record(local_state, memtable, &doc, soft_cap))
 		{
 			budget_ok = false;
 			break;
@@ -828,6 +797,7 @@ tp_cache_cold_build(TpLocalIndexState *local_state, Relation rel)
 	MemoryContext		   decode_cxt;
 	MemoryContext		   walker_cxt;
 	MemoryContext		   oldcxt;
+	uint16				   field_count;
 	TpCacheColdBuildResult result = TP_CACHE_COLD_OK;
 
 	Assert(local_state != NULL);
@@ -840,6 +810,7 @@ tp_cache_cold_build(TpLocalIndexState *local_state, Relation rel)
 			 "pg_textsearch cache cold build: memtable not allocated for "
 			 "index oid=%u",
 			 local_state->shared->index_oid);
+	field_count = tp_index_field_count(rel);
 
 	(void)cache_drop_unusable(local_state, rel, memtable);
 
@@ -947,16 +918,10 @@ tp_cache_cold_build(TpLocalIndexState *local_state, Relation rel)
 
 		MemoryContextReset(decode_cxt);
 		oldcxt = MemoryContextSwitchTo(decode_cxt);
-		decode_record(rec.vector_bytes, rec.vector_len, &doc);
+		decode_record(&rec, field_count, decode_cxt, &doc);
 		MemoryContextSwitchTo(oldcxt);
 
-		if (!apply_one_record(
-					local_state,
-					memtable,
-					&rec.ctid,
-					rec.doc_length,
-					&doc,
-					soft_cap))
+		if (!apply_one_record(local_state, memtable, &doc, soft_cap))
 		{
 			result = TP_CACHE_COLD_ABORT;
 			break;

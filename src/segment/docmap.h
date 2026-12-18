@@ -17,7 +17,9 @@
  */
 #pragma once
 
+#include "index/fields.h"
 #include "postgres.h"
+#include "segment/format.h"
 #include "storage/itemptr.h"
 #include "utils/hsearch.h"
 
@@ -27,9 +29,8 @@
  */
 typedef struct TpDocMapEntry
 {
-	ItemPointerData ctid;		/* Key: heap tuple location */
-	uint32			doc_id;		/* Value: segment-local doc ID */
-	uint32			doc_length; /* Document length (for fieldnorm) */
+	ItemPointerData ctid;	/* Key: heap tuple location */
+	uint32			doc_id; /* Value: segment-local doc ID */
 } TpDocMapEntry;
 
 /*
@@ -38,34 +39,43 @@ typedef struct TpDocMapEntry
  */
 typedef struct TpDocMapBuilder
 {
-	HTAB  *ctid_to_id; /* Hash table: CTID → doc_id */
-	uint32 num_docs;   /* Number of documents assigned */
-	uint32 capacity;   /* Current capacity of arrays */
-	bool   finalized;  /* True after tp_docmap_finalize called */
+	HTAB  *ctid_to_id;	/* Hash table: CTID → doc_id */
+	uint16 field_count; /* Number of field-major norm rows */
+	uint32 num_docs;	/* Number of documents assigned */
+	uint32 capacity;	/* Current capacity of arrays */
+	bool   finalized;	/* True after tp_docmap_finalize called */
 
 	/* Output arrays (indexed by doc_id, valid after finalize) */
 	BlockNumber	 *ctid_pages;	/* doc_id → page number (4 bytes) */
 	OffsetNumber *ctid_offsets; /* doc_id → tuple offset (2 bytes) */
-	uint8		 *fieldnorms;	/* doc_id → encoded length (1 byte) */
+	uint8		 *fieldnorms;	/* field-major encoded norm matrix */
+	TpSegmentFieldStats
+			*field_stats; /* Per-field populated_docs/total_tokens */
 
 	/* Sum of per-doc token counts; used for segment.total_tokens. */
 	uint64 total_tokens;
 } TpDocMapBuilder;
 
+extern Size	  tp_docmap_matrix_size(uint16 field_count, uint32 num_docs);
+extern uint8 *tp_docmap_matrix_grow(
+		uint8 *old, uint16 field_count, uint32 old_cap, uint32 new_cap);
+
 /*
  * Create a new document map builder (constructor).
  * Call this before collecting documents.
  */
-extern TpDocMapBuilder *tp_docmap_create(void);
+extern TpDocMapBuilder *tp_docmap_create(uint16 field_count);
 
 /*
  * Add a document to the map.
  * Returns the assigned doc_id (reuses existing ID if CTID already present).
- * doc_length is stored for fieldnorm encoding; if CTID already exists, the
- * original doc_length is kept (callers should ensure consistent lengths).
  */
-extern uint32
-tp_docmap_add(TpDocMapBuilder *builder, ItemPointer ctid, uint32 doc_length);
+extern uint32 tp_docmap_add(TpDocMapBuilder *builder, ItemPointer ctid);
+extern void	  tp_docmap_set_fieldnorm(
+		  TpDocMapBuilder *builder,
+		  uint32		   doc_id,
+		  TpFieldId		   field_id,
+		  uint32		   doc_length);
 
 /*
  * Look up doc_id for a CTID using hash table.
@@ -104,10 +114,12 @@ tp_docmap_get_ctid(TpDocMapBuilder *builder, uint32 doc_id, ItemPointer result)
  * Get the fieldnorm for a doc_id. Requires finalize to have been called.
  */
 static inline uint8
-tp_docmap_get_fieldnorm(TpDocMapBuilder *builder, uint32 doc_id)
+tp_docmap_get_fieldnorm(
+		TpDocMapBuilder *builder, TpFieldId field_id, uint32 doc_id)
 {
 	Assert(builder->finalized);
 	if (doc_id >= builder->num_docs)
 		return 0;
-	return builder->fieldnorms[doc_id];
+	return builder->fieldnorms[tp_field_major_offset(
+			field_id, doc_id, builder->num_docs)];
 }

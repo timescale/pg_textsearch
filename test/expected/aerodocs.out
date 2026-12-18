@@ -202,11 +202,11 @@ SELECT doc_id, ROUND((full_text <@> 'supersonic aircraft design')::numeric, 4)
 FROM aerodocs_documents
 ORDER BY full_text <@> 'supersonic aircraft design' ASC
 LIMIT 10;
-                                          QUERY PLAN                                           
------------------------------------------------------------------------------------------------
+                                                         QUERY PLAN                                                          
+-----------------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using cranfield_tapir_idx on aerodocs_documents
-         Order By: (full_text <@> 'cranfield_tapir_idx:supersonic aircraft design'::bm25query)
+         Order By: (full_text <@> 'pg_textsearch.query.v2:public.cranfield_tapir_idx:supersonic aircraft design'::bm25query)
 (3 rows)
 
 -- Reset settings

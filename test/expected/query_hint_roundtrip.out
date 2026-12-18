@@ -30,6 +30,51 @@ $q$, 20) AS explicit_query_roundtrip;
  t
 (1 row)
 
+-- Typed (V3) constants carry the same hint. The STABLE constructor itself
+-- is a runtime expression, so supply its result as a literal.
+SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
+    SELECT id FROM hint_copy_docs WHERE id < 100
+    ORDER BY body <@> %L::bm25query LIMIT 20
+$q$, bm25_query('hint_copy_idx', bm25_field(1, 'common'))),
+    20) AS v3_query_roundtrip;
+ v3_query_roundtrip 
+--------------------
+ t
+(1 row)
+
+-- Without a constant hint, backoff must still satisfy the filtered LIMIT.
+SET pg_textsearch.default_limit = 5;
+SELECT count(*) AS n FROM (
+    SELECT id FROM hint_copy_docs WHERE id > 900
+    ORDER BY body <@> bm25_query('hint_copy_idx', bm25_field(1, 'common'))
+    LIMIT 20
+) hits \gset
+\echo Runtime hits: :n
+Runtime hits: 20
+RESET pg_textsearch.default_limit;
+-- A value truncated inside its fixed or typed header is corrupt and must
+-- be rejected before the missing bytes are read (a guard page follows it),
+-- both when printed and when compared.
+DO $$
+DECLARE
+    query bm25query := bm25_query('hint_copy_idx', bm25_field(1, 'common'));
+BEGIN
+    FOR size IN 4..19 LOOP
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size);
+            RAISE EXCEPTION 'accepted a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size,
+                'bm25query_eq(bm25query, bm25query)'::regprocedure);
+            RAISE EXCEPTION 'compared a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+    END LOOP;
+END $$;
 -- Exercise a large query value, where redundant datum copies cost more.
 SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
     SELECT id FROM hint_copy_docs WHERE id < 100

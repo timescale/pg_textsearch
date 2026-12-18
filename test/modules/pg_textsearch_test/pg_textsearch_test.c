@@ -2,14 +2,18 @@
 
 #include <access/genam.h>
 #include <access/generic_xlog.h>
+#include <catalog/namespace.h>
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <miscadmin.h>
 #include <nodes/primnodes.h>
 #include <nodes/readfuncs.h>
 #include <storage/bufmgr.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utils/builtins.h>
 #include <utils/injection_point.h>
+#include <utils/lsyscache.h>
 #include <utils/plancache.h>
 #include <varatt.h>
 
@@ -125,10 +129,13 @@ pg_textsearch_test_set_text_config(PG_FUNCTION_ARGS)
 	page  = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
 	metap = (TpIndexMetaPage)PageGetContents(page);
 	metap->text_config_oid = config_oid;
+	for (int i = 0; i < metap->field_count; i++)
+		metap->fields[i].text_config_oid = config_oid;
 	if (legacy)
 	{
-		memset(&metap->text_config_schema, 0, sizeof(NameData));
-		memset(&metap->text_config_name, 0, sizeof(NameData));
+		if (metap->field_count != 1)
+			elog(ERROR, "expected a single-key legacy index");
+		memset(metap->configs, 0, sizeof(metap->configs));
 	}
 	GenericXLogFinish(state);
 
@@ -281,7 +288,9 @@ test_plan_query(PlannedStmt *stmt)
 	scan = (IndexScan *)stmt->planTree->lefttree;
 	if (list_length(scan->indexorderby) != 1)
 		elog(ERROR, "expected one index ordering expression");
-	op	  = castNode(OpExpr, linitial(scan->indexorderby));
+	op = castNode(OpExpr, linitial(scan->indexorderby));
+	if (list_length(op->args) != 2 || !IsA(lsecond(op->args), Const))
+		elog(ERROR, "expected a query constant");
 	value = castNode(Const, lsecond(op->args));
 	if (value->constisnull || value->constbyval || value->constlen != -1)
 		elog(ERROR, "expected a variable-length query constant");
@@ -315,10 +324,10 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected one cached statement");
 	stmt  = linitial_node(PlannedStmt, cached->stmt_list);
 	query = test_plan_query(stmt);
-	base  = offsetof(TpQuery, data) + query->query_text_len + 1;
 	if (!(query->flags & TPQUERY_FLAG_SEED_HINT) ||
-		VARSIZE(query) != base + sizeof(hint))
+		VARSIZE(query) < offsetof(TpQuery, data) + sizeof(hint))
 		elog(ERROR, "expected a complete seed hint");
+	base = VARSIZE(query) - sizeof(hint);
 	memcpy(&hint, (char *)query + base, sizeof(hint));
 	memset(&canonical, 0, sizeof(canonical));
 	canonical.magic		  = TPQUERY_SEED_HINT_MAGIC;
@@ -338,6 +347,74 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 	SPI_freeplan(prepared);
 	SPI_finish();
 	PG_RETURN_BOOL(valid);
+}
+
+PG_FUNCTION_INFO_V1(pg_textsearch_test_query_truncate);
+
+/*
+ * Give a bm25query truncated to `size` bytes to its output function or,
+ * with a third argument, to that function together with the intact value.
+ * The copy ends where a PROT_NONE page begins, so a read past the datum
+ * faults instead of silently seeing neighbouring memory.  Keeping int32
+ * alignment leaves at most three readable slack bytes.
+ */
+Datum
+pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
+{
+	Oid				type = get_fn_expr_argtype(fcinfo->flinfo, 0);
+	int32			size = PG_GETARG_INT32(1);
+	Size			page = (Size)sysconf(_SC_PAGESIZE);
+	struct varlena *query;
+	char		   *map;
+	struct varlena *copy;
+	const char	   *out = NULL;
+	Oid				output;
+	bool			is_varlena;
+
+	if (type != TypenameGetTypid("bm25query"))
+		elog(ERROR, "expected a bm25query argument");
+	query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	if (size < VARHDRSZ || size >= (int32)VARSIZE(query) ||
+		TYPEALIGN(sizeof(int32), size) > page)
+		elog(ERROR, "invalid test query truncation size");
+	map =
+			mmap(NULL,
+				 2 * page,
+				 PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS,
+				 -1,
+				 0);
+	if (map == MAP_FAILED)
+		elog(ERROR, "could not map test pages: %m");
+	if (mprotect(map + page, page, PROT_NONE) != 0)
+	{
+		munmap(map, 2 * page);
+		elog(ERROR, "could not protect test guard page: %m");
+	}
+	copy = (struct varlena *)(map + page - TYPEALIGN(sizeof(int32), size));
+	memcpy(copy, query, size);
+	SET_VARSIZE(copy, size);
+	PG_TRY();
+	{
+		if (PG_NARGS() > 2)
+			out = DatumGetBool(OidFunctionCall2(
+						  PG_GETARG_OID(2),
+						  PointerGetDatum(copy),
+						  PointerGetDatum(query)))
+						? "true"
+						: "false";
+		else
+		{
+			getTypeOutputInfo(type, &output, &is_varlena);
+			out = OidOutputFunctionCall(output, PointerGetDatum(copy));
+		}
+	}
+	PG_FINALLY();
+	{
+		munmap(map, 2 * page);
+	}
+	PG_END_TRY();
+	PG_RETURN_TEXT_P(cstring_to_text(out));
 }
 
 Datum

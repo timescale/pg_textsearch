@@ -72,13 +72,14 @@ update the index’s header without rebuilding its contents.
 versions each listed reader accepts. A Yes does not establish complete
 query results; the version notes explain the rebuild cases.
 
-| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.x | v1.7.x |
-|----------|---------------------|--------|-----------------|-----------------|--------|
+| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.x | v1.7.0-dev |
+|----------|---------------------|--------|-----------------|-----------------|------------|
 | <=5 | v0.5.0 or earlier | No | No | No | No |
 | 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes | Yes |
 | 7 | v1.3.0 | Yes | Yes | Yes | Yes |
 | 8 | v1.3.1–v1.4.0 | No | Yes | Yes | Yes |
-| 9 | v1.5.0–v1.7.x | No | No | Yes | Yes |
+| 9 | v1.5.0–v1.6.x | No | No | Yes | Yes |
+| 10 | v1.7.0-dev | No | No | No | Yes |
 
 The build column refers to the binary used for the last full build or
 rebuild. The header may have advanced since then. Extend this table as
@@ -163,11 +164,40 @@ the partition-aware scoring functions for `text` and `text[]`.
 No additional index-format changes from v1.6.0. Upgrading from v1.6.0 does
 not require rebuilding indexes.
 
+### v1.7.0 (in development)
+
+On the same cluster, v1.7.0 can read and maintain indexes with header
+versions 6 through 9. The format change alone doesn't require REINDEX.
+To [search multiple fields](README.md#multi-field-ranking), update the
+extension in each database and create a new index.
+
+Upgrade all replicas before allowing writes or index maintenance. Even
+before `ALTER EXTENSION`, the new library can write version 10 headers
+and V6 segments that older servers can't read.
+
+Older segments could store an incorrect count if a term appeared more than
+65,535 times in one field. New builds and writes cap that count at the
+[limit](README.md#token-and-document-limits). Rebuild affected indexes.
+
+In `ORDER BY`, use the index's first field to the left of `<@>`. Queries
+on unrelated columns now fail. If several indexes start with that field,
+pass the index name literally: a generic plan can pick an index with a
+different predicate or scoring settings and fail. After changing `k1`, `b`
+or `text_config`, rebuild the parent and child or chunk indexes with
+matching settings.
+
+`bm25query` still reads the old text format. Update clients that parse
+its [new output](ARCHITECTURE.md#bm25query-text-format) and upgrade logical
+subscribers before sending them these values. Restore indexes before
+loading stored queries that name them. For a custom dump, use `pg_restore -l`
+to list entries, move the relevant `TABLE DATA` entries after `INDEX` and
+pass the edited list to `pg_restore -L`.
+
 ### v1.7.0: text search configuration OIDs after `pg_upgrade`
 
-Indexes built with v1.7.0 or later retain the schema-qualified name of their
-text search configuration. After `pg_upgrade`, they resolve that name instead
-of trusting a built-in configuration OID that PostgreSQL may have reassigned.
+Indexes built with v1.7.0 or later retain the schema-qualified name of each
+field's text search configuration. After `pg_upgrade`, they resolve that name
+instead of trusting a built-in OID that PostgreSQL may have reassigned.
 These indexes do not need REINDEX solely because PostgreSQL was upgraded.
 
 Indexes built before v1.7.0 must be REINDEXed after `pg_upgrade` and before
@@ -198,9 +228,9 @@ cluster: built-in configurations are resolved by their saved name, not their
 OID. Update the index's `text_config` reloption to the new qualified name and
 REINDEX it after the rename.
 
-The metapage version does not change. Primary and standby binaries can be
-upgraded in either order, and rolling back to v1.6.x or older on the same
-cluster is safe. Rolling back after `pg_upgrade` is not supported.
+Upgrading an older header to version 10 doesn't recover a missing name.
+To change a field's own `text_config`, recreate the index. Changing the
+index default has no effect on fields that override it.
 
 REINDEX to avoid the remaining identity edge cases: recreating a configuration
 under the same name rebinds a named index; changing or resetting

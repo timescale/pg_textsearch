@@ -8,6 +8,7 @@ Modern ranked text search for Postgres.
 
 - Simple syntax: `ORDER BY content <@> 'search terms'`
 - BM25 ranking with configurable `k1` and `b`
+- Search multiple fields with different weights
 - PostgreSQL text search configurations
 - Expression, partial, and partitioned indexes
 - Fast top-k queries with Block-Max WAND
@@ -118,6 +119,43 @@ Supported operations:
 - `text <@> 'query'` - Score text against a query (index auto-detected)
 - `text <@> bm25query` - Score text with explicit index specification
 
+### Multi-Field Ranking
+
+On an `articles` table with `title` and `body` text columns, give title
+matches twice the weight of body matches:
+
+```sql
+CREATE INDEX articles_bm25 ON articles USING bm25 (
+    title,
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english');
+
+SELECT title, title <@> bm25_query('articles_bm25',
+    bm25_field(1, 'running', 2.0),
+    bm25_field(2, 'running')
+) AS score
+FROM articles
+ORDER BY score
+LIMIT 10;
+```
+
+`bm25_field()` numbers fields from 1 in `CREATE INDEX` order. Here `title`
+uses the index default (`english`), so `running` also matches `run`.
+`body` uses `simple`, which keeps the two words distinct.
+
+A match in either field counts. `<@>` returns the negative sum of the
+weighted BM25 scores. Weights default to 1 and must be finite and
+nonnegative. A weight of 0 still includes matches.
+
+Put the first indexed field (`title`) to the left of `<@>`, even when
+searching only `body`. A plain search string searches just the first field.
+
+Two or more `bm25_field()` clauses require an ordered BM25 index scan,
+even if they search the same field. If the query fails on a small table,
+[check the plan](#verifying-index-usage) for an `Index Scan` with `Order By`.
+Standalone scoring supports one clause. See
+[how scores are calculated](ARCHITECTURE.md#ranking-and-standalone-scoring).
+
 ### Boolean Filtering
 
 Use PostgreSQL's `@@` operator and `tsquery` syntax to filter through a BM25
@@ -154,11 +192,13 @@ ORDER BY content <@> 'postgres search'
 LIMIT 10;
 ```
 
-The ordered fast path requires constant queries whose Boolean predicate
-guarantees that every match contains a ranking term. Other forms, including
-generic plans with unknown query terms, use PostgreSQL filtering and sorting
-so that zero-score matches are retained. Phrase, prefix, and weight
-restrictions may require heap rechecks.
+The combined scan requires constant queries. For a search string or
+`to_bm25query()`, the filter must guarantee a match on a ranking term.
+Otherwise PostgreSQL can filter and sort the rows itself.
+
+With `bm25_query()`, the scan can apply one `@@` filter on one field.
+Use exact terms and require at least one positive match. Rows that pass
+the filter without matching a ranking term score zero.
 
 ### Verifying Index Usage
 
@@ -589,15 +629,26 @@ Parent index names use the scored row's leaf partition, including for
 standalone scoring. Score rows where the partitioned table is scanned, before
 grouping or set operations; otherwise, name a leaf index explicitly.
 
+PostgreSQL can reuse a partition index without checking `k1`, `b` or each
+field's `text_config`. Recreate mismatched indexes before creating the
+parent index or attaching a partition or index. If you use
+`CREATE INDEX ... ON ONLY`, attach every partition's index before querying
+the parent.
+
 ### Token and Document Limits
 
 PostgreSQL ignores lexemes longer than 2047 bytes. This mainly affects base64
 data, long URLs, and concatenated identifiers.
 
-pg_textsearch splits raw inputs larger than 256KB at whitespace or
+pg_textsearch splits raw inputs larger than 256 KiB at whitespace or
 multibyte-character boundaries before tokenization, then merges the term
-frequencies. Text arrays are flattened with spaces before this processing and
-do not preserve element boundaries.
+frequencies. PostgreSQL applies its `tsvector` position limits per chunk,
+so a single `to_tsvector()` call can give different counts and scores.
+Text arrays are flattened with spaces before this processing and do not
+preserve element boundaries.
+
+If a term occurs more than 65,535 times across all chunks of one field in a
+document, its count is capped at 65,535.
 
 ### PL/pgSQL and Stored Procedures
 

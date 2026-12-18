@@ -44,6 +44,34 @@ SELECT id FROM (
 ) s ORDER BY id;
 DROP TABLE remap_named;
 
+-- Both saved OIDs now point at the wrong analyzer. Resolve each key
+-- independently for ranked, standalone, Boolean and newly inserted terms.
+CREATE TEMP TABLE remap_fields (id int, title text, body text);
+INSERT INTO remap_fields VALUES (1, 'running', 'autre'),
+                                (2, 'chevaux', 'chevaux');
+CREATE INDEX remap_fields_idx ON remap_fields USING bm25(
+    title, body text_bm25_ops (text_config = 'pg_catalog.french'))
+    WITH (text_config = 'english');
+SELECT pg_textsearch_test_set_text_config('remap_fields_idx', 'basque', false);
+SELECT id FROM remap_fields ORDER BY title <@> bm25_query(
+    'remap_fields_idx', bm25_field(1, 'run')) LIMIT 1;
+SELECT id FROM remap_fields ORDER BY title <@> bm25_query(
+    'remap_fields_idx', bm25_field(2, 'cheval')) LIMIT 1;
+SELECT title <@> bm25_query(
+    'remap_fields_idx', bm25_field(2, 'cheval')) < 0 AS standalone_french
+FROM remap_fields WHERE id = 2;
+INSERT INTO remap_fields VALUES (3, 'other', 'chevaux');
+SET default_text_search_config = 'pg_catalog.french';
+SELECT pg_temp.plan_uses_index(
+    $$SELECT id FROM remap_fields WHERE body @@ 'cheval'::tsquery$$,
+    'remap_fields_idx') AS french_index;
+SELECT id FROM remap_fields WHERE body @@ 'cheval'::tsquery ORDER BY id;
+SET default_text_search_config = 'pg_catalog.english';
+SELECT pg_temp.plan_uses_index(
+    $$SELECT id FROM remap_fields WHERE body @@ 'cheval'::tsquery$$,
+    'remap_fields_idx') AS english_index;
+DROP TABLE remap_fields;
+
 -- A legacy built-in OID is accepted only when its reloption still matches.
 CREATE TEMP TABLE remap_legacy_match (id serial PRIMARY KEY, content text);
 CREATE INDEX remap_legacy_match_idx ON remap_legacy_match USING bm25(content)

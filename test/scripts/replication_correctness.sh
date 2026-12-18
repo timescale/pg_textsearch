@@ -35,7 +35,9 @@ STANDBY_DIR="${SCRIPT_DIR}/../tmp_repl_corr_standby"
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 # -------------------------------------------------------------------
 # Test A1: Long-lived read after primary spill.

@@ -176,6 +176,8 @@ make format-single FILE=path/to/file.c  # format specific file
 
 - `text <@> bm25query` - primary operator, works in index scans and standalone
 - `text <@> text` - implicit form, planner rewrites to `text <@> bm25query`
+- `bm25_query(index, bm25_field(pos, text [, weight]), ...)` - weighted
+  multi-field ranked query; see [Multi-Field Indexes](#multi-field-indexes)
 - Returns negative BM25 scores for Postgres ASC ordering
 - bm25query with index name required for WHERE clause queries
 
@@ -236,7 +238,28 @@ segment's `total_docs`, `total_tokens`, and per-term `doc_freq` are
 not updated. This means BM25 IDF calculations use slightly stale
 corpus statistics until the next segment merge/compaction, which
 corrects them. For small numbers of deletes this is negligible; mass
-deletion can affect ranking quality until the next merge.
+deletion can affect ranking quality until the next merge. Per-field
+statistics on a multi-field index are stale in exactly the same way.
+
+Lazy VACUUM also assigns no transaction ID, so PostgreSQL commits it
+asynchronously and does not flush the WAL its index cleanup wrote. A
+crash immediately afterwards can rewind the index to its pre-VACUUM
+shape. That is safe — dead entries are filtered at the heap and a
+later VACUUM repeats the work — but a test must not assume VACUUM's
+index maintenance is durable without a following synchronous commit.
+
+## Multi-Field Indexes
+
+`bm25_field()` counts from 1 in index order. Storage counts from 0.
+Use the first field to the left of `<@>` in `ORDER BY`. Multiple clauses
+require an ordered index scan. Use `ORDER BY score` to return its score,
+as in the [README example](README.md#multi-field-ranking).
+
+See [Multi-Field Indexes](ARCHITECTURE.md#multi-field-indexes) and
+`test/sql/multi_field_ranking.sql` for the difference between ranking
+a row and scoring supplied text. `bm25_get_current_score()` is for the
+planner only. The exact `bm25_test_*` scorers are revoked from `PUBLIC`;
+use them only as a correctness oracle in tests.
 
 ## Benchmarking
 

@@ -41,6 +41,7 @@
 #include <storage/itemptr.h>
 
 #include "constants.h"
+#include "index/fields.h"
 
 /* Flags occupying the `flags` field of TpMemtablePageHeader. */
 #define TP_MEMTABLE_PAGE_FLAG_DEAD              \
@@ -64,6 +65,38 @@
  * head page's next_block points to the first continuation.
  */
 #define TP_MEMTABLE_RECORD_FLAG_FRAGMENT 0x0001
+#define TP_MEMTABLE_RECORD_FLAG_FIELDS	 0x0002
+
+#define TP_MEMTABLE_FIELDS_VERSION 1
+
+typedef struct TpMemtableFieldsHeader
+{
+	uint16 version;
+	uint16 field_count;
+} TpMemtableFieldsHeader;
+
+typedef struct TpMemtableFieldHeader
+{
+	TpFieldId field_id;
+	uint16	  _padding;
+	uint32	  token_count;
+	uint32	  vector_len;
+} TpMemtableFieldHeader;
+
+typedef struct TpMemtableFieldView
+{
+	TpFieldId	field_id;
+	uint32		token_count;
+	const char *vector_bytes;
+	uint32		vector_len;
+} TpMemtableFieldView;
+
+typedef struct TpMemtableDocument
+{
+	ItemPointerData		 ctid;
+	uint16				 field_count;
+	TpMemtableFieldView *fields;
+} TpMemtableDocument;
 
 /*
  * Tapir memtable page header.
@@ -167,6 +200,7 @@ extern bool tp_memtable_page_can_fit(Page page, uint32 vector_len);
 extern TpMemtableRecord *tp_memtable_page_append(
 		Page		page,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *vector_bytes,
 		uint32		vector_len);
@@ -226,6 +260,7 @@ extern uint32 tp_memtable_fragment_inline_capacity_max(void);
 extern TpMemtableRecord *tp_memtable_page_append_fragment_head(
 		Page		page,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *prefix,
 		uint32		prefix_len,

@@ -22,6 +22,7 @@
 #include "index/state.h"
 #include "memtable/posting.h"
 #include "memtable/stringtable.h"
+#include "types/vector.h"
 
 /*
  * Get string length from key.
@@ -58,7 +59,7 @@ tp_string_hash_function(const void *key, size_t keysize, void *arg)
 	/* Hash the string content using explicit length (no strlen needed) */
 	hash_result = (dshash_hash)hash_bytes((const unsigned char *)str, len);
 
-	return hash_result;
+	return hash_combine(hash_result, (uint32)string_key->field_id);
 }
 
 const char *
@@ -91,7 +92,9 @@ tp_string_compare_function(
 	Assert(keysize == sizeof(TpStringKey));
 	(void)keysize;
 
-	/* Compare by length first for efficiency */
+	/* Compare by field, then length, then contents */
+	if (key_a->field_id != key_b->field_id)
+		return key_a->field_id < key_b->field_id ? -1 : 1;
 	if (len_a != len_b)
 		return (len_a < len_b) ? -1 : 1;
 
@@ -190,7 +193,11 @@ tp_alloc_string_dsa(dsa_area *area, const char *str, size_t len)
  */
 TpStringHashEntry *
 tp_string_table_lookup(
-		dsa_area *area, dshash_table *ht, const char *str, size_t len)
+		dsa_area	 *area,
+		dshash_table *ht,
+		TpFieldId	  field_id,
+		const char	 *str,
+		size_t		  len)
 {
 	TpStringKey		   lookup_key;
 	TpStringHashEntry *entry;
@@ -204,6 +211,8 @@ tp_string_table_lookup(
 		return NULL;
 
 	/* Build lookup key with explicit length (no null termination required) */
+	lookup_key.field_id		= field_id;
+	lookup_key._padding		= 0;
 	lookup_key.term.str		= str;
 	lookup_key.posting_list = InvalidDsaPointer;
 	lookup_key.len			= len;
@@ -310,7 +319,8 @@ tp_ensure_string_table_initialized(TpLocalIndexState *local_state)
  * (via tp_ensure_string_table_initialized under LW_EXCLUSIVE).
  */
 static TpPostingList *
-tp_get_or_create_posting_list(TpLocalIndexState *local_state, const char *term)
+tp_get_or_create_posting_list(
+		TpLocalIndexState *local_state, TpFieldId field_id, const char *term)
 {
 	TpMemtable		  *memtable;
 	dshash_table	  *string_table;
@@ -351,6 +361,8 @@ tp_get_or_create_posting_list(TpLocalIndexState *local_state, const char *term)
 	}
 
 	/* Build lookup key */
+	lookup_key.field_id		= field_id;
+	lookup_key._padding		= 0;
 	lookup_key.term.str		= term;
 	lookup_key.posting_list = InvalidDsaPointer;
 	lookup_key.len			= term_len;
@@ -365,6 +377,8 @@ tp_get_or_create_posting_list(TpLocalIndexState *local_state, const char *term)
 				tp_alloc_string_dsa(local_state->dsa, term, term_len);
 		memtable->pending_posting_dp = tp_alloc_posting_list(local_state->dsa);
 
+		stored_key.field_id		= field_id;
+		stored_key._padding		= 0;
 		stored_key.term.dp		= memtable->pending_term_dp;
 		stored_key.posting_list = memtable->pending_posting_dp;
 		stored_key.len			= term_len;
@@ -411,28 +425,58 @@ tp_get_or_create_posting_list(TpLocalIndexState *local_state, const char *term)
  */
 void
 tp_cache_apply_document(
-		TpLocalIndexState *local_state,
-		ItemPointer		   ctid,
-		char			 **terms,
-		int32			  *frequencies,
-		int				   term_count,
-		int32			   doc_length)
+		TpLocalIndexState *local_state, const TpMemtableDocument *document)
 {
-	int i;
+	Assert(document != NULL);
+	Assert(document->field_count > 0);
 
-	if (!tp_store_document_length(local_state, ctid, doc_length))
+	if (!tp_store_document_length(
+				local_state,
+				(ItemPointer)&document->ctid,
+				0,
+				(int32)document->fields[0].token_count))
 		return;
 
-	for (i = 0; i < term_count; i++)
+	for (TpFieldId field_id = 1; field_id < document->field_count; field_id++)
 	{
-		TpPostingList *posting_list;
-		int32		   frequency = frequencies[i];
+		if (!tp_store_document_length(
+					local_state,
+					(ItemPointer)&document->ctid,
+					field_id,
+					(int32)document->fields[field_id].token_count))
+			elog(ERROR,
+				 "duplicate pg_textsearch cache document length for field %u",
+				 field_id);
+	}
 
-		/* Get or create posting list for this term */
-		posting_list = tp_get_or_create_posting_list(local_state, terms[i]);
+	for (TpFieldId field_id = 0; field_id < document->field_count; field_id++)
+	{
+		const TpMemtableFieldView *field = &document->fields[field_id];
+		TpVector				  *vec;
+		TpVectorEntry			  *entry;
 
-		/* Add document entry to posting list */
-		tp_add_document_to_posting_list(
-				local_state, posting_list, ctid, frequency);
+		if (field->vector_len == 0)
+			continue;
+
+		vec	  = (TpVector *)field->vector_bytes;
+		entry = get_tpvector_first_entry(vec);
+		for (int i = 0; i < vec->entry_count; i++)
+		{
+			TpVectorEntryView view;
+			TpPostingList	 *posting_list;
+			char			 *term;
+
+			entry = tpvector_entry_decode_advance(entry, &view);
+			term  = pnstrdup(view.lexeme, view.lexeme_len);
+
+			posting_list =
+					tp_get_or_create_posting_list(local_state, field_id, term);
+			tp_add_document_to_posting_list(
+					local_state,
+					posting_list,
+					(ItemPointer)&document->ctid,
+					(int32)view.frequency);
+			pfree(term);
+		}
 	}
 }
