@@ -1687,8 +1687,13 @@ score_segment_multi_term_bmw(
 					terms, term_count, pivot_len, pivot_doc_id, &active_count))
 			continue; /* Re-pivot with updated positions */
 
-		/* A required term may have sought beyond the proposed pivot. */
-		if (!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
+		/*
+		 * A required term may have sought beyond the proposed pivot.
+		 * Re-pivot before block-max pruning only in that case, so
+		 * ordinary disjunctions keep block-level skipping.
+		 */
+		if (required_count > 0 &&
+			!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
 			continue;
 
 		/*
@@ -1741,6 +1746,10 @@ score_segment_multi_term_bmw(
 
 		if (stats)
 			stats->blocks_scanned++;
+
+		/* Step 4: Verify all pivot terms are at pivot_doc_id */
+		if (!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
+			continue; /* Re-pivot with new positions */
 
 		/* Skip dead docs */
 		if (!tp_segment_is_alive(reader, pivot_doc_id))
