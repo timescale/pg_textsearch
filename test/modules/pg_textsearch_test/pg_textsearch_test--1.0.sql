@@ -12,6 +12,12 @@ RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_set_tombstone_link'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_set_text_config(
+    idx regclass, cfg regconfig, legacy boolean)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_set_text_config'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_attach_panic(point text DEFAULT NULL)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_panic'
