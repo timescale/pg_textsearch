@@ -934,7 +934,7 @@ bm25_test_chain_source(PG_FUNCTION_ARGS)
 	text			  *case_text = PG_GETARG_TEXT_PP(1);
 	char			  *idx_name	 = text_to_cstring(idx_text);
 	char			  *case_name = text_to_cstring(case_text);
-	Oid				   oid		 = tp_resolve_index_name_shared(idx_name);
+	Oid				   oid		 = tp_resolve_physical_index_name(idx_name);
 	Relation		   rel		 = NULL;
 	TpDataSource	  *src		 = NULL;
 	TpLocalIndexState *state;

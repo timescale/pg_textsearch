@@ -819,25 +819,6 @@ tp_truncate_dead_pages(Relation index)
 }
 
 /*
- * Reject relations whose storage is not a BM25 metapage before opening
- * index state: other access methods would surface as metapage corruption,
- * and partitioned parents have no storage at all.
- */
-static void
-tp_require_physical_bm25_index(Oid index_oid, const char *index_name)
-{
-	if (!tp_is_bm25_index(index_oid))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a bm25 index", index_name)));
-	if (get_rel_relkind(index_oid) == RELKIND_PARTITIONED_INDEX)
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is a partitioned bm25 index", index_name),
-				 errhint("Use a physical partition index instead.")));
-}
-
-/*
  * tp_spill_memtable - Force memtable flush to disk segment
  *
  * This function allows manual triggering of segment writes.
