@@ -25,6 +25,7 @@
 #include "access/boolean.h"
 #include "constants.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "planner/cost.h"
 #include "planner/hooks.h"
 
@@ -147,6 +148,112 @@ tp_query_has_ranked_sort(PlannerInfo *root, IndexPath *path)
 	return false;
 }
 
+static bool
+tp_query_has_multiple_ranked_sort_keys(PlannerInfo *root, IndexPath *path)
+{
+	ListCell *lc;
+	int		  ranked_keys = 0;
+
+	if (root == NULL || root->parse == NULL || path->indexinfo == NULL)
+		return false;
+
+	foreach (lc, root->parse->sortClause)
+	{
+		SortGroupClause *clause = lfirst_node(SortGroupClause, lc);
+		Node *expr = get_sortgroupclause_expr(clause, root->parse->targetList);
+
+		if (tp_has_ranking_operator(expr, path->indexinfo) &&
+			++ranked_keys > 1)
+			return true;
+	}
+
+	return false;
+}
+
+static bool
+tp_has_runtime_ranking_query(Node *node, void *context)
+{
+	IndexOptInfo *index = context;
+
+	if (node == NULL || IsA(node, Query))
+		return false;
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr *expr = castNode(OpExpr, node);
+
+		for (int i = 0; i < index->nkeycolumns; i++)
+		{
+			if (OidIsValid(get_op_opfamily_sortfamily(
+						expr->opno, index->opfamily[i])))
+			{
+				Node *query = list_length(expr->args) == 2
+									? lsecond(expr->args)
+									: NULL;
+
+				if (query == NULL)
+					return true;
+
+				if (!IsA(query, Const))
+					query = eval_const_expressions(NULL, query);
+				while (query != NULL && IsA(query, RelabelType))
+					query = (Node *)castNode(RelabelType, query)->arg;
+
+				return query == NULL || !IsA(query, Const);
+			}
+		}
+	}
+
+	return expression_tree_walker(node, tp_has_runtime_ranking_query, context);
+}
+
+static bool
+tp_query_has_runtime_ranked_sort(PlannerInfo *root, IndexPath *path)
+{
+	ListCell *lc;
+
+	if (root == NULL || root->parse == NULL || path->indexinfo == NULL)
+		return false;
+
+	foreach (lc, root->parse->sortClause)
+	{
+		SortGroupClause *clause = lfirst_node(SortGroupClause, lc);
+		Node *expr = get_sortgroupclause_expr(clause, root->parse->targetList);
+
+		if (tp_has_runtime_ranking_query(expr, path->indexinfo))
+			return true;
+	}
+
+	return false;
+}
+
+static bool
+tp_has_alternative_ranking_index(IndexPath *path)
+{
+	IndexOptInfo *index = path->indexinfo;
+	ListCell	 *lc;
+
+	if (index == NULL || index->rel == NULL)
+		return false;
+
+	foreach (lc, index->rel->indexlist)
+	{
+		IndexOptInfo *candidate = lfirst_node(IndexOptInfo, lc);
+
+		if (candidate == index || candidate->relam != index->relam ||
+			!candidate->amcanorderbyop ||
+			candidate->nkeycolumns != index->nkeycolumns ||
+			candidate->indexkeys[0] != index->indexkeys[0] ||
+			!equal(candidate->indexprs, index->indexprs) ||
+			(candidate->indpred != NIL && !candidate->predOK))
+			continue;
+
+		return true;
+	}
+
+	return false;
+}
+
 static void
 tp_disable_index_path(
 		IndexPath	*path,
@@ -193,6 +300,10 @@ tp_costestimate(
 	if ((!has_orderby && !has_boolean) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
+		(has_orderby && list_length(path->indexorderbys) != 1) ||
+		(has_orderby && tp_query_has_multiple_ranked_sort_keys(root, path)) ||
+		(has_orderby && tp_query_has_runtime_ranked_sort(root, path) &&
+		 tp_has_alternative_ranking_index(path)) ||
 		(has_orderby && tp_indexpath_requires_other_index(path)))
 	{
 		tp_disable_index_path(
@@ -297,19 +408,25 @@ tp_costestimate(
 		if (index_rel)
 		{
 			metap = tp_get_metapage(index_rel);
-			if (has_boolean &&
-				metap->text_config_oid != getTSCurrentConfig(true))
+			if (has_boolean)
 			{
-				pfree(metap);
-				index_close(index_rel, AccessShareLock);
-				tp_disable_index_path(
-						path,
-						indexStartupCost,
-						indexTotalCost,
-						indexSelectivity,
-						indexCorrelation,
-						indexPages);
-				return;
+				Oid config_oid =
+						tp_resolve_index_text_config(index_rel, metap, true);
+
+				if (!OidIsValid(config_oid) ||
+					config_oid != getTSCurrentConfig(true))
+				{
+					pfree(metap);
+					index_close(index_rel, AccessShareLock);
+					tp_disable_index_path(
+							path,
+							indexStartupCost,
+							indexTotalCost,
+							indexSelectivity,
+							indexCorrelation,
+							indexPages);
+					return;
+				}
 			}
 
 			if (metap && metap->total_docs > 0)

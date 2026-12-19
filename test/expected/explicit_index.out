@@ -309,7 +309,7 @@ EXECUTE explicit_partition('request', 'multi_part_english');
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
-                     Sort Key: (bm25_get_current_score())
+                     Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
                            Order By: (content <@> 'multi_part_english:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2
@@ -330,7 +330,7 @@ EXECUTE explicit_partition('request', 'multi_part_simple');
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
-                     Sort Key: (bm25_get_current_score())
+                     Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx1 on multi_index_part_a multi_index_part_1
                            Order By: (content <@> 'multi_part_simple:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx1 on multi_index_part_b multi_index_part_2
@@ -379,7 +379,7 @@ EXECUTE explicit_partition('request', 'multi_part_english');
    ->  Subquery Scan on matches
          ->  Limit
                ->  Merge Append
-                     Sort Key: (bm25_get_current_score())
+                     Sort Key: (bm25_get_current_score((4)::internal))
                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
                            Order By: (content <@> 'multi_part_english:request'::bm25query)
                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2

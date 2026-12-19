@@ -323,6 +323,8 @@ extern void tp_segment_prefix_iterator_init(
 		TpSegmentReader			*reader,
 		const char				*prefix,
 		int						 prefix_length);
+extern uint64 tp_segment_prefix_estimate(
+		TpSegmentReader *reader, const char *prefix, int prefix_length);
 extern bool tp_segment_prefix_iterator_next(
 		TpSegmentPrefixIterator *iter, TpSegmentPosting **posting);
 extern void tp_segment_prefix_iterator_free(TpSegmentPrefixIterator *iter);

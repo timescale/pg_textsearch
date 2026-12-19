@@ -226,6 +226,30 @@ tp_segment_prefix_lower_bound(TpSegmentReader *reader, const char *prefix)
 	return left;
 }
 
+static uint32
+tp_segment_prefix_upper_bound(
+		TpSegmentReader *reader, const char *prefix, int prefix_length)
+{
+	uint32 left	 = 0;
+	uint32 right = reader->header->num_terms;
+
+	while (left < right)
+	{
+		uint32 mid	= left + (right - left) / 2;
+		char  *term = tp_segment_read_term_at_index(
+				 reader, reader->header, NULL, mid);
+		int cmp = strncmp(term, prefix, prefix_length);
+
+		pfree(term);
+		if (cmp <= 0)
+			left = mid + 1;
+		else
+			right = mid;
+	}
+
+	return left;
+}
+
 void
 tp_segment_prefix_iterator_init(
 		TpSegmentPrefixIterator *iter,
@@ -241,6 +265,48 @@ tp_segment_prefix_iterator_init(
 	iter->prefix		= pnstrdup(prefix, prefix_length);
 	iter->prefix_length = prefix_length;
 	iter->next_term		= tp_segment_prefix_lower_bound(reader, iter->prefix);
+}
+
+uint64
+tp_segment_prefix_estimate(
+		TpSegmentReader *reader, const char *prefix, int prefix_length)
+{
+	uint64 sampled_doc_freq = 0;
+	char  *prefix_string;
+	uint32 first;
+	uint32 term_count;
+	uint32 sample_count;
+	uint64 average_doc_freq;
+
+	if (!reader || !reader->header || prefix_length <= 0)
+		return 0;
+
+	prefix_string = pnstrdup(prefix, prefix_length);
+	first		  = tp_segment_prefix_lower_bound(reader, prefix_string);
+	term_count	  = tp_segment_prefix_upper_bound(
+							reader, prefix_string, prefix_length) -
+				 first;
+	pfree(prefix_string);
+	if (term_count == 0)
+		return 0;
+
+	/* Keep broad-prefix planning estimates bounded by sampling lexemes. */
+	sample_count = Min(term_count, 16);
+	for (uint32 i = 0; i < sample_count; i++)
+	{
+		TpDictEntry dict_entry;
+		uint32		term_offset = sample_count == 1 ? term_count / 2
+													: (uint64)i * (term_count - 1) /
+														  (sample_count - 1);
+
+		tp_segment_read_dict_entry(
+				reader, reader->header, first + term_offset, &dict_entry);
+		sampled_doc_freq += dict_entry.doc_freq;
+	}
+
+	average_doc_freq = (sampled_doc_freq + sample_count - 1) / sample_count;
+	return Min(
+			(uint64)reader->header->num_docs, average_doc_freq * term_count);
 }
 
 bool

@@ -36,6 +36,7 @@ typedef struct TpScoringStatement
 static ExecutorRun_hook_type	previous_run;
 static ExecutorFinish_hook_type previous_finish;
 static MemoryContext			current_query_context;
+static QueryDesc			   *current_query;
 static TpScoringStatement	   *statements;
 static uint64					next_serial;
 
@@ -65,8 +66,10 @@ tp_scoring_executor_run(
 )
 {
 	MemoryContext previous_context = current_query_context;
+	QueryDesc	 *previous_query   = current_query;
 
 	current_query_context = query->estate->es_query_cxt;
+	current_query		  = query;
 	PG_TRY();
 	{
 		if (previous_run)
@@ -93,6 +96,7 @@ tp_scoring_executor_run(
 	PG_FINALLY();
 	{
 		current_query_context = previous_context;
+		current_query		  = previous_query;
 	}
 	PG_END_TRY();
 }
@@ -101,8 +105,10 @@ static void
 tp_scoring_executor_finish(QueryDesc *query)
 {
 	MemoryContext previous_context = current_query_context;
+	QueryDesc	 *previous_query   = current_query;
 
 	current_query_context = query->estate->es_query_cxt;
+	current_query		  = query;
 	PG_TRY();
 	{
 		if (previous_finish)
@@ -113,8 +119,15 @@ tp_scoring_executor_finish(QueryDesc *query)
 	PG_FINALLY();
 	{
 		current_query_context = previous_context;
+		current_query		  = previous_query;
 	}
 	PG_END_TRY();
+}
+
+struct PlanState *
+tp_scoring_planstate(void)
+{
+	return current_query != NULL ? current_query->planstate : NULL;
 }
 
 void

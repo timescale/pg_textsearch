@@ -393,7 +393,7 @@ LIMIT 5;
  Limit
    ->  Result
          ->  Merge Append
-               Sort Key: (bm25_get_current_score())
+               Sort Key: (bm25_get_current_score((3)::internal))
                ->  Index Scan using partition_small_content_idx on partition_small partitioned_scoring_1
                      Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
                ->  Index Scan using partition_large_content_idx on partition_large partitioned_scoring_2

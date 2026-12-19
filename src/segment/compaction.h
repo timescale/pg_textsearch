@@ -18,12 +18,6 @@ typedef enum TpCompactionAllocationPhase
 	TP_COMPACTION_ALLOCATION_TOMBSTONE
 } TpCompactionAllocationPhase;
 
-typedef enum TpSegmentReplacementReclaimMode
-{
-	TP_SEGMENT_REPLACEMENT_RECLAIM_CURRENT_XID,
-	TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID
-} TpSegmentReplacementReclaimMode;
-
 extern void
 tp_compaction_allocation_injection_point(TpCompactionAllocationPhase phase);
 
@@ -62,20 +56,19 @@ tp_compact_empty_step(struct TpLocalIndexState *index_state, Relation index);
 /*
  * Publish one already-built replacement for one published source segment.
  * The caller holds maintenance and passes ownership of replacement_root.
- * Serial VACUUM uses its current transaction ID; parallel VACUUM attaches a
- * provisional tombstone batch, then samples and WAL-restamps it after the
- * publication record is inserted.
+ * VACUUM's transaction ID is invisible to concurrent snapshots, so the
+ * displaced source is attached with a provisional tombstone batch, then
+ * sampled and WAL-restamped after the publication record is inserted.
  */
 extern void tp_publish_prepared_segment_replacement(
-		struct TpLocalIndexState	   *index_state,
-		Relation						index,
-		uint32							level,
-		BlockNumber						source_root,
-		BlockNumber						replacement_root,
-		uint64							removed_docs,
-		uint64							removed_tokens,
-		uint64							added_tokens,
-		TpSegmentReplacementReclaimMode reclaim_mode);
+		struct TpLocalIndexState *index_state,
+		Relation				  index,
+		uint32					  level,
+		BlockNumber				  source_root,
+		BlockNumber				  replacement_root,
+		uint64					  removed_docs,
+		uint64					  removed_tokens,
+		uint64					  added_tokens);
 
 extern void
 tp_force_compact(struct TpLocalIndexState *index_state, Relation index);

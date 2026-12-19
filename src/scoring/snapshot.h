@@ -18,7 +18,8 @@ typedef struct TpScoringSnapshot
 	bool					recovery;
 } TpScoringSnapshot;
 
-extern void tp_scoring_snapshot_init(void);
+extern void				 tp_scoring_snapshot_init(void);
+extern struct PlanState *tp_scoring_planstate(void);
 /*
  * Optionally return a new snapshot's totals source for the caller to close.
  * Standalone callers tokenize without source locks and request only totals.

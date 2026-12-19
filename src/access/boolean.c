@@ -15,6 +15,7 @@
 
 #include "access/am.h"
 #include "access/boolean.h"
+#include "index/resolve.h"
 #include "memtable/chain_walker.h"
 #include "scoring/bmw.h"
 #include "segment/alive_bitset.h"
@@ -161,13 +162,14 @@ static void
 tp_boolean_check_config(Relation index, TpIndexMetaPage metap)
 {
 	Oid current_config = getTSCurrentConfig(true);
+	Oid index_config   = tp_resolve_index_text_config(index, metap, false);
 
-	if (metap->text_config_oid != current_config)
+	if (index_config != current_config)
 	{
 		char *current_config_name = DatumGetCString(DirectFunctionCall1(
 				regconfigout, ObjectIdGetDatum(current_config)));
 		char *index_config_name	  = DatumGetCString(DirectFunctionCall1(
-				  regconfigout, ObjectIdGetDatum(metap->text_config_oid)));
+				  regconfigout, ObjectIdGetDatum(index_config)));
 
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -507,8 +509,9 @@ tp_boolean_create_prefix_stream(
 
 	if (unordered)
 	{
-		stream->kind	 = TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED;
-		stream->estimate = reader->header->num_docs;
+		stream->kind = TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED;
+		stream->estimate =
+				tp_segment_prefix_estimate(reader, prefix, prefix_length);
 		tp_segment_prefix_iterator_init(
 				&stream->state.unordered_prefix,
 				reader,
@@ -1074,6 +1077,25 @@ tp_boolean_ranked_filter_reset(void *arg)
 	}
 }
 
+typedef struct TpBooleanTermRequirement
+{
+	TpBooleanEvalState *query;
+	TpBooleanTerm	   *term;
+} TpBooleanTermRequirement;
+
+static TSTernaryValue
+tp_boolean_without_term(void *arg, QueryOperand *operand, ExecPhraseData *data)
+{
+	TpBooleanTermRequirement *requirement = arg;
+	const char				 *lexeme = GETOPERAND(requirement->query->query) +
+						 operand->distance;
+
+	if (!operand->prefix && operand->length == requirement->term->length &&
+		memcmp(lexeme, requirement->term->lexeme, operand->length) == 0)
+		return TS_NO;
+	return TS_MAYBE;
+}
+
 static int
 tp_boolean_compare_ranking_terms(const void *left, const void *right)
 {
@@ -1149,12 +1171,12 @@ tp_boolean_filter_create(
 	TpBooleanRankedFilter *filter;
 	TpBooleanRankingTerm  *sorted_terms;
 	const char			 **terms;
+	bool				  *required;
 	QueryItem			  *items = GETQUERY(query);
 
 	predicate		= palloc0(sizeof(*predicate));
 	filter			= palloc0(sizeof(*filter));
 	filter->context = CurrentMemoryContext;
-
 	/* Oversized runtime predicates retain all candidates for heap rechecks. */
 	if (tp_boolean_query_exact_operand_count(query) >
 		TP_BOOLEAN_MAX_EXACT_OPERANDS)
@@ -1178,10 +1200,25 @@ tp_boolean_filter_create(
 		  sizeof(TpBooleanRankingTerm),
 		  tp_boolean_compare_ranking_terms);
 
-	terms = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
+	terms	 = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
+	required = palloc(Max(filter->query.term_count, 1) * sizeof(bool));
 	for (int i = 0; i < filter->query.term_count; i++)
+	{
+		TpBooleanTermRequirement requirement = {
+				.query = &filter->query,
+				.term  = &filter->query.terms[i],
+		};
+
 		terms[i] = filter->query.terms[i].lexeme;
+		/* A false predicate under absence proves the term is required. */
+		required[i] = TS_execute_ternary(
+							  GETQUERY(query),
+							  &requirement,
+							  TS_EXEC_PHRASE_NO_POS,
+							  tp_boolean_without_term) == TS_NO;
+	}
 	predicate->terms			   = terms;
+	predicate->required			   = required;
 	predicate->term_count		   = filter->query.term_count;
 	predicate->include_zero_scores = !tp_boolean_implies_ranking_term(
 			GETQUERY(query),

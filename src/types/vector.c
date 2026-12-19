@@ -885,7 +885,7 @@ to_tpvector(PG_FUNCTION_ARGS)
 
 	metap = tp_get_metapage(index_rel);
 
-	text_config_oid = metap->text_config_oid;
+	text_config_oid = tp_resolve_index_text_config(index_rel, metap, false);
 	if (!OidIsValid(text_config_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),

@@ -262,18 +262,20 @@ PG_FUNCTION_INFO_V1(bm25_get_current_score);
 /*
  * bm25_get_current_score - stub function for ORDER BY optimization
  *
- * Returns the cached BM25 score from the most recent index scan tuple.
- * The planner replaces resjunk ORDER BY expressions with calls to this
- * function, avoiding expensive re-computation of scores already computed
- * by the index scan.
+ * The planner-injected call reads the identified scan's ORDER BY value.
+ * Direct SQL calls are rejected because the last scanned score may belong
+ * to a tuple filtered by heap visibility or row-level security.
  */
 Datum
 bm25_get_current_score(PG_FUNCTION_ARGS)
 {
-	bool   is_null;
-	float8 score = tp_get_cached_score(&is_null);
+	float8 score;
 
-	if (is_null)
+	if (PG_NARGS() != 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("bm25_get_current_score() is planner-only")));
+	if (!tp_get_scan_score(fcinfo, &score))
 		PG_RETURN_NULL();
 	PG_RETURN_FLOAT8(score);
 }
@@ -840,6 +842,7 @@ tp_standalone_prepare_cache(
 		QueryScoreCache	 **slot,
 		MemoryContext	   parent_context,
 		Oid				   index_oid,
+		Relation		   index_rel,
 		TpScoringSnapshot *snapshot,
 		TpIndexMetaPage	  *metap_out,
 		Oid				  *text_config_oid,
@@ -858,7 +861,7 @@ tp_standalone_prepare_cache(
 
 	metap			 = &snapshot->graph->metapage;
 	*metap_out		 = metap;
-	*text_config_oid = metap->text_config_oid;
+	*text_config_oid = tp_resolve_index_text_config(index_rel, metap, false);
 	*total_docs		 = snapshot->total_docs;
 	*avg_doc_len	 = snapshot->avg_doc_len;
 
@@ -1026,6 +1029,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				cache_slot,
 				fcinfo->flinfo->fn_mcxt,
 				index_oid,
+				index_rel,
 				scoring,
 				&metap,
 				&text_config_oid,

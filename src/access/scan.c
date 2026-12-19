@@ -12,6 +12,8 @@
 #include <access/table.h>
 #include <catalog/namespace.h>
 #include <fmgr.h>
+#include <nodes/execnodes.h>
+#include <nodes/nodeFuncs.h>
 #include <pgstat.h>
 #include <storage/bufmgr.h>
 #include <utils/builtins.h>
@@ -29,24 +31,56 @@
 #include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/scan.h"
+#include "scoring/snapshot.h"
 #include "types/query.h"
 #include "types/vector.h"
 
-/*
- * Backend-local cached score for ORDER BY optimization.
- *
- * When tp_gettuple returns a row, the BM25 score is cached here. The
- * bm25_get_current_score() stub function returns this value, avoiding
- * re-computation of scores in resjunk ORDER BY expressions.
- */
-static float8 tp_cached_score		  = 0.0;
-static bool	  tp_cached_score_is_null = false;
-
-float8
-tp_get_cached_score(bool *is_null)
+typedef struct TpScoreScanLookup
 {
-	*is_null = tp_cached_score_is_null;
-	return tp_cached_score;
+	int				plan_node_id;
+	IndexScanState *scan;
+} TpScoreScanLookup;
+
+static bool
+tp_find_score_scan(PlanState *state, void *arg)
+{
+	TpScoreScanLookup *lookup = arg;
+
+	if (state == NULL)
+		return false;
+	if (state->plan->plan_node_id == lookup->plan_node_id)
+	{
+		if (!IsA(state, IndexScanState))
+			elog(ERROR, "BM25 score source is not an index scan");
+		lookup->scan = (IndexScanState *)state;
+		return true;
+	}
+	return planstate_tree_walker(state, tp_find_score_scan, lookup);
+}
+
+bool
+tp_get_scan_score(FunctionCallInfo fcinfo, float8 *score)
+{
+	IndexScanState *state = fcinfo->flinfo->fn_extra;
+	IndexScanDesc	scan;
+
+	if (state == NULL)
+	{
+		TpScoreScanLookup lookup = {.plan_node_id = PG_GETARG_INT32(0)};
+
+		if (!tp_find_score_scan(tp_scoring_planstate(), &lookup))
+			elog(ERROR, "could not find BM25 score source");
+		state					 = lookup.scan;
+		fcinfo->flinfo->fn_extra = state;
+	}
+
+	scan = state->iss_ScanDesc;
+	if (scan == NULL || scan->numberOfOrderBys != 1)
+		elog(ERROR, "BM25 score source has no ordered tuple");
+	if (scan->xs_orderbynulls[0])
+		return false;
+	*score = DatumGetFloat8(scan->xs_orderbyvals[0]);
+	return true;
 }
 
 /*
@@ -690,10 +724,6 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 				 scan->xs_heaptid.ip_posid,
 				 bm25_score);
 		}
-
-		/* Cache score for stub function to retrieve */
-		tp_cached_score			= (float8)bm25_score;
-		tp_cached_score_is_null = so->orderby_is_null;
 	}
 
 	/* Move to next position */

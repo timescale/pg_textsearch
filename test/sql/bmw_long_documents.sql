@@ -43,7 +43,8 @@ SELECT count(*) = 4 AND
        bool_and(abs(internal_score - standalone_score) < 0.000001)
            AS scores_match
 FROM (
-    SELECT bm25_get_current_score() AS internal_score,
+    SELECT content <@> to_bm25query($1, 'bmw_long_documents_idx')
+               AS internal_score,
            (content <@> to_bm25query($1, 'bmw_long_documents_idx')) + 0
                AS standalone_score
     FROM bmw_long_documents

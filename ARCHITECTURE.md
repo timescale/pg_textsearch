@@ -362,6 +362,7 @@ Each runtime pass uses the same phase engine:
    every detached tombstone container with it while the batch remains
    unreachable and no runtime per-index lock is held. The in-progress
    transaction pins primary and standby horizons through publication.
+   VACUUM skips this step; see [Deferred Reclaim](#deferred-reclaim).
 5. **Prepare and validate.** Acquire the publication barrier in
    `ExclusiveLock`, then under `LW_SHARED` validate the selected runs and
    prepare any L0 prefix added by spills that completed before barrier
@@ -459,12 +460,12 @@ storage correctness when feedback is temporarily unavailable.
 Compaction constructs its tombstone containers as a detached chain whose tail
 initially points to `InvalidBlockNumber`. Publication links that tail to the
 then-current `pending_free_head` in the same WAL record that replaces the
-segment graph. The detached pages are restamped after the long unlocked build
-but before requesting the runtime publication lock. The stamp is the
-compactor's assigned, still-in-progress full transaction ID, so primary and
-standby snapshots that start on the old graph before publication cannot
-advance the reclaim horizon past it. Restamping scales with the number of
-tombstone containers but does not extend runtime reader exclusion. Selected
+segment graph. Outside VACUUM, the detached pages are restamped after the
+long unlocked build but before requesting the runtime publication lock. The
+stamp is the compactor's assigned, still-in-progress full transaction ID, so
+primary and standby snapshots that start on the old graph before publication
+cannot advance the reclaim horizon past it. Restamping scales with the number
+of tombstone containers but does not extend runtime reader exclusion. Selected
 source pages are never returned directly to the FSM.
 
 Tombstone drain unlinks a reclaimable batch under `LW_EXCLUSIVE`, then releases
@@ -483,26 +484,29 @@ Metapage V8 already contains `pending_free_head`; compaction preserves that
 existing chain when upgrading and publishing. Only older metapage versions
 synthesize an empty pending-free head.
 
-Serial VACUUM segment replacement assigns its current full transaction ID
-before building replacement tombstones. That transaction remains in progress
-through the replacement `GenericXLog` publication, preventing a later standby
-snapshot from observing the old graph with a reclaim stamp that is already in
-its past.
+Serial VACUUM segment replacement, VACUUM-triggered compaction, and parallel
+VACUUM never stamp with their own transaction ID. Lazy VACUUM runs with
+`PROC_IN_VACUUM`, so PostgreSQL omits its XID from other backends' snapshots
+and from reclaim horizons. A standalone scorer, which holds no per-index lock
+between rows, could otherwise take its snapshot after VACUUM assigned an XID,
+capture the old graph, and see its pages reclaimed while it still reads them
+(issue #640). In parallel mode, assigning an XID is forbidden.
 
 PostgreSQL can invoke index bulk-delete in a parallel worker or in a leader
-that has already entered parallel mode, where assigning an XID is forbidden.
-In that context VACUUM still persists V5 alive-bit changes, including an
-all-zero bitmap, but leaves an empty segment physically linked for later
-serial compaction. A VACUUM-triggered spill remains published while its
-compaction policy is deferred. For affected legacy segments, parallel VACUUM
-builds detached tombstones with a provisional invalid stamp before
-publication. Under the publication barrier and `LW_EXCLUSIVE`, one
-`GenericXLog` action replaces the graph and attaches that provisional batch
-atomically. Only after the publication WAL record is inserted does VACUUM
-sample `ReadNextFullTransactionId()` and WAL-restamp the attached containers.
-WAL order protects standby readers that can still see the old graph. Invalid
-stamps are unreclaimable; after a crash, a later tombstone drain activates
-them with a new post-publication stamp before any reuse.
+that has already entered parallel mode. In that context VACUUM still persists
+V5 alive-bit changes, including an all-zero bitmap, but leaves an empty
+segment physically linked for later serial compaction. A VACUUM-triggered
+spill remains published while its compaction policy is deferred.
+
+VACUUM instead builds detached tombstones with a provisional invalid stamp.
+Under the publication barrier and `LW_EXCLUSIVE`, one `GenericXLog` action
+replaces the graph and attaches that provisional batch atomically. Only after
+the publication WAL record is inserted does VACUUM sample
+`ReadNextFullTransactionId()` and WAL-restamp the attached containers. Any
+reader that can still see the old graph took its snapshot before that sample,
+so its xmin cannot pass the stamp; WAL order extends this to standby readers.
+Invalid stamps are unreclaimable; after a crash, a later tombstone drain
+activates them with a new post-publication stamp before any reuse.
 
 A handled error before publication returns every explicitly tracked output and
 tombstone allocation to the FSM without freeing selected source pages. A

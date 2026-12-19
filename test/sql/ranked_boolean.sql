@@ -47,6 +47,34 @@ ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
 LIMIT 1;
 SELECT bm25_debug_scoring_passes(true) = 1 AS filter_before_topk;
 
+-- A pushed predicate must not discard the scan's LIMIT/OFFSET hint.
+SELECT count(*) AS limited_matches FROM (
+    SELECT id FROM ranked_boolean_docs
+    WHERE body @@ 'alpha & beta'::tsquery
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
+    LIMIT 5 OFFSET 5
+) s;
+SELECT bm25_debug_scoring_passes(true) = 1 AS boolean_limit_seeded;
+
+SET pg_textsearch.filtered_seed = on;
+SELECT count(*) AS residual_matches FROM (
+    SELECT id FROM ranked_boolean_docs
+    WHERE body @@ 'alpha & beta'::tsquery AND id % 2 = 0
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
+    LIMIT 5
+) s;
+SELECT bm25_debug_scoring_passes(true) > 1 AS residual_qual_keeps_backoff;
+SET pg_textsearch.filtered_seed = off;
+SET pg_textsearch.default_limit = 1000;
+SELECT count(*) AS lossy_matches FROM (
+    SELECT id FROM ranked_boolean_docs
+    WHERE body @@ 'alpha <-> beta'::tsquery
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
+    LIMIT 2
+) s;
+SELECT bm25_debug_scoring_passes(true) = 1 AS lossy_qual_keeps_default;
+SET pg_textsearch.default_limit = 1;
+
 SET pg_textsearch.memtable_cache_enabled = off;
 SELECT id FROM ranked_boolean_docs
 WHERE body @@ 'alpha & beta & !padding'::tsquery
@@ -170,6 +198,14 @@ SELECT array_agg(id ORDER BY id) AS merged_matches FROM (
     LIMIT 2000
 ) s;
 
+-- A large SQL limit must not become an oversized initial scoring batch.
+SELECT count(*) AS large_limit_matches FROM (
+    SELECT id FROM ranked_boolean_docs
+    WHERE body @@ 'alpha & beta'::tsquery
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx')
+    LIMIT 200000000
+) s;
+
 DROP TABLE ranked_boolean_docs;
 
 CREATE TABLE ranked_disjoint_docs (id integer PRIMARY KEY, body text);
@@ -278,6 +314,19 @@ SELECT pg_temp.ranked_boolean_plan($q$
     WHERE body @@ 'beta'::tsquery AND body @@ '!alpha'::tsquery
     ORDER BY body <@> to_bm25query('alpha', 'ranked_disjoint_idx') LIMIT 10
 $q$) AS multiple_boolean_keys;
+SELECT pg_temp.ranked_boolean_plan($q$
+    SELECT id FROM ranked_disjoint_docs
+    WHERE body @@ 'beta'::tsquery
+    ORDER BY body <@> to_bm25query('absent', 'ranked_disjoint_idx'),
+             body <@> to_bm25query('alpha', 'ranked_disjoint_idx')
+    LIMIT 10
+$q$) AS multiple_order_keys_use_index;
+SELECT array_agg(id ORDER BY id) AS multiple_order_key_matches FROM (
+    SELECT id FROM ranked_disjoint_docs WHERE body @@ 'beta'::tsquery
+    ORDER BY body <@> to_bm25query('absent', 'ranked_disjoint_idx'),
+             body <@> to_bm25query('alpha', 'ranked_disjoint_idx')
+    LIMIT 10
+) s;
 -- One key that requires an exact term lets ranked scans filter the rest.
 SELECT pg_temp.ranked_boolean_plan($q$
     SELECT id FROM ranked_disjoint_docs
@@ -351,6 +400,34 @@ WHERE body @@ :'first_query'::tsquery AND body @@ $1;
 EXECUTE boolean_mixed_keys(:'second_query');
 DEALLOCATE boolean_mixed_keys;
 RESET plan_cache_mode;
+
+CREATE TABLE ranked_runtime_index_docs (id integer PRIMARY KEY, body text);
+INSERT INTO ranked_runtime_index_docs VALUES
+    (1, 'beta run run'),
+    (2, 'beta running running running');
+CREATE INDEX ranked_runtime_index_simple_idx
+ON ranked_runtime_index_docs USING bm25(body) WITH (text_config = 'simple');
+CREATE INDEX ranked_runtime_index_english_idx
+ON ranked_runtime_index_docs USING bm25(body) WITH (text_config = 'english');
+SET plan_cache_mode = force_generic_plan;
+PREPARE ranked_runtime_index_scan(tsquery, bm25query) AS
+SELECT id FROM ranked_runtime_index_docs
+WHERE body @@ $1 ORDER BY body <@> $2 LIMIT 1;
+SELECT pg_temp.ranked_boolean_plan($q$
+    EXECUTE ranked_runtime_index_scan(
+        'beta', to_bm25query('run', 'ranked_runtime_index_english_idx'))
+$q$) AS runtime_index_uses_ordered_scan;
+SET enable_indexscan = off;
+SELECT id AS expected_runtime_rank FROM ranked_runtime_index_docs
+WHERE body @@ 'beta'::tsquery
+ORDER BY body <@> to_bm25query('run', 'ranked_runtime_index_english_idx')
+LIMIT 1;
+RESET enable_indexscan;
+EXECUTE ranked_runtime_index_scan(
+    'beta', to_bm25query('run', 'ranked_runtime_index_english_idx'));
+DEALLOCATE ranked_runtime_index_scan;
+RESET plan_cache_mode;
+DROP TABLE ranked_runtime_index_docs;
 
 INSERT INTO ranked_disjoint_docs VALUES (5, 'beta delta'), (6, '');
 CREATE FUNCTION pg_temp.ranked_zero_matches()

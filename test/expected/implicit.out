@@ -226,7 +226,7 @@ BEGIN
             EXECUTE format(
                 'EXPLAIN (FORMAT JSON, COSTS OFF, VERBOSE) EXECUTE %I(%L)',
                 statement, 'hello') INTO plan;
-            IF plan::text NOT LIKE '%bm25_get_current_score()%' THEN
+            IF plan::text NOT LIKE '%bm25_get_current_score(%' THEN
                 RAISE EXCEPTION '% (%) did not reuse the index score: %',
                     statement, mode, plan;
             END IF;

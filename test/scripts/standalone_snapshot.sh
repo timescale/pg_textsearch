@@ -515,4 +515,88 @@ if [ "${opens}" -ne 1 ]; then
     exit 1
 fi
 
+"${PSQL[@]}" <<'SQL' >/dev/null
+-- EPQ must project the updated tuple's score, not the original scan's score.
+CREATE ROLE epq_reader;
+CREATE TABLE epq_docs (id integer PRIMARY KEY, body text);
+INSERT INTO epq_docs VALUES
+    (1, 'cat cat cat'), (2, 'cat filler'), (3, 'dog');
+CREATE INDEX epq_docs_idx ON epq_docs USING bm25(body)
+    WITH (text_config = 'simple');
+CREATE FUNCTION epq_allowed() RETURNS boolean
+LANGUAGE plpgsql STABLE AS $$
+BEGIN
+    RETURN true;
+END
+$$;
+ALTER TABLE epq_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY epq_select ON epq_docs FOR SELECT TO epq_reader
+    USING (epq_allowed());
+CREATE POLICY epq_update ON epq_docs FOR UPDATE TO epq_reader
+    USING (true);
+GRANT SELECT, UPDATE ON epq_docs TO epq_reader;
+
+SELECT dblink_connect('epq_writer', format(
+    'host=%s port=%s dbname=%s',
+    current_setting('unix_socket_directories'),
+    current_setting('port'), current_database()));
+SELECT dblink_connect('epq_reader', format(
+    'host=%s port=%s dbname=%s',
+    current_setting('unix_socket_directories'),
+    current_setting('port'), current_database()));
+SELECT dblink_exec('epq_reader', 'SET ROLE epq_reader');
+SELECT dblink_exec('epq_reader', 'SET enable_seqscan = off');
+SELECT dblink_exec('epq_reader', 'SET statement_timeout = ''30s''');
+CREATE TEMP TABLE epq_result (id integer, body text, score float8);
+DO $$
+DECLARE
+    locking text;
+    reader_pid integer;
+    blocked boolean;
+    attempt integer;
+BEGIN
+    SELECT pid INTO reader_pid
+    FROM dblink('epq_reader', 'SELECT pg_backend_pid()') AS r(pid integer);
+
+    FOREACH locking IN ARRAY ARRAY['FOR UPDATE', 'FOR SHARE'] LOOP
+        PERFORM dblink_exec('epq_writer',
+            'UPDATE epq_docs SET body = ''cat cat cat'' WHERE id = 1');
+        PERFORM dblink_exec('epq_writer', 'BEGIN');
+        PERFORM dblink_exec('epq_writer',
+            'UPDATE epq_docs SET body = ''dog dog dog'' WHERE id = 1');
+        PERFORM dblink_send_query('epq_reader', format(
+            'SELECT id, body,
+                    body <@> to_bm25query(''cat'', ''epq_docs_idx'') AS score
+             FROM epq_docs ORDER BY score LIMIT 1 %s', locking));
+        blocked := false;
+        FOR attempt IN 1..200 LOOP
+            SELECT cardinality(pg_blocking_pids(reader_pid)) > 0 INTO blocked;
+            EXIT WHEN blocked;
+            PERFORM pg_sleep(0.05);
+        END LOOP;
+        IF NOT blocked THEN
+            RAISE EXCEPTION 'EPQ reader did not wait for concurrent update';
+        END IF;
+        PERFORM dblink_exec('epq_writer', 'COMMIT');
+        TRUNCATE epq_result;
+        INSERT INTO epq_result
+        SELECT * FROM dblink_get_result('epq_reader')
+            AS r(id integer, body text, score float8);
+        -- Drain the asynchronous command's final empty result.
+        PERFORM * FROM dblink_get_result('epq_reader')
+            AS r(id integer, body text, score float8);
+        IF (SELECT count(*) FROM epq_result) <> 1 OR NOT EXISTS (
+            SELECT 1 FROM epq_result
+            WHERE id = 1 AND body = 'dog dog dog' AND score = 0
+        ) THEN
+            RAISE EXCEPTION 'stale EPQ projection (%): %',
+                locking, (SELECT row_to_json(r) FROM epq_result r);
+        END IF;
+    END LOOP;
+END
+$$;
+SELECT dblink_disconnect('epq_writer');
+SELECT dblink_disconnect('epq_reader');
+SQL
+
 echo "Standalone snapshot test passed"
