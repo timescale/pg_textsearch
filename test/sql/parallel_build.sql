@@ -69,8 +69,8 @@ FROM bm25_test_metapage_fields('parallel_test_multifield_idx')
 ORDER BY field_id;
 SELECT count(*) FROM (
     SELECT 1 FROM parallel_test_multifield
-    ORDER BY title <@> bm25_query('parallel_test_multifield_idx',
-                                 bm25_field(2, 'bodybeta'))
+    ORDER BY parallel_test_multifield <@> bm25_query('parallel_test_multifield_idx',
+                                 bm25_field('body', 'bodybeta'))
 ) sub;
 \t
 \a

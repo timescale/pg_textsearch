@@ -292,9 +292,10 @@ SET search_path = public;
 SELECT id FROM bm25_renamed.schema_docs
 ORDER BY tags OPERATOR(bm25_renamed.<@>) 'target'::text LIMIT 1;
 -- The typed constructor must not name the schema it was installed in.
-SELECT id FROM bm25_renamed.schema_docs
-ORDER BY content OPERATOR(bm25_renamed.<@>) bm25_renamed.bm25_query(
-    'bm25_renamed.schema_text_idx', bm25_renamed.bm25_field(1, 'target', 2))
+SELECT id FROM bm25_renamed.schema_docs AS schema_docs
+ORDER BY schema_docs OPERATOR(bm25_renamed.<@>)
+    bm25_renamed.bm25_query(
+    'bm25_renamed.schema_text_idx', bm25_renamed.bm25_field('content', 'target', 2))
 LIMIT 1;
 RESET search_path;
 RESET enable_seqscan;

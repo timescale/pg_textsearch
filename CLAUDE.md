@@ -176,7 +176,7 @@ make format-single FILE=path/to/file.c  # format specific file
 
 - `text <@> bm25query` - primary operator, works in index scans and standalone
 - `text <@> text` - implicit form, planner rewrites to `text <@> bm25query`
-- `bm25_query(index, bm25_field(pos, text [, weight]), ...)` - weighted
+- `bm25_query(index, bm25_field(name, text [, weight]), ...)` - weighted
   multi-field ranked query; see [Multi-Field Indexes](#multi-field-indexes)
 - Returns negative BM25 scores for Postgres ASC ordering
 - bm25query with index name required for WHERE clause queries
@@ -250,8 +250,10 @@ index maintenance is durable without a following synchronous commit.
 
 ## Multi-Field Indexes
 
-`bm25_field()` counts from 1 in index order. Storage counts from 0.
-Use the first field to the left of `<@>` in `ORDER BY`. Multiple clauses
+`bm25_field()` names a field by its index column name (exact match).
+Storage numbers fields from 0 in index order.
+Put the table's row (its name or alias) to the left of `<@>`; the planner
+lowers it to the first key (`src/planner/row_score.c`). Multiple clauses
 require an ordered index scan. Use `ORDER BY score` to return its score,
 as in the [README example](README.md#multi-field-ranking).
 

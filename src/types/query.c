@@ -40,6 +40,7 @@
 #include <optimizer/optimizer.h>
 #include <parser/parse_coerce.h>
 #include <parser/parse_collate.h>
+#include <parser/scansup.h>
 #include <tsearch/ts_type.h>
 #include <utils/array.h>
 #include <utils/builtins.h>
@@ -142,7 +143,8 @@ typedef struct ScoreCallState
 
 typedef struct TpFieldInput
 {
-	int32  position;
+	char  *field_name;
+	int32  position; /* one-based, once field_name is resolved */
 	char  *query_text;
 	float8 weight;
 } TpFieldInput;
@@ -477,22 +479,6 @@ tpquery_validate_v3(TpQuery *tpquery)
 	pfree(spans);
 }
 
-static void
-validate_bm25_field_input(int32 position, float8 *weight)
-{
-	if (position < 1)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("bm25 field position must be at least 1")));
-	if (position > TP_FIELD_ID_INVALID)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("bm25 field position must be at most %u",
-						TP_FIELD_ID_INVALID)));
-
-	tpquery_validate_weight(weight);
-}
-
 /* Reject a non-finite or negative clause weight and normalize -0 to +0. */
 void
 tpquery_validate_weight(float8 *weight)
@@ -547,22 +533,21 @@ tpquery_index_field_count(Oid index_oid)
 	return field_count;
 }
 
+/* Bind each clause's field name to that field's position in the index. */
 static void
-tpquery_validate_constructor_bounds(
-		Oid index_oid, const TpFieldInput *clauses, int nclauses)
+tpquery_resolve_field_names(Oid index_oid, TpFieldInput *clauses, int nclauses)
 {
-	uint16 field_count = tpquery_index_field_count(index_oid);
+	Relation index = try_index_open(index_oid, AccessShareLock);
 
-	for (int i = 0; field_count > 0 && i < nclauses; i++)
-	{
-		if (clauses[i].position > (int32)field_count)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("bm25 field position %d exceeds index field count "
-							"%u",
-							clauses[i].position,
-							field_count)));
-	}
+	if (!RelationIsValid(index))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_OBJECT),
+				 errmsg("the BM25 index this bm25query names no longer "
+						"exists")));
+	for (int i = 0; i < nclauses; i++)
+		clauses[i].position =
+				tp_index_field_by_name(index, clauses[i].field_name) + 1;
+	index_close(index, AccessShareLock);
 }
 
 static void
@@ -817,6 +802,63 @@ tpquery_text_separator(const char *str)
 	return NULL;
 }
 
+/*
+ * Split a clause's field name, written as an SQL identifier, off the front of
+ * *rest.  Clause escapes apply to it as they do to the query text.
+ */
+static char *
+tpquery_next_field_name(char **rest)
+{
+	char *start = *rest;
+	char *ptr	= start;
+	char *name;
+
+	if (*ptr == '"')
+	{
+		for (ptr++; *ptr != '\0'; ptr++)
+		{
+			if (*ptr == '"' && ptr[1] == '"')
+				ptr++;
+			else if (*ptr == '"')
+				break;
+		}
+		if (*ptr == '"')
+			ptr++;
+	}
+	else
+		while (*ptr != '\0' && *ptr != ':')
+			ptr++;
+	if (*ptr != ':' || ptr == start)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid input syntax for bm25query")));
+
+	name  = pnstrdup(start, ptr - start);
+	*rest = ptr + 1;
+	tpquery_unescape_clause_text(name);
+	if (name[0] != '"')
+		return downcase_identifier(name, strlen(name), false, false);
+
+	/* Strip the quotes and undouble the embedded ones. */
+	{
+		char *src = name + 1;
+		char *dst = name;
+
+		for (; src[1] != '\0'; src++)
+		{
+			*dst++ = *src;
+			if (*src == '"')
+				src++;
+		}
+		*dst = '\0';
+	}
+	if (name[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("invalid input syntax for bm25query")));
+	return name;
+}
+
 static TpQuery *
 tpquery_parse_v3_text(const char *body, Oid index_oid)
 {
@@ -832,6 +874,11 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 				 errmsg("invalid input syntax for bm25query envelope")));
+	if (!OidIsValid(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+				 errmsg("a bm25query with field clauses must name its "
+						"index")));
 	body_end = body + body_len - 1;
 
 	spec	= pnstrdup(body + 1, body_end - body - 1);
@@ -842,29 +889,19 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 	{
 		char		 *clause_text;
 		char		 *clause_rest;
-		char		 *position_text;
+		char		 *field_name;
 		char		 *weight_text;
 		char		 *query_text;
-		char		 *end;
-		long		  position;
 		float8		  weight;
 		TpFieldInput *clause;
 
-		clause_text	  = tpquery_next_escaped_token(&rest, ';');
-		clause_rest	  = clause_text;
-		position_text = tpquery_next_token(&clause_rest, ':');
-		weight_text	  = tpquery_next_token(&clause_rest, ':');
-		query_text	  = clause_rest;
+		clause_text = tpquery_next_escaped_token(&rest, ';');
+		clause_rest = clause_text;
+		field_name	= tpquery_next_field_name(&clause_rest);
+		weight_text = tpquery_next_token(&clause_rest, ':');
+		query_text	= clause_rest;
 
-		if (position_text == NULL || weight_text == NULL || query_text == NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
-					 errmsg("invalid input syntax for bm25query")));
-
-		errno	 = 0;
-		position = strtol(position_text, &end, 10);
-		if (errno == ERANGE || end == position_text || *end != '\0' ||
-			position > INT_MAX || position < INT_MIN)
+		if (weight_text == NULL || query_text == NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
 					 errmsg("invalid input syntax for bm25query")));
@@ -872,7 +909,7 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 		weight = DatumGetFloat8(
 				DirectFunctionCall1(float8in, CStringGetDatum(weight_text)));
 		tpquery_unescape_clause_text(query_text);
-		validate_bm25_field_input((int32)position, &weight);
+		tpquery_validate_weight(&weight);
 
 		if (count == UINT16_MAX)
 			ereport(ERROR,
@@ -886,21 +923,20 @@ tpquery_parse_v3_text(const char *body, Oid index_oid)
 		}
 
 		clause			   = &clauses[count++];
-		clause->position   = (int32)position;
+		clause->field_name = field_name;
 		clause->query_text = query_text;
 		clause->weight	   = weight;
 	}
 
-	if (OidIsValid(index_oid))
-		tpquery_validate_constructor_bounds(index_oid, clauses, count);
-
-	return create_typed_tpquery(
-			index_oid, OidIsValid(index_oid), (uint16)count, clauses);
+	tpquery_resolve_field_names(index_oid, clauses, count);
+	return create_typed_tpquery(index_oid, true, (uint16)count, clauses);
 }
 
 PG_FUNCTION_INFO_V1(tpquery_in);
+PG_FUNCTION_INFO_V1(tpquery_row_in);
 PG_FUNCTION_INFO_V1(tpquery_out);
 PG_FUNCTION_INFO_V1(tpquery_recv);
+PG_FUNCTION_INFO_V1(tpquery_row_recv);
 PG_FUNCTION_INFO_V1(tpquery_send);
 PG_FUNCTION_INFO_V1(bm25_field);
 PG_FUNCTION_INFO_V1(bm25_query);
@@ -938,8 +974,8 @@ bm25_get_current_score(PG_FUNCTION_ARGS)
  * Versioned output envelopes have a prefix rejected by the legacy resolver.
  * Unmarked input retains the exact legacy delimiter and payload semantics.
  */
-Datum
-tpquery_in(PG_FUNCTION_ARGS)
+static Datum
+tpquery_in_internal(FunctionCallInfo fcinfo, bool allow_field_query)
 {
 	char	*str = PG_GETARG_CSTRING(0);
 	char	*colon;
@@ -947,6 +983,17 @@ tpquery_in(PG_FUNCTION_ARGS)
 	bool	 typed = strncmp(str,
 						 TPQUERY_TEXT_TYPED,
 						 strlen(TPQUERY_TEXT_TYPED)) == 0;
+
+	if (typed && !allow_field_query)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("typed field queries have type bm25rowquery"),
+				 errhint("Use bm25rowquery instead of bm25query.")));
+	if (allow_field_query && !typed)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("bm25rowquery input must use the typed field-query "
+						"format")));
 
 	if (typed ||
 		strncmp(str, TPQUERY_TEXT_LEGACY, strlen(TPQUERY_TEXT_LEGACY)) == 0)
@@ -1001,6 +1048,18 @@ tpquery_in(PG_FUNCTION_ARGS)
 	PG_RETURN_POINTER(result);
 }
 
+Datum
+tpquery_in(PG_FUNCTION_ARGS)
+{
+	return tpquery_in_internal(fcinfo, false);
+}
+
+Datum
+tpquery_row_in(PG_FUNCTION_ARGS)
+{
+	return tpquery_in_internal(fcinfo, true);
+}
+
 /*
  * tpquery output function
  * Converts OID back to index name for display
@@ -1048,8 +1107,12 @@ tpquery_out(PG_FUNCTION_ARGS)
 	}
 	else
 	{
-		char  *text_base;
-		uint16 clause_count;
+		char	*text_base;
+		uint16	 clause_count;
+		Relation index =
+				OidIsValid(tpquery->index_oid)
+						? try_index_open(tpquery->index_oid, AccessShareLock)
+						: NULL;
 
 		tpquery_maybe_validate_resolved_fields(tpquery);
 		text_base	 = get_tpquery_text(tpquery);
@@ -1065,16 +1128,25 @@ tpquery_out(PG_FUNCTION_ARGS)
 				appendStringInfoChar(str, ';');
 
 			double_to_shortest_decimal_buf(clause.weight, weight_text);
-			appendStringInfo(
-					str,
-					"%u:%s:",
-					(unsigned int)clause.field_id + 1,
-					weight_text);
+			if (RelationIsValid(index))
+			{
+				const char *field = quote_identifier(
+						tp_index_field_name(index, clause.field_id));
+
+				tpquery_append_escaped_clause_text(
+						str, field, (uint32)strlen(field));
+			}
+			else
+				appendStringInfo(
+						str, "[field=%u]", (unsigned int)clause.field_id + 1);
+			appendStringInfo(str, ":%s:", weight_text);
 			tpquery_append_escaped_clause_text(
 					str, text_base + clause.text_offset, clause.text_len);
 		}
 
 		appendStringInfoChar(str, '}');
+		if (RelationIsValid(index))
+			index_close(index, AccessShareLock);
 	}
 
 	PG_RETURN_CSTRING(str->data);
@@ -1087,14 +1159,25 @@ tpquery_out(PG_FUNCTION_ARGS)
  * Binary format v2: version (1 byte) + flags (1 byte) + index_oid (4 bytes) +
  *                   query_text_len (4 bytes) + query_text
  */
-Datum
-tpquery_recv(PG_FUNCTION_ARGS)
+static Datum
+tpquery_recv_internal(FunctionCallInfo fcinfo, bool allow_field_query)
 {
 	StringInfo buf	  = (StringInfo)PG_GETARG_POINTER(0);
 	TpQuery	  *result = NULL;
 	uint8	   version;
 
 	version = pq_getmsgbyte(buf);
+	if (allow_field_query && version != TPQUERY_VERSION_3)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("bm25rowquery binary input must use the typed "
+						"field-query format")));
+	if (!allow_field_query && version == TPQUERY_VERSION_3)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("typed field queries have type bm25rowquery"),
+				 errhint("Use bm25rowquery instead of bm25query.")));
+
 	switch (version)
 	{
 	case TPQUERY_VERSION_1:
@@ -1143,7 +1226,10 @@ tpquery_recv(PG_FUNCTION_ARGS)
 		/* Seed-hint and field-input bits are planner-owned, never wire. */
 		if (flags & ~TPQUERY_FLAG_EXPLICIT_INDEX)
 			tpquery_invalid_v3_binary("typed bm25query flags are invalid");
-		index_oid	 = pq_getmsgint(buf, sizeof(Oid));
+		index_oid = pq_getmsgint(buf, sizeof(Oid));
+		/* Field clauses are bound to the index that named them. */
+		if (!OidIsValid(index_oid))
+			tpquery_invalid_v3_binary("typed bm25query must name its index");
 		clause_count = (uint16)pq_getmsgint(buf, sizeof(uint16));
 		reserved	 = (uint16)pq_getmsgint(buf, sizeof(uint16));
 		text_bytes	 = (uint32)pq_getmsgint(buf, sizeof(uint32));
@@ -1205,6 +1291,18 @@ tpquery_recv(PG_FUNCTION_ARGS)
 	}
 
 	PG_RETURN_POINTER(result);
+}
+
+Datum
+tpquery_recv(PG_FUNCTION_ARGS)
+{
+	return tpquery_recv_internal(fcinfo, false);
+}
+
+Datum
+tpquery_row_recv(PG_FUNCTION_ARGS)
+{
+	return tpquery_recv_internal(fcinfo, true);
 }
 
 /*
@@ -1355,7 +1453,7 @@ bm25_field_weight(FunctionCallInfo fcinfo, float8 *weight)
 Datum
 bm25_field(PG_FUNCTION_ARGS)
 {
-	int32	  position;
+	text	 *field_name_arg;
 	text	 *query_text_arg;
 	float8	  weight = 0;
 	bool	  has_weight;
@@ -1369,7 +1467,7 @@ bm25_field(PG_FUNCTION_ARGS)
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("bm25 field position must not be null")));
+				 errmsg("bm25 field name must not be null")));
 	if (PG_ARGISNULL(1))
 		ereport(ERROR,
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
@@ -1379,9 +1477,9 @@ bm25_field(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
 				 errmsg("bm25 clause weight must not be null")));
 
-	position	   = PG_GETARG_INT32(0);
+	field_name_arg = PG_GETARG_TEXT_PP(0);
 	query_text_arg = PG_GETARG_TEXT_PP(1);
-	validate_bm25_field_input(position, &weight);
+	tpquery_validate_weight(&weight);
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR,
@@ -1390,7 +1488,7 @@ bm25_field(PG_FUNCTION_ARGS)
 						"bm25field")));
 
 	tupdesc	  = BlessTupleDesc(tupdesc);
-	values[0] = Int32GetDatum(position);
+	values[0] = PointerGetDatum(field_name_arg);
 	values[1] = PointerGetDatum(query_text_arg);
 	values[2] = Float8GetDatum(weight);
 	tuple	  = heap_form_tuple(tupdesc, values, nulls);
@@ -1478,8 +1576,8 @@ bm25_query(PG_FUNCTION_ARGS)
 		if (isnull)
 			ereport(ERROR,
 					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-					 errmsg("bm25 field position must not be null")));
-		clauses[i].position = DatumGetInt32(value);
+					 errmsg("bm25 field name must not be null")));
+		clauses[i].field_name = TextDatumGetCString(value);
 
 		value = GetAttributeByNum(record, 2, &isnull);
 		if (isnull)
@@ -1495,10 +1593,10 @@ bm25_query(PG_FUNCTION_ARGS)
 					 errmsg("bm25 clause weight must not be null")));
 		clauses[i].weight = DatumGetFloat8(value);
 
-		validate_bm25_field_input(clauses[i].position, &clauses[i].weight);
+		tpquery_validate_weight(&clauses[i].weight);
 	}
 
-	tpquery_validate_constructor_bounds(index_oid, clauses, nelems);
+	tpquery_resolve_field_names(index_oid, clauses, nelems);
 
 	PG_RETURN_POINTER(
 			create_typed_tpquery(index_oid, true, (uint16)nelems, clauses));

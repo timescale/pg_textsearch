@@ -179,10 +179,12 @@ Older segments could store an incorrect count if a term appeared more than
 65,535 times in one field. New builds and writes cap that count at the
 [limit](README.md#token-and-document-limits). Rebuild affected indexes.
 
-In `ORDER BY`, use the index's first field to the left of `<@>`. Queries
-on unrelated columns now fail. If several indexes start with that field,
-pass the index name literally: a generic plan can pick an index with a
-different predicate or scoring settings and fail. After changing `k1`, `b`
+To rank by several fields, score the row:
+`ORDER BY a <@> bm25_query('index', ...)`. A column to the left of `<@>`
+must be the index's first field; queries on unrelated columns now fail.
+If several indexes start with that field, pass the index name literally:
+a generic plan can pick an index with a different predicate or scoring
+settings and fail. After changing `k1`, `b`
 or `text_config`, rebuild the parent and child or chunk indexes with
 matching settings.
 

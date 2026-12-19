@@ -410,6 +410,30 @@ DROP TABLE mf_ranges;
 RESET enable_seqscan;
 RESET default_text_search_config;
 
+-- VACUUM marks a deleted document dead only once no snapshot can still see
+-- it.  Any backend, such as an autovacuum worker running ANALYZE, whose
+-- xmin or running XID is not newer than the deleting transaction holds the
+-- rows back, and the checks below would then count them as live.  A
+-- snapshot taken after this wait is newer than the deleter, so it cannot.
+CREATE FUNCTION mf_wait_for_horizon(deleter xid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleter) OR
+                   age(backend_xid) >= age(deleter)));
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+
 -- Dead-document removal during compaction must also shrink the per-field
 -- metapage statistics, not only the scalar totals: multi-field scoring reads
 -- avgdl from field_stats[0], so leaving those counters at their pre-merge
@@ -437,7 +461,11 @@ INSERT INTO mf_stats_docs VALUES
     (4, 'alpha four extra tokens here', 'beta four extra tokens here');
 SELECT bm25_spill_index('mf_stats_idx') > 0 AS mf_stats_l0_b;
 
+BEGIN;
 DELETE FROM mf_stats_docs WHERE id IN (2, 4);
+SELECT pg_current_xact_id()::xid AS mf_deleter \gset
+COMMIT;
+SELECT mf_wait_for_horizon(:'mf_deleter');
 VACUUM mf_stats_docs;
 
 -- VACUUM only flips alive bits, so both long documents' tokens are still
@@ -499,7 +527,11 @@ INSERT INTO mf_sparse VALUES (1, 'a', repeat('beta ', 41)), (2, 'b', NULL);
 SELECT bm25_spill_index('mf_sparse_idx') > 0;
 INSERT INTO mf_sparse VALUES (3, 'c', NULL);
 SELECT bm25_spill_index('mf_sparse_idx') > 0;
+BEGIN;
 DELETE FROM mf_sparse WHERE id = 1;
+SELECT pg_current_xact_id()::xid AS mf_deleter \gset
+COMMIT;
+SELECT mf_wait_for_horizon(:'mf_deleter');
 VACUUM mf_sparse;
 SELECT bm25_force_merge('mf_sparse_idx');
 SELECT field_id, populated_docs, total_tokens
@@ -518,7 +550,11 @@ INSERT INTO mf_sparse_mixed VALUES
 SELECT bm25_spill_index('mf_sparse_mixed_idx') > 0;
 INSERT INTO mf_sparse_mixed VALUES (3, 'c', 'beta');
 SELECT bm25_spill_index('mf_sparse_mixed_idx') > 0;
+BEGIN;
 DELETE FROM mf_sparse_mixed WHERE id = 1;
+SELECT pg_current_xact_id()::xid AS mf_deleter \gset
+COMMIT;
+SELECT mf_wait_for_horizon(:'mf_deleter');
 VACUUM mf_sparse_mixed;
 SELECT bm25_force_merge('mf_sparse_mixed_idx');
 SELECT field_id, populated_docs, total_tokens
@@ -529,6 +565,7 @@ DROP TABLE mf_sparse_mixed;
 \t
 
 DROP FUNCTION bm25_test_segment_format(text, text);
+DROP FUNCTION mf_wait_for_horizon(xid);
 
 DROP TABLE mf_many_cols;
 DROP TABLE mf_docs CASCADE;

@@ -81,6 +81,7 @@ OBJS = \
 	src/index/source.obj \
 	src/planner/hooks.obj \
 	src/planner/cost.obj \
+	src/planner/row_score.obj \
 	src/debug/injection.obj \
 	src/debug/dump.obj
 

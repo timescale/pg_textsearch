@@ -65,15 +65,15 @@ RESET ROLE;
 
 INSERT INTO config_pair VALUES (1, 'running', 'run'), (2, 'other', 'running');
 SET enable_seqscan = off;
-SELECT id FROM config_pair ORDER BY title <@> bm25_query(
-    'config_pair_idx', bm25_field(2, 'running')) LIMIT 5;
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('body', 'running')) LIMIT 5;
 DROP TEXT SEARCH CONFIGURATION text_config_identity.simple_renamed;
 -- Losing an override does not prevent ranking the other field.
-SELECT id FROM config_pair ORDER BY title <@> bm25_query(
-    'config_pair_idx', bm25_field(1, 'run')) LIMIT 1;
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('title', 'run')) LIMIT 1;
 \set VERBOSITY default
-SELECT id FROM config_pair ORDER BY title <@> bm25_query(
-    'config_pair_idx', bm25_field(2, 'running')) LIMIT 1;
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('body', 'running')) LIMIT 1;
 RESET enable_seqscan;
 DROP TABLE config_pair;
 INSERT INTO text_config_identity_custom VALUES (4, 'running');

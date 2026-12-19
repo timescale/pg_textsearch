@@ -27,14 +27,14 @@ $q$, 20) AS explicit_query_roundtrip;
 SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
     SELECT id FROM hint_copy_docs WHERE id < 100
     ORDER BY body <@> %L::bm25query LIMIT 20
-$q$, bm25_query('hint_copy_idx', bm25_field(1, 'common'))),
+$q$, bm25_query('hint_copy_idx', bm25_field('body', 'common'))),
     20) AS v3_query_roundtrip;
 
 -- Without a constant hint, backoff must still satisfy the filtered LIMIT.
 SET pg_textsearch.default_limit = 5;
 SELECT count(*) AS n FROM (
     SELECT id FROM hint_copy_docs WHERE id > 900
-    ORDER BY body <@> bm25_query('hint_copy_idx', bm25_field(1, 'common'))
+    ORDER BY hint_copy_docs <@> bm25_query('hint_copy_idx', bm25_field('body', 'common'))
     LIMIT 20
 ) hits \gset
 \echo Runtime hits: :n
@@ -45,7 +45,7 @@ RESET pg_textsearch.default_limit;
 -- both when printed and when compared.
 DO $$
 DECLARE
-    query bm25query := bm25_query('hint_copy_idx', bm25_field(1, 'common'));
+    query bm25query := bm25_query('hint_copy_idx', bm25_field('body', 'common'));
 BEGIN
     FOR size IN 4..19 LOOP
         BEGIN

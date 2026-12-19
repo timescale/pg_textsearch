@@ -585,15 +585,15 @@ test_multi_field_standby_parity() {
 
     local p_fields s_fields p_f0 s_f0 p_f1 s_f1 p_mix s_mix
     local p_scan s_scan p_levels s_levels
-    local mix="bm25_field(1, 'alpha', 2.0), bm25_field(2, 'bravo', 0.5)"
+    local mix="bm25_field('title', 'alpha', 2.0), bm25_field('body', 'bravo', 0.5)"
     p_levels=$(mf_levels "${PRIMARY_PORT}")
     s_levels=$(mf_levels "${STANDBY_PORT}")
     p_fields=$(mf_fields "${PRIMARY_PORT}")
     s_fields=$(mf_fields "${STANDBY_PORT}")
-    p_f0=$(mf_rank "${PRIMARY_PORT}" "bm25_field(1, 'alpha')")
-    s_f0=$(mf_rank "${STANDBY_PORT}" "bm25_field(1, 'alpha')")
-    p_f1=$(mf_rank "${PRIMARY_PORT}" "bm25_field(2, 'bravo')")
-    s_f1=$(mf_rank "${STANDBY_PORT}" "bm25_field(2, 'bravo')")
+    p_f0=$(mf_rank "${PRIMARY_PORT}" "bm25_field('title', 'alpha')")
+    s_f0=$(mf_rank "${STANDBY_PORT}" "bm25_field('title', 'alpha')")
+    p_f1=$(mf_rank "${PRIMARY_PORT}" "bm25_field('body', 'bravo')")
+    s_f1=$(mf_rank "${STANDBY_PORT}" "bm25_field('body', 'bravo')")
     p_mix=$(mf_rank "${PRIMARY_PORT}" "${mix}")
     s_mix=$(mf_rank "${STANDBY_PORT}" "${mix}")
     p_scan=$(mf_scan "${PRIMARY_PORT}")

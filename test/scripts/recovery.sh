@@ -497,15 +497,15 @@ EOF
     # published topology must have grown again.
     mf_expect_levels "${TEST_PORT}" "after VACUUM" "{3,0,0,0,0,0,0,0}"
 
-    local mix="bm25_field(1, 'alpha', 2.0), bm25_field(2, 'bravo', 0.5)"
+    local mix="bm25_field('title', 'alpha', 2.0), bm25_field('body', 'bravo', 0.5)"
     local fields_before parked_before f0_before f1_before
     local mixed_before scan_before levels_before
     levels_before=$(mf_levels "${TEST_PORT}")
     fields_before=$(mf_fields "${TEST_PORT}")
     parked_before=$(run_sql_value \
         "SELECT bm25_pending_free_pages('mf_crash_idx');")
-    f0_before=$(mf_rank "${TEST_PORT}" "bm25_field(1, 'alpha')")
-    f1_before=$(mf_rank "${TEST_PORT}" "bm25_field(2, 'bravo')")
+    f0_before=$(mf_rank "${TEST_PORT}" "bm25_field('title', 'alpha')")
+    f1_before=$(mf_rank "${TEST_PORT}" "bm25_field('body', 'bravo')")
     mixed_before=$(mf_rank "${TEST_PORT}" "${mix}")
     scan_before=$(mf_scan "${TEST_PORT}")
     mf_expect_oracle_match "${TEST_PORT}" "before the crash"
@@ -523,8 +523,8 @@ EOF
     fields_after=$(mf_fields "${TEST_PORT}")
     parked_after=$(run_sql_value \
         "SELECT bm25_pending_free_pages('mf_crash_idx');")
-    f0_after=$(mf_rank "${TEST_PORT}" "bm25_field(1, 'alpha')")
-    f1_after=$(mf_rank "${TEST_PORT}" "bm25_field(2, 'bravo')")
+    f0_after=$(mf_rank "${TEST_PORT}" "bm25_field('title', 'alpha')")
+    f1_after=$(mf_rank "${TEST_PORT}" "bm25_field('body', 'bravo')")
     mixed_after=$(mf_rank "${TEST_PORT}" "${mix}")
     scan_after=$(mf_scan "${TEST_PORT}")
     mf_expect_oracle_match "${TEST_PORT}" "after recovery"
@@ -566,7 +566,7 @@ ${summary}"
              VALUES ('alpha postcrash', 'bravo postcrash');" >/dev/null
     local f1_reinsert
     f1_reinsert=$(mf_rank "${TEST_PORT}" \
-        "bm25_field(2, 'postcrash')")
+        "bm25_field('body', 'postcrash')")
     if [ "${f1_reinsert}" = "<none>" ] || [ -z "${f1_reinsert}" ]; then
         error "Multi-field: a post-recovery insert is not searchable \
 through field 2"

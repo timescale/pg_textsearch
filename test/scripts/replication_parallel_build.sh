@@ -222,10 +222,10 @@ test_parallel_multi_field_with_standby() {
     local p_fields s_fields p_f0 s_f0 p_f1 s_f1
     p_fields=$(mf_fields "${PRIMARY_PORT}")
     s_fields=$(mf_fields "${STANDBY_PORT}")
-    p_f0=$(mf_rank "${PRIMARY_PORT}" "bm25_field(1, 'alpha')")
-    s_f0=$(mf_rank "${STANDBY_PORT}" "bm25_field(1, 'alpha')")
-    p_f1=$(mf_rank "${PRIMARY_PORT}" "bm25_field(2, 'delta')")
-    s_f1=$(mf_rank "${STANDBY_PORT}" "bm25_field(2, 'delta')")
+    p_f0=$(mf_rank "${PRIMARY_PORT}" "bm25_field('content', 'alpha')")
+    s_f0=$(mf_rank "${STANDBY_PORT}" "bm25_field('content', 'alpha')")
+    p_f1=$(mf_rank "${PRIMARY_PORT}" "bm25_field('subject', 'delta')")
+    s_f1=$(mf_rank "${STANDBY_PORT}" "bm25_field('subject', 'delta')")
 
     log "  primary fields: ${p_fields}"
     # One key is deliberately NULL for a third of the rows, so the two

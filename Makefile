@@ -81,6 +81,7 @@ OBJS = \
 	src/index/source.o \
 	src/planner/hooks.o \
 	src/planner/cost.o \
+	src/planner/row_score.o \
 	src/debug/injection.o \
 	src/debug/dump.o
 
@@ -116,6 +117,7 @@ REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
 REGRESS += boolean_candidates
 REGRESS += multi_field
+REGRESS += row_score
 REGRESS += multi_field_dml
 REGRESS += multi_field_ranking
 REGRESS += multi_field_gold
