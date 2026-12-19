@@ -551,7 +551,112 @@ WHERE id IN (
   3 | hello database world
 (1 row)
 
+-- Test 15: varchar and domain operands
+-- <@> takes text, so the parser adds a cast that the index doesn't have
+CREATE DOMAIN implicit_label AS TEXT;
+CREATE TABLE implicit_types (
+    id INT PRIMARY KEY,
+    name VARCHAR(50),
+    label implicit_label,
+    note VARCHAR
+);
+INSERT INTO implicit_types VALUES
+    (1, 'hello name', 'goodbye label', NULL),
+    (2, 'goodbye name', 'hello label', NULL),
+    (3, 'neutral name', 'neutral label', 'hello note');
+CREATE INDEX implicit_name_idx ON implicit_types USING bm25(name)
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_name_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+CREATE INDEX implicit_label_idx ON implicit_types USING bm25(label)
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_label_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+CREATE INDEX implicit_note_idx ON implicit_types
+    USING bm25((coalesce(note, ''))) WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_note_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=0.67
+EXPLAIN (COSTS OFF)
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+                                QUERY PLAN                                 
+---------------------------------------------------------------------------
+ Limit
+   ->  Index Scan using implicit_name_idx on implicit_types
+         Order By: ((name)::text <@> 'implicit_name_idx:hello'::bm25query)
+(3 rows)
+
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+ id |    name    
+----+------------
+  1 | hello name
+(1 row)
+
+SELECT id, label FROM implicit_types
+ORDER BY label <@> 'hello' LIMIT 1;
+ id |    label    
+----+-------------
+  2 | hello label
+(1 row)
+
+-- An expression index can return varchar too
+SELECT id, note FROM implicit_types
+ORDER BY coalesce(note, '') <@> 'hello' LIMIT 1;
+ id |    note    
+----+------------
+  3 | hello note
+(1 row)
+
+-- Standalone scoring
+SELECT id, ROUND((name <@> 'hello')::numeric, 4) as score
+FROM implicit_types
+WHERE id = 1;
+ id |  score  
+----+---------
+  1 | -0.9808
+(1 row)
+
+-- to_bm25query() without an index name stays unresolved here, so the planner
+-- can still pick a partial index
+DROP INDEX implicit_name_idx;
+CREATE INDEX implicit_partial_idx ON implicit_types USING bm25(name)
+    WITH (text_config='english') WHERE id < 3;
+NOTICE:  BM25 index build started for relation implicit_partial_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+SELECT id, name FROM implicit_types
+WHERE id < 3
+ORDER BY name <@> to_bm25query('hello') LIMIT 1;
+ id |    name    
+----+------------
+  1 | hello name
+(1 row)
+
+-- A full index on the cast is found before the partial index on the column
+CREATE INDEX implicit_cast_idx ON implicit_types USING bm25((name::text))
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_cast_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 3 documents, avg_length=2.00
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+ id |    name    
+----+------------
+  1 | hello name
+(1 row)
+
 -- Cleanup
+DROP TABLE implicit_types CASCADE;
+DROP DOMAIN implicit_label;
 DROP TABLE implicit_schema.schema_docs CASCADE;
 DROP SCHEMA implicit_schema CASCADE;
 DROP TABLE multi_col_docs CASCADE;
