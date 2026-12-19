@@ -1,0 +1,178 @@
+--- a/test/sql/bmw.sql
++++ b/test/sql/bmw.sql
+@@ -460,9 +460,12 @@
+ ORDER BY score LIMIT 5;
+ 
+ -- The single-term fast path must retain the query term's frequency.
+-SELECT round(bm25_get_current_score()::numeric, 6) AS repeated_index_score
+-FROM bmw_repeat
+-ORDER BY content <@> 'cat cat'::bm25query LIMIT 1;
++SELECT round(score::numeric, 6) AS repeated_index_score
++FROM (
++    SELECT content <@> 'cat cat'::bm25query AS score
++    FROM bmw_repeat
++    ORDER BY score LIMIT 1
++) AS ranked;
+ 
+ -- A nested scan must not supply the outer scan's projected score.
+ SELECT r.id,
+--- a/test/expected/bmw.out
++++ b/test/expected/bmw.out
+@@ -592,9 +592,12 @@
+ (2 rows)
+ 
+ -- The single-term fast path must retain the query term's frequency.
+-SELECT round(bm25_get_current_score()::numeric, 6) AS repeated_index_score
+-FROM bmw_repeat
+-ORDER BY content <@> 'cat cat'::bm25query LIMIT 1;
++SELECT round(score::numeric, 6) AS repeated_index_score
++FROM (
++    SELECT content <@> 'cat cat'::bm25query AS score
++    FROM bmw_repeat
++    ORDER BY score LIMIT 1
++) AS ranked;
+  repeated_index_score 
+ ----------------------
+             -1.438620
+--- a/test/sql/bmw_long_documents.sql
++++ b/test/sql/bmw_long_documents.sql
+@@ -43,7 +43,8 @@
+        bool_and(abs(internal_score - standalone_score) < 0.000001)
+            AS scores_match
+ FROM (
+-    SELECT bm25_get_current_score() AS internal_score,
++    SELECT content <@> to_bm25query($1, 'bmw_long_documents_idx')
++               AS internal_score,
+            (content <@> to_bm25query($1, 'bmw_long_documents_idx')) + 0
+                AS standalone_score
+     FROM bmw_long_documents
+--- a/test/expected/bmw_long_documents.out
++++ b/test/expected/bmw_long_documents.out
+@@ -46,7 +46,8 @@
+        bool_and(abs(internal_score - standalone_score) < 0.000001)
+            AS scores_match
+ FROM (
+-    SELECT bm25_get_current_score() AS internal_score,
++    SELECT content <@> to_bm25query($1, 'bmw_long_documents_idx')
++               AS internal_score,
+            (content <@> to_bm25query($1, 'bmw_long_documents_idx')) + 0
+                AS standalone_score
+     FROM bmw_long_documents
+--- a/test/expected/explicit_index.out
++++ b/test/expected/explicit_index.out
+@@ -309,7 +309,7 @@
+    ->  Subquery Scan on matches
+          ->  Limit
+                ->  Merge Append
+-                     Sort Key: (bm25_get_current_score())
++                     Sort Key: (public.bm25_get_current_score((4)::internal))
+                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
+                            Order By: (content <@> 'multi_part_english:request'::bm25query)
+                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2
+@@ -330,7 +330,7 @@
+    ->  Subquery Scan on matches
+          ->  Limit
+                ->  Merge Append
+-                     Sort Key: (bm25_get_current_score())
++                     Sort Key: (public.bm25_get_current_score((4)::internal))
+                      ->  Index Scan using multi_index_part_a_content_idx1 on multi_index_part_a multi_index_part_1
+                            Order By: (content <@> 'multi_part_simple:request'::bm25query)
+                      ->  Index Scan using multi_index_part_b_content_idx1 on multi_index_part_b multi_index_part_2
+@@ -379,7 +379,7 @@
+    ->  Subquery Scan on matches
+          ->  Limit
+                ->  Merge Append
+-                     Sort Key: (bm25_get_current_score())
++                     Sort Key: (public.bm25_get_current_score((4)::internal))
+                      ->  Index Scan using multi_index_part_a_content_idx on multi_index_part_a multi_index_part_1
+                            Order By: (content <@> 'multi_part_english:request'::bm25query)
+                      ->  Index Scan using multi_index_part_b_content_idx on multi_index_part_b multi_index_part_2
+--- a/test/sql/implicit.sql
++++ b/test/sql/implicit.sql
+@@ -169,7 +169,7 @@
+             EXECUTE format(
+                 'EXPLAIN (FORMAT JSON, COSTS OFF, VERBOSE) EXECUTE %I(%L)',
+                 statement, 'hello') INTO plan;
+-            IF plan::text NOT LIKE '%bm25_get_current_score()%' THEN
++            IF plan::text NOT LIKE '%bm25_get_current_score(%' THEN
+                 RAISE EXCEPTION '% (%) did not reuse the index score: %',
+                     statement, mode, plan;
+             END IF;
+--- a/test/expected/implicit.out
++++ b/test/expected/implicit.out
+@@ -226,7 +226,7 @@
+             EXECUTE format(
+                 'EXPLAIN (FORMAT JSON, COSTS OFF, VERBOSE) EXECUTE %I(%L)',
+                 statement, 'hello') INTO plan;
+-            IF plan::text NOT LIKE '%bm25_get_current_score()%' THEN
++            IF plan::text NOT LIKE '%bm25_get_current_score(%' THEN
+                 RAISE EXCEPTION '% (%) did not reuse the index score: %',
+                     statement, mode, plan;
+             END IF;
+--- a/test/expected/partitioned.out
++++ b/test/expected/partitioned.out
+@@ -393,7 +393,7 @@
+  Limit
+    ->  Result
+          ->  Merge Append
+-               Sort Key: (bm25_get_current_score())
++               Sort Key: (public.bm25_get_current_score((3)::internal))
+                ->  Index Scan using partition_small_content_idx on partition_small partitioned_scoring_1
+                      Order By: (content <@> 'scoring_bm25_idx:database'::bm25query)
+                ->  Index Scan using partition_large_content_idx on partition_large partitioned_scoring_2
+--- a/test/sql/rls.sql
++++ b/test/sql/rls.sql
+@@ -107,7 +107,7 @@
+ FROM rls_projected ORDER BY score LIMIT 1;
+ SELECT id, tags <@> to_bm25query('needle', 'rls_projected_tags_idx') AS score
+ FROM rls_projected ORDER BY score LIMIT 1;
+-SELECT id, bm25_get_current_score() AS score
++SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+ FROM rls_projected
+ ORDER BY content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
+ RESET ROLE;
+--- a/test/expected/rls.out
++++ b/test/expected/rls.out
+@@ -143,7 +143,7 @@
+   2 | -0.18232156336307526
+ (1 row)
+ 
+-SELECT id, bm25_get_current_score() AS score
++SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+ FROM rls_projected
+ ORDER BY content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
+  id |        score         
+--- a/test/sql/schema.sql
++++ b/test/sql/schema.sql
+@@ -241,7 +241,7 @@
+ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+ SELECT id FROM schema_docs
+ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+-SELECT id, bm25_real.bm25_get_current_score() < 0 AS scored
++SELECT id, content OPERATOR(bm25_real.<@>) 'target'::text < 0 AS scored
+ FROM schema_docs
+ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+ DROP FUNCTION bm25_shadow.bm25_get_current_score();
+--- a/test/expected/schema.out
++++ b/test/expected/schema.out
+@@ -350,9 +350,9 @@
+ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+ QUERY PLAN
+ Limit
+-  Output: id, (bm25_real.bm25_get_current_score())
++  Output: id, (bm25_real.bm25_get_current_score((1)::internal))
+   ->  Index Scan using schema_text_idx on bm25_real.schema_docs
+-        Output: id, bm25_real.bm25_get_current_score()
++        Output: id, bm25_real.bm25_get_current_score((1)::internal)
+         Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+ (5 rows)
+ SELECT id FROM schema_docs
+@@ -360,7 +360,7 @@
+ id
+ 1
+ (1 row)
+-SELECT id, bm25_real.bm25_get_current_score() < 0 AS scored
++SELECT id, content OPERATOR(bm25_real.<@>) 'target'::text < 0 AS scored
+ FROM schema_docs
+ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
+ id|scored
