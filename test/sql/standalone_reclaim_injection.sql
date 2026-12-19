@@ -44,8 +44,9 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION standalone_reclaim_wait(session text, kind text, event text)
-RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION standalone_reclaim_wait(
+    session text, kind text, event text, allow_finished bool DEFAULT false)
+RETURNS bool LANGUAGE plpgsql AS $$
 DECLARE
     deadline timestamptz := clock_timestamp() + interval '30 seconds';
 BEGIN
@@ -58,9 +59,12 @@ BEGIN
               AND wait_event_type = kind
               AND wait_event = event
         ) THEN
-            RETURN;
+            RETURN true;
         END IF;
         IF dblink_is_busy(session) = 0 THEN
+            IF allow_finished THEN
+                RETURN false;
+            END IF;
             RAISE EXCEPTION '% finished before waiting on %', session, event;
         END IF;
         IF clock_timestamp() >= deadline THEN
@@ -85,9 +89,30 @@ SELECT * FROM dblink('vacuum', $$
     SELECT injection_points_attach(
         'pg-textsearch-compaction-before-publish', 'wait')
 $$) AS t(result text);
-SELECT dblink_send_query('vacuum', 'VACUUM standalone_reclaim');
-SELECT standalone_reclaim_wait(
-    'vacuum', 'InjectionPoint', 'pg-textsearch-compaction-before-publish');
+-- An older snapshot can still see the deleted rows.  If VACUUM
+-- finishes without publishing, release our snapshot and try again.
+DO $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    LOOP
+        IF dblink_send_query('vacuum',
+            'VACUUM (INDEX_CLEANUP ON, PARALLEL 0) standalone_reclaim') <> 1
+        THEN
+            RAISE EXCEPTION 'could not send VACUUM';
+        END IF;
+        EXIT WHEN standalone_reclaim_wait('vacuum', 'InjectionPoint',
+            'pg-textsearch-compaction-before-publish', true);
+        PERFORM status FROM dblink_get_result('vacuum') AS t(status text);
+        PERFORM status FROM dblink_get_result('vacuum') AS t(status text);
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for VACUUM to publish';
+        END IF;
+        PERFORM pg_sleep(0.01);
+        COMMIT;
+    END LOOP;
+END
+$$;
 
 -- Complete a later XID so the horizon can pass VACUUM's XID.
 SELECT pg_advisory_lock(640);
@@ -154,7 +179,7 @@ SELECT bm25_pending_free_pages('standalone_reclaim_idx')
     AS parked_after_scorer;
 SELECT dblink_disconnect('vacuum');
 
-DROP FUNCTION standalone_reclaim_wait(text, text, text);
+DROP FUNCTION standalone_reclaim_wait(text, text, text, bool);
 DROP FUNCTION standalone_reclaim_gate(int);
 DROP TABLE reclaim_sessions;
 DROP TABLE standalone_reclaim;
