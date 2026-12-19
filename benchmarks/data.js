@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797661131955,
+  "lastUpdate": 1797661136845,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -57650,6 +57650,133 @@ window.BENCHMARK_DATA = {
           {
             "name": "msmarco (8.8M docs) - Query Latency After Update VACUUM",
             "value": 7.34,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "62cc3901158e31d657304e9c3f53f3ad7f32f4c8",
+          "message": "Reject non-BM25 relations in bm25_spill_index and bm25_force_merge (#668)\n\n`bm25_spill_index()` and `bm25_force_merge()` accept any index the\ncaller owns. Given a B-tree, GIN, or hash index, they read its block 0\nas a BM25 metapage and fail with an internal error:\n\n```\nERROR:  Tapir index metapage is corrupted for index \"t_pkey\": expected magic 0x5450494D, found 0x00053162\n```\n\nThat reads like real corruption and is reported as SQLSTATE XX000. Given\na partitioned BM25 index, they reach `ReadBuffer` on a relation with no\nstorage, which hits `Assert(RelFileNumberIsValid(...))` in\nassertion-enabled builds.\n\nBoth now reject such relations before opening index state, with the same\nmessages the compaction API already uses (`bm25_compact()`,\n`bm25_level_counts()`, ...):\n\n- `\"...\" is not a bm25 index` (SQLSTATE 42809) for other access methods\nand non-index relations\n- `\"...\" is a partitioned bm25 index` (42809) with a hint to use a\npartition index\n\n### Testing\n\n- New cases in `compaction.sql` for a B-tree index, a table, and a\npartitioned BM25 index. Before the fix they produced the internal error\nand a backend crash (PG 18, cassert).\n- `make installcheck`: all 102 tests pass on PG 18. `make format-check`\npasses.\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-19T01:32:57Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/62cc3901158e31d657304e9c3f53f3ad7f32f4c8"
+        },
+        "date": 1797661136191,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "msmarco (8.8M docs) - Index Build Time",
+            "value": 145417.787,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 1 Token Query (p50)",
+            "value": 0.48,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 2 Token Query (p50)",
+            "value": 0.97,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 3 Token Query (p50)",
+            "value": 1.7,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 4 Token Query (p50)",
+            "value": 2.73,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 5 Token Query (p50)",
+            "value": 4.74,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 6 Token Query (p50)",
+            "value": 7.07,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 7 Token Query (p50)",
+            "value": 11.32,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 8+ Token Query (p50)",
+            "value": 17.52,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Weighted Latency (p50, ms)",
+            "value": 3.01,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Weighted Throughput (avg ms/query)",
+            "value": 3.83,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size",
+            "value": 2432.6,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Partial VACUUM (concentrated delete)",
+            "value": 3041.395,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Full VACUUM (uniform delete)",
+            "value": 9560.133,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Full VACUUM (uniform update)",
+            "value": 8195.922,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Partial VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Full VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Partial VACUUM",
+            "value": 6.38,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Full VACUUM",
+            "value": 5.87,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Update VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Update VACUUM",
+            "value": 6.34,
             "unit": "ms"
           }
         ]
