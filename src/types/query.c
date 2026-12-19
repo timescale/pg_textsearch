@@ -269,11 +269,15 @@ PG_FUNCTION_INFO_V1(bm25_get_current_score);
 Datum
 bm25_get_current_score(PG_FUNCTION_ARGS)
 {
+	float8 score;
+
 	if (PG_NARGS() != 1)
 		ereport(ERROR,
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("bm25_get_current_score() is planner-only")));
-	PG_RETURN_FLOAT8(tp_get_scan_score(fcinfo));
+	if (!tp_get_scan_score(fcinfo, &score))
+		PG_RETURN_NULL();
+	PG_RETURN_FLOAT8(score);
 }
 
 /*
