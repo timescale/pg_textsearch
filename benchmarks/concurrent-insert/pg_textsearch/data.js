@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797664648813,
+  "lastUpdate": 1797751194312,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (pg_textsearch)": [
@@ -16124,6 +16124,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "pg_textsearch INSERT latency (c=8)",
             "value": 0.621,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "62cc3901158e31d657304e9c3f53f3ad7f32f4c8",
+          "message": "Reject non-BM25 relations in bm25_spill_index and bm25_force_merge (#668)\n\n`bm25_spill_index()` and `bm25_force_merge()` accept any index the\ncaller owns. Given a B-tree, GIN, or hash index, they read its block 0\nas a BM25 metapage and fail with an internal error:\n\n```\nERROR:  Tapir index metapage is corrupted for index \"t_pkey\": expected magic 0x5450494D, found 0x00053162\n```\n\nThat reads like real corruption and is reported as SQLSTATE XX000. Given\na partitioned BM25 index, they reach `ReadBuffer` on a relation with no\nstorage, which hits `Assert(RelFileNumberIsValid(...))` in\nassertion-enabled builds.\n\nBoth now reject such relations before opening index state, with the same\nmessages the compaction API already uses (`bm25_compact()`,\n`bm25_level_counts()`, ...):\n\n- `\"...\" is not a bm25 index` (SQLSTATE 42809) for other access methods\nand non-index relations\n- `\"...\" is a partitioned bm25 index` (42809) with a hint to use a\npartition index\n\n### Testing\n\n- New cases in `compaction.sql` for a B-tree index, a table, and a\npartitioned BM25 index. Before the fix they produced the internal error\nand a backend crash (PG 18, cassert).\n- `make installcheck`: all 102 tests pass on PG 18. `make format-check`\npasses.\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-19T01:32:57Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/62cc3901158e31d657304e9c3f53f3ad7f32f4c8"
+        },
+        "date": 1797751109845,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "pg_textsearch INSERT TPS (c=1)",
+            "value": 2531.747429,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=1)",
+            "value": 0.395,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=2)",
+            "value": 4444.575494,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=2)",
+            "value": 0.45,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=4)",
+            "value": 7331.392034,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=4)",
+            "value": 0.546,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=8)",
+            "value": 10649.183643,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=8)",
+            "value": 0.751,
             "unit": "ms"
           }
         ]
