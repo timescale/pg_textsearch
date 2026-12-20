@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797750865630,
+  "lastUpdate": 1797750870259,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -418042,6 +418042,88 @@ window.BENCHMARK_DATA = {
           {
             "name": "paradedb_msmarco_concurrent - Throughput (avg ms/query)",
             "value": 52.1,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "62cc3901158e31d657304e9c3f53f3ad7f32f4c8",
+          "message": "Reject non-BM25 relations in bm25_spill_index and bm25_force_merge (#668)\n\n`bm25_spill_index()` and `bm25_force_merge()` accept any index the\ncaller owns. Given a B-tree, GIN, or hash index, they read its block 0\nas a BM25 metapage and fail with an internal error:\n\n```\nERROR:  Tapir index metapage is corrupted for index \"t_pkey\": expected magic 0x5450494D, found 0x00053162\n```\n\nThat reads like real corruption and is reported as SQLSTATE XX000. Given\na partitioned BM25 index, they reach `ReadBuffer` on a relation with no\nstorage, which hits `Assert(RelFileNumberIsValid(...))` in\nassertion-enabled builds.\n\nBoth now reject such relations before opening index state, with the same\nmessages the compaction API already uses (`bm25_compact()`,\n`bm25_level_counts()`, ...):\n\n- `\"...\" is not a bm25 index` (SQLSTATE 42809) for other access methods\nand non-index relations\n- `\"...\" is a partitioned bm25 index` (42809) with a hint to use a\npartition index\n\n### Testing\n\n- New cases in `compaction.sql` for a B-tree index, a table, and a\npartitioned BM25 index. Before the fix they produced the internal error\nand a backend crash (PG 18, cassert).\n- `make installcheck`: all 102 tests pass on PG 18. `make format-check`\npasses.\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-19T01:32:57Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/62cc3901158e31d657304e9c3f53f3ad7f32f4c8"
+        },
+        "date": 1797750869539,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "paradedb_msmarco_concurrent - Index Build Time",
+            "value": 4.158,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - Insert Time",
+            "value": 0.366,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - Concurrent Insert Time",
+            "value": 2422180.514378,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 1 Token Query (p50)",
+            "value": 60.26,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 2 Token Query (p50)",
+            "value": 24.4,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 3 Token Query (p50)",
+            "value": 63.12,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 4 Token Query (p50)",
+            "value": 63.9,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 5 Token Query (p50)",
+            "value": 67.18,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 6 Token Query (p50)",
+            "value": 73.43,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 7 Token Query (p50)",
+            "value": 75.67,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - 8+ Token Query (p50)",
+            "value": 79.29,
+            "unit": "ms"
+          },
+          {
+            "name": "paradedb_msmarco_concurrent - Throughput (avg ms/query)",
+            "value": 64.29,
             "unit": "ms"
           }
         ]
