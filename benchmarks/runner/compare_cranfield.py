@@ -2,6 +2,7 @@
 """Manual, same-host corpus comparison of two reviewed upstream SHAs."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -186,16 +187,45 @@ def compare(base, head):
 def command(args, log, *, cwd=REPO, env=None, capture=False, sql=None):
     with log.open("a") as output:
         output.write(f"\n$ {args!r}\n")
+        started = time.monotonic()
+        output.write(json.dumps({"event": "command_start",
+                                "at": datetime.now(timezone.utc).isoformat()})
+                     + "\n")
         output.flush()
-        result = subprocess.run(
-            args, cwd=cwd, env=env, input=sql, text=True,
-            stdout=subprocess.PIPE if capture else output, stderr=output,
-            check=True, timeout=75 * 60,
-        )
+        try:
+            result = subprocess.run(
+                args, cwd=cwd, env=env, input=sql, text=True,
+                stdout=subprocess.PIPE if capture else output, stderr=output,
+                check=True, timeout=75 * 60,
+            )
+        finally:
+            output.write(json.dumps({
+                "event": "command_end",
+                "at": datetime.now(timezone.utc).isoformat(),
+                "elapsed_seconds": time.monotonic() - started,
+            }) + "\n")
         if capture:
             output.write(result.stdout)
             return result.stdout.strip()
     return None
+
+
+@contextmanager
+def monitor_resources(log):
+    # Native procps sampler: host-wide CPU, memory, swap and block I/O.
+    # -y excludes the misleading first row averaged since boot.
+    with log.open("w") as output:
+        process = subprocess.Popen(
+            ["vmstat", "-w", "-t", "-y", "5"], stdout=output,
+            stderr=subprocess.STDOUT, env=dict(os.environ, TZ="UTC"),
+        )
+        try:
+            yield process
+        finally:
+            if process.poll() is not None:
+                raise ValueError(f"Resource sampler exited; inspect {log.name}")
+            process.terminate()
+            process.wait(timeout=10)
 
 
 def write_json(path, value):
@@ -411,10 +441,11 @@ def main():
             "free_disk_bytes": shutil.disk_usage(REPO).free,
         }
         write_json(output / "provenance.json", provenance)
-        corpus, workload_files = prepare_data(dataset, args.size, documents,
-                                              output)
-        write_json(output / "dataset.json", corpus)
-        with tempfile.TemporaryDirectory(prefix="pgts-compare-") as directory:
+        with (monitor_resources(output / "resources.log"),
+              tempfile.TemporaryDirectory(prefix="pgts-compare-") as directory):
+            corpus, workload_files = prepare_data(dataset, args.size, documents,
+                                                  output)
+            write_json(output / "dataset.json", corpus)
             work = Path(directory)
             try:
                 base = run_arm("base", args.base_sha, work, output, corpus,

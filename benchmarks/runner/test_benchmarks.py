@@ -7,16 +7,45 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from compare_cranfield import (
     compare, comparison_matrix, comparison_target, prepare_data, require_disk,
-    validate_rankings, split_settings,
+    validate_rankings, split_settings, command, monitor_resources,
 )
 
 RUNNER = Path(__file__).resolve().parent
+
+
+class ResourceTest(unittest.TestCase):
+    def test_command_records_duration_even_when_work_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "phase.log"
+            with self.assertRaises(subprocess.CalledProcessError):
+                command([sys.executable, "-c", "raise SystemExit(7)"], log)
+            events = [json.loads(line) for line in log.read_text().splitlines()
+                      if line.startswith('{"event":')]
+            self.assertEqual([e["event"] for e in events],
+                             ["command_start", "command_end"])
+            self.assertGreater(events[1]["elapsed_seconds"], 0)
+            self.assertIn("+00:00", events[0]["at"])
+
+    def test_live_resource_sampler_stops_and_keeps_interval_data(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "resources.log"
+            with monitor_resources(log) as process:
+                # vmstat omits its since-boot row; wait for a real interval.
+                time.sleep(6)
+                self.assertIsNone(process.poll())
+            self.assertIsNotNone(process.poll())
+            lines = log.read_text().splitlines()
+            self.assertTrue(any("swpd" in line and " wa " in line
+                                for line in lines))
+            self.assertTrue(any("UTC" in line for line in lines))
+            self.assertRegex(lines[-1], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
 
 
 class MetricsTest(unittest.TestCase):

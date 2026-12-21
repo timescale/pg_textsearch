@@ -76,6 +76,16 @@ logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
+`resources.log` samples host-wide CPU (including I/O wait and steal),
+memory, swap-in/out and block-I/O throughput every five seconds with native
+`vmstat`. Timestamps are UTC; the since-boot average is omitted. Command
+logs record UTC start/end events and elapsed seconds even on failure.
+Each arm's `queries.log` marks correctness, warmup and each timing pass,
+so resource samples can be correlated with the actual expensive phase.
+Sampling runs through preparation and both arms, then stops on success or
+failure. These are host observations, not per-process attribution or proof
+that a busy/noisy host caused a particular query latency.
+
 Compatibility fixes the common PostgreSQL settings and
 `pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
 separately as `extension_settings` provenance, not required to match:
