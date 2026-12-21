@@ -3166,15 +3166,15 @@ ranked_field_text(Expr *input)
 
 /*
  * A ranked first-field clause reads a NULL row as the index's empty field,
- * as bind_ranked_field_input() does for a later field. A multi-clause
- * fallback must reach the scorer's error even if the first key is NULL.
+ * as bind_ranked_field_input() does for a later field. A NULL key must not
+ * hide a missing field name or an unsupported multi-clause score.
  */
 static void
 bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
 {
 	CoalesceExpr *nonnull;
 
-	if (op->location == TP_MULTICLAUSE_SCORE_LOCATION)
+	if (op->location == TP_INVALID_STANDALONE_LOCATION)
 		op->location = -1;
 	else
 	{
@@ -4453,7 +4453,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 	/* Guard standalone scores before core splits off ON CONFLICT, MERGE
 	 * and RETURNING. Keep ranked keys intact until index path selection. */
 	if ((context->plan && ranked) ||
-		(context->query && op->location == TP_MULTICLAUSE_SCORE_LOCATION))
+		(context->query && op->location == TP_INVALID_STANDALONE_LOCATION))
 		bind_empty_first_field(op, query, ranked);
 	/* Core may sort a set input to compare it, even when the user's
 	 * ordering does not rank that input. Keep scalar keys off index paths. */

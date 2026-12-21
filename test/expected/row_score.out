@@ -216,6 +216,11 @@ SELECT a <@> :'first'::bm25rowquery AS score
 FROM rs_null a GROUP BY a.id ORDER BY score DESC LIMIT 1 \gset
 \echo Ranked constant NULL: :score
 Ranked constant NULL: 0
+-- An evaluated constructor must still resolve the requested field name.
+UPDATE rs_null a SET body = 'changed'
+WHERE (a <@> bm25_query('rs_null_expr', bm25_field('missing', a.body))) IS NULL;
+ERROR:  BM25 index "rs_null_expr" has no field "missing"
+HINT:  Its fields are: lower, title, body.
 SELECT string_agg(body, ',' ORDER BY id) AS bodies FROM rs_null \gset
 \echo Unchanged bodies: :bodies
 Unchanged bodies: running,new
