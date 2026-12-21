@@ -26,7 +26,8 @@ def source_run():
 
 def documents(dataset="cranfield", size="10K"):
     large = dataset != "cranfield"
-    count = ({"10K": 10000, "100K": 100000, "full": 8841823}[size]
+    count = ({"10K": 10000, "100K": 100000, "1M": 1000000,
+              "full": 8841823}[size]
              if large else 1400)
     base, head = arm(), arm()
     for result, sha in ((base, BASE), (head, HEAD)):
@@ -205,7 +206,7 @@ class FakeGitHub:
                          *(f"compare ({d})" for d in datasets))]
         self.artifacts, self.blobs = [], {}
         for i, name in enumerate(datasets, 1):
-            size = ({"msmarco": "full", "wikipedia": "100K"}[name]
+            size = ({"msmarco": "1M", "wikipedia": "100K"}[name]
                     if dataset == "all" else "10K")
             files = documents(name, size)
             files["summary.md"] = "::error::DO NOT EXECUTE $(touch /tmp/bad)"
@@ -268,7 +269,7 @@ class PublicationTest(unittest.TestCase):
         self.assertIn("MS MARCO", body)
         self.assertIn("Wikipedia", body)
         self.assertNotIn("| Cranfield", body)
-        self.assertIn("8,841,823", body)
+        self.assertIn("1,000,000", body)
         self.assertIn("100,000", body)
         self.assertNotIn("DO NOT EXECUTE", body)
         self.assertEqual(len(api.writes), 1)

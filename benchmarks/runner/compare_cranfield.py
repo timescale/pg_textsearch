@@ -25,7 +25,7 @@ CRANFIELD = HERE.parent / "sql" / "cranfield"
 
 def comparison_matrix(dataset="all", size="100K"):
     if dataset == "all":
-        return {"include": [{"dataset": "msmarco", "size": "full"},
+        return {"include": [{"dataset": "msmarco", "size": "1M"},
                             {"dataset": "wikipedia", "size": "100K"}]}
     comparison_target(dataset, size)
     return {"include": [{"dataset": dataset, "size": size}]}

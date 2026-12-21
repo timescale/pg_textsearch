@@ -28,8 +28,9 @@ python3 run_build_memory.py
 ## Comparing a PR against its base
 
 The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
-By default it runs **full MS MARCO (8,841,823 passages) and Simple Wikipedia
-(100,000 articles)**, matching the existing nightly corpora.
+By default it runs **MS MARCO (1,000,000 passages) and Simple Wikipedia
+(100,000 articles)**. Full MS MARCO remains an explicit longer comparison;
+the existing nightly corpora and schedule are unchanged.
 Each dataset builds two reviewed, full upstream commit SHAs on its own
 disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
 PR comments require explicit opt-in and an activated trusted reporter.
@@ -61,6 +62,11 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
+# Optional longer full-MS-MARCO comparison
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=full \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
 # Deprecated correctness/debug smoke only, not a performance benchmark
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=cranfield \
@@ -84,7 +90,8 @@ Each arm's `queries.log` marks correctness, warmup and each timing pass,
 so resource samples can be correlated with the actual expensive phase.
 Sampling runs through preparation and both arms, then stops on success or
 failure. These are host observations, not per-process attribution or proof
-that a busy/noisy host caused a particular query latency.
+that a busy/noisy host caused a particular query latency. Five-second samples
+can miss short timing passes; this is phase/resource diagnosis, not a profiler.
 
 Compatibility fixes the common PostgreSQL settings and
 `pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
@@ -175,14 +182,24 @@ Until activated and verified, any maintainer-posted measurements must be
 explicitly labeled manual. A benchmark-pipeline change is not a product
 optimization; small movements do not establish a speedup or regression.
 
+Live publication was verified on 2026-12-21: the
+[trusted reporter](https://github.com/timescale/pg_textsearch/actions/runs/50726412388)
+created a real `github-actions[bot]` comment, then a
+[source rerun](https://github.com/timescale/pg_textsearch/actions/runs/50725157503/attempts/2)
+caused the reporter to update the
+[same comment](https://github.com/timescale/pg_textsearch/pull/671#issuecomment-7901315530)
+to attempt 2 without a duplicate. The trusted checkout was main
+`868746173a59775c3d09607b9289a91efcbe6801`; source workflow bytes matched
+that checkout. Later candidate commits do not extend those measurements.
+
 ### Workload sizes, validation and resource limits
 
-`dataset=all` selects full MS MARCO and 100K Simple Wikipedia,
-independently of `wikipedia_size`. These are the largest existing corpora
-that fit the standard runner admission budgets: full MS MARCO needs
-28 GiB free; full English Wikipedia needs 160 GiB and is normally
-infeasible. Simple Wikipedia does not provide a million eligible articles.
-Choose an individual dataset to change its size.
+`dataset=all` selects 1M MS MARCO and 100K Simple Wikipedia,
+independently of `wikipedia_size`. This is a measured routine size, not
+the largest size that merely fits the timeout. Select MS MARCO individually
+with `wikipedia_size=full` for all 8,841,823 passages (28 GiB admission
+budget). Full English Wikipedia needs 160 GiB and is normally infeasible.
+Simple Wikipedia does not provide a million eligible articles.
 
 **Cranfield and 10K subsets are deprecated as performance benchmarks.**
 They remain explicitly selectable only for correctness/debug smoke tests,
@@ -262,7 +279,7 @@ builds/loads twice and runs standalone oracles absent from nightly timing.
 The longer limits accommodate those checks. Larger corpora alone do not
 eliminate noise.
 
-The [paired default validation](https://github.com/timescale/pg_textsearch/actions/runs/49771625695)
+The [original full-scale validation](https://github.com/timescale/pg_textsearch/actions/runs/49771625695)
 passed on PostgreSQL 17.12: full MS MARCO **2h10m34s**, 100K Wikipedia
 **13m20s**, **2h10m49s** overall. This is a deliberate manual, longer-running
 comparison, not an automatic per-PR benchmark. Base was
@@ -280,6 +297,31 @@ Wikipedia's 100K TSV was 110,670,990 bytes; databases were about 149.7 MB,
 with over 88.5 GB free after loading. These observations establish feasibility
 on those runners, not arbitrary-candidate resource guarantees or calibrated
 performance-regression thresholds.
+
+Routine-scale resource measurements (2026-12-21), on PostgreSQL 17:
+
+| Workload | Documents | Comparison job | Correctness per arm |
+|---|---:|---:|---:|
+| [MS MARCO 1M](https://github.com/timescale/pg_textsearch/actions/runs/50725153587) | 1,000,000 | 15m30s | 303.3s / 303.9s |
+| [Simple Wikipedia 100K, attempt 1](https://github.com/timescale/pg_textsearch/actions/runs/50725157503/attempts/1) | 100,000 | 10m21s | 92.1s / 91.8s |
+
+Both used base `868746173a59775c3d09607b9289a91efcbe6801` and
+candidate/harness `dcd7c2aac5a5fa2fd002d49ea3fe3d4ddd66a948`.
+Each VM exposed four logical Intel Xeon 6975P-C CPUs and about 15.3 GiB
+RAM. During correctness, host CPU user time averaged about 25% (consistent
+with one busy CPU in this serial protocol), I/O wait was below 0.2%, and
+steal time was zero in the sampled intervals. Neither run swapped.
+MS MARCO's minimum sampled free memory was 8,645,692 KiB; its database was
+896,218,803 bytes per arm and serial load/index took about 53s / 52s.
+Wikipedia retained at least 11,227,248 KiB free.
+
+The measured time is dominated by deliberate correctness work, not the
+three short timed query loops. These runs do not justify buying more CPU
+cores or RAM as a fix, nor exclude unsampled host interference. Keep the
+eight full-corpus oracles, all-query parity and three timing passes intact;
+reduce routine MS MARCO to 1M instead. The older 2h10 full-corpus run used
+different revisions and an AMD runner, so this is a workload-cost choice,
+not a same-workload speedup claim or calibrated noise threshold.
 
 Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 

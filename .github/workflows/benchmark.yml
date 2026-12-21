@@ -33,7 +33,7 @@ on:
   workflow_dispatch:
     inputs:
       dataset:
-        description: 'Compare all: full MS MARCO + 100K Wikipedia; Cranfield deprecated'
+        description: 'Compare all: 1M MS MARCO + 100K Wikipedia; full MS MARCO is opt-in'
         required: true
         default: 'all'
         type: choice
@@ -43,7 +43,7 @@ on:
           - wikipedia
           - all
       wikipedia_size:
-        description: 'Individual comparison size; all fixes MS MARCO=full, Wikipedia=100K; 10K deprecated'
+        description: 'Individual comparison size; all fixes MS MARCO=1M, Wikipedia=100K; 10K deprecated'
         required: false
         default: '100K'
         type: choice

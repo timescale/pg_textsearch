@@ -107,9 +107,9 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(base, head)
 
-    def test_default_matrix_matches_feasible_nightly_corpora(self):
+    def test_default_matrix_uses_measured_routine_scale(self):
         expected = {"include": [
-            {"dataset": "msmarco", "size": "full"},
+            {"dataset": "msmarco", "size": "1M"},
             {"dataset": "wikipedia", "size": "100K"},
         ]}
         self.assertEqual(comparison_matrix(), expected)
