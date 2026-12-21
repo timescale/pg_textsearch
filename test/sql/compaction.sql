@@ -64,12 +64,18 @@ SET pg_textsearch.segments_per_level = 64;
 -- Non-bm25 relations are rejected.
 SELECT bm25_level_counts('compaction_btree_idx'::regclass);
 SELECT bm25_level_counts('compaction_step'::regclass);
+SELECT bm25_spill_index('compaction_btree_idx');
+SELECT bm25_force_merge('compaction_btree_idx');
+SELECT bm25_spill_index('compaction_step');
+SELECT bm25_force_merge('compaction_step');
 
 -- Partitioned parents have no storage; their physical leaves remain usable.
 SELECT bm25_level_counts('compaction_partitioned_idx'::regclass);
 SELECT bm25_compact('compaction_partitioned_idx'::regclass);
 SELECT bm25_compact_step('compaction_partitioned_idx'::regclass);
 SELECT bm25_needs_compaction('compaction_partitioned_idx'::regclass);
+SELECT bm25_spill_index('compaction_partitioned_idx');
+SELECT bm25_force_merge('compaction_partitioned_idx');
 SELECT array_length(bm25_level_counts(i.inhrelid), 1) = 8
        AS partition_leaf_counts_supported
 FROM pg_inherits i

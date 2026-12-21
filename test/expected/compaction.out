@@ -73,6 +73,14 @@ SELECT bm25_level_counts('compaction_btree_idx'::regclass);
 ERROR:  "compaction_btree_idx" is not a bm25 index
 SELECT bm25_level_counts('compaction_step'::regclass);
 ERROR:  "compaction_step" is not a bm25 index
+SELECT bm25_spill_index('compaction_btree_idx');
+ERROR:  "compaction_btree_idx" is not a bm25 index
+SELECT bm25_force_merge('compaction_btree_idx');
+ERROR:  "compaction_btree_idx" is not a bm25 index
+SELECT bm25_spill_index('compaction_step');
+ERROR:  "compaction_step" is not a bm25 index
+SELECT bm25_force_merge('compaction_step');
+ERROR:  "compaction_step" is not a bm25 index
 -- Partitioned parents have no storage; their physical leaves remain usable.
 SELECT bm25_level_counts('compaction_partitioned_idx'::regclass);
 ERROR:  "compaction_partitioned_idx" is a partitioned bm25 index
@@ -84,6 +92,12 @@ SELECT bm25_compact_step('compaction_partitioned_idx'::regclass);
 ERROR:  "compaction_partitioned_idx" is a partitioned bm25 index
 HINT:  Use a physical partition index instead.
 SELECT bm25_needs_compaction('compaction_partitioned_idx'::regclass);
+ERROR:  "compaction_partitioned_idx" is a partitioned bm25 index
+HINT:  Use a physical partition index instead.
+SELECT bm25_spill_index('compaction_partitioned_idx');
+ERROR:  "compaction_partitioned_idx" is a partitioned bm25 index
+HINT:  Use a physical partition index instead.
+SELECT bm25_force_merge('compaction_partitioned_idx');
 ERROR:  "compaction_partitioned_idx" is a partitioned bm25 index
 HINT:  Use a physical partition index instead.
 SELECT array_length(bm25_level_counts(i.inhrelid), 1) = 8

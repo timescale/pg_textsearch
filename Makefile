@@ -24,7 +24,8 @@ DATA = sql/pg_textsearch--1.7.0-dev.sql \
        sql/pg_textsearch--1.4.0--1.5.0.sql \
        sql/pg_textsearch--1.5.0--1.5.1.sql \
        sql/pg_textsearch--1.5.1--1.6.0.sql \
-       sql/pg_textsearch--1.6.0--1.7.0-dev.sql
+       sql/pg_textsearch--1.6.0--1.6.1.sql \
+       sql/pg_textsearch--1.6.1--1.7.0-dev.sql
 
 # Source files organized by directory
 OBJS = \
@@ -98,12 +99,12 @@ PG_CPPFLAGS += -Wno-unknown-warning-option -Wno-clobbered -Wno-packed-not-aligne
 # PG_CPPFLAGS += -DDEBUG_DUMP_INDEX
 
 # Test configuration
-REGRESS = preload abort aerodocs basic binary_io bmw bmw_long_documents bmw_skip_advance boolean_queries build_progress bulk_load cache_apply cache_memory_cap cache_source cache_spill catalog_stats chain_source compaction compaction_request compression concurrent_build coverage deletion vacuum vacuum_bitmap vacuum_extended vacuum_rebuild dropped empty explicit_index expression_index filtered_seed force_merge implicit index inheritance large_documents limits lock manyterms memory memtable_append memtable_page memtable_spill memtable_spill_dead memtable_reclaim merge mixed parallel_build parallel_build_merge parallel_build_hot_root parallel_build_partial_expr parallel_bmw partitioned partitioned_many partial_index pgstats queries quoted_identifiers rescan rls schema scoring1 scoring2 scoring3 scoring4 scoring5 scoring6 security security_acl segment segment_integrity segment_reclaim tombstone_reuse tombstone_recover strings temp_table text_array text_config unsupported updates vector vector_v1_rejected unlogged_index wand
+REGRESS = preload abort aerodocs basic binary_io bmw bmw_long_documents bmw_skip_advance boolean_queries build_progress bulk_load cache_apply cache_memory_cap cache_source cache_spill catalog_stats chain_source compaction compaction_request compression concurrent_build coverage deletion vacuum vacuum_bitmap vacuum_extended vacuum_rebuild dropped empty explicit_index expression_index filtered_seed force_merge implicit index inheritance large_documents limits lock manyterms memory memtable_append memtable_page memtable_spill memtable_spill_dead memtable_reclaim merge mixed parallel_build parallel_build_merge parallel_build_hot_root parallel_build_partial_expr parallel_bmw partitioned partitioned_many partial_index pgstats queries quoted_identifiers rescan rls schema scoring1 scoring2 scoring3 scoring4 scoring5 scoring6 security security_acl segment segment_integrity segment_reclaim tombstone_reuse tombstone_recover strings temp_table text_array text_config text_config_identity unsupported updates vector vector_v1_rejected unlogged_index wand
 INJECTION_REGRESS = scoring_injection merge_injection compaction_injection \
 	compaction_error_injection cache_error_injection \
 	force_merge_injection segment_reclaim_injection tombstone_bounds_injection \
 	vacuum_rebuild_injection query_hint_roundtrip memtable_stale_tail_injection \
-	standalone_reclaim_injection
+	standalone_reclaim_injection text_config_remap_injection
 REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
@@ -149,10 +150,10 @@ install-test-injection test-injection-sql test-injection-shell:
 endif
 
 # SQL regression tests
-test: test-replication-transport test-segment-io-limits \
+test: test-replication-transport test-segment-io-limits test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup
 	@echo "Running SQL regression tests..."
 	@$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS)
 
@@ -183,11 +184,35 @@ test-compression:
 test-mixed-update-query-benchmark:
 	@./test/scripts/mixed_update_query_benchmark_test.sh
 
+test-bmw-traversal:
+	@set -eu; \
+	tmp_dir=$$(mktemp -d); \
+	cleanup() { rm -rf "$$tmp_dir"; }; \
+	trap cleanup EXIT; \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -std=gnu11 \
+		-ffunction-sections -fdata-sections \
+		-Isrc \
+		-isystem "$$($(PG_CONFIG) --includedir-server)" \
+		-isystem "$$($(PG_CONFIG) --includedir)" \
+		-c test/scripts/bmw_traversal_test.c \
+		-o "$$tmp_dir/bmw_traversal_test.o"; \
+	if test "$$(uname -s)" = Darwin; then \
+		gc_flag=-Wl,-dead_strip; \
+	else \
+		gc_flag=-Wl,--gc-sections; \
+	fi; \
+	$(CC) $(CFLAGS) "$$tmp_dir/bmw_traversal_test.o" $$gc_flag \
+		-o "$$tmp_dir/bmw_traversal_test"; \
+	"$$tmp_dir/bmw_traversal_test"
+
 test-filtered-seed-benchmark:
 	@bash test/scripts/filtered_seed_benchmark_test.sh
 
 test-build-memory-benchmark:
 	@python3 test/scripts/build_memory_benchmark_test.py
+
+test-binary-upgrade-cleanup:
+	@bash test/scripts/binary_upgrade_cleanup_test.sh
 
 # No server required: shared replication transport and cleanup contract.
 test-replication-transport:
@@ -198,12 +223,15 @@ test-durable:
 	@cd test/scripts && ./durable_compaction.sh
 
 installcheck: test-replication-transport test-segment-io-limits \
+	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
-	test-filtered-seed-benchmark test-build-memory-benchmark
+	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-binary-upgrade-cleanup
 test-local: test-replication-transport test-segment-io-limits \
+	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup
 
 # Custom local test target with dedicated PostgreSQL instance
 test-local: install
@@ -529,9 +557,10 @@ help:
 	@echo "  make format"
 
 .PHONY: \
-	test test-segment-io-limits test-compression \
+	test test-segment-io-limits test-compression test-bmw-traversal \
 	test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-binary-upgrade-cleanup \
 	test-replication-transport \
 	test-durable \
 	test-injection-sql test-injection-shell install-test-injection \
