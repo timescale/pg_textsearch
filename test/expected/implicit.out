@@ -585,11 +585,11 @@ NOTICE:  BM25 index build completed: 3 documents, avg_length=0.67
 EXPLAIN (COSTS OFF)
 SELECT id, name FROM implicit_types
 ORDER BY name <@> 'hello' LIMIT 1;
-                                QUERY PLAN                                 
----------------------------------------------------------------------------
+                                               QUERY PLAN                                                
+---------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using implicit_name_idx on implicit_types
-         Order By: ((name)::text <@> 'implicit_name_idx:hello'::bm25query)
+         Order By: ((name)::text <@> 'pg_textsearch.query.v2:public.implicit_name_idx:hello'::bm25query)
 (3 rows)
 
 SELECT id, name FROM implicit_types

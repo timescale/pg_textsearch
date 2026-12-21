@@ -47,7 +47,10 @@ cleanup() {
     exit "${exit_code}"
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+trap 'trap - INT TERM; exit 130' INT
+trap 'trap - INT TERM; exit 143' TERM
 
 run_value() {
     psql -X -h "${DATA_DIR}" -p "${TEST_PORT}" -d "${TEST_DB}" \

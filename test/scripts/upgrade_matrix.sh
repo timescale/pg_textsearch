@@ -114,7 +114,10 @@ cleanup() {
   as_pg pg_ctl -D "$DATA_DIR" stop -m immediate >/dev/null 2>&1 || true
   rm -rf "$BASE_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+trap 'trap - INT TERM; exit 130' INT
+trap 'trap - INT TERM; exit 143' TERM
 
 # ------------------------------------------------------------------ #
 # Build / install helpers

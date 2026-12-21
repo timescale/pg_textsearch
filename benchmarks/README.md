@@ -306,6 +306,26 @@ python3 -m unittest discover -s benchmarks/runner -v
 
 ## Datasets
 
+### Multi-Field SQL Gold Set (No Download)
+
+Five queries over eight documents check field weights, stemming, empty
+fields and ties. From the repository root, compare the SQL reference with
+the checked-in CSV, then check the BM25 index scan:
+
+```bash
+psql -Xq -v ON_ERROR_STOP=1 -v emit=1 \
+    -f benchmarks/sql/multi_field_gold.sql |
+    diff --strip-trailing-cr -u benchmarks/expected/multi_field_gold.csv -
+
+# Requires pg_textsearch installed and preloaded
+psql -Xq -v ON_ERROR_STOP=1 -f benchmarks/sql/multi_field_gold.sql
+```
+
+`multi_field_bm25_reference()` in `test/sql/validation.sql` generates the
+scores without using the extension. The CSV records positive BM25 scores
+rounded to four decimals. `<@>` returns their negatives. Both commands
+roll back their changes.
+
 ### Cranfield Collection (Deprecated Performance Benchmark)
 - **Status:** Correctness/debug smoke only; not a performance default.
 - **Size:** 1,400 aerodynamics abstracts, 225 queries
@@ -318,6 +338,71 @@ python3 -m unittest discover -s benchmarks/runner -v
 - **Source:** [Microsoft MS MARCO](https://microsoft.github.io/msmarco/)
 - **Download:** ~2GB compressed
 - **Time:** Index build may take 30+ minutes depending on hardware
+
+### MS MARCO v2 Title/Body (Optional Multi-Field)
+
+Use the [MS MARCO v2 document corpus][msmarco-v2] (32.3 GiB) and its
+dev1 queries. This example takes the first 1,000 documents and 100 queries.
+Run it from the repository root on the database server with Python 3.10+,
+`psql` and pg_textsearch built from this checkout and preloaded. Use a
+disposable database and new output directories.
+
+```bash
+data=benchmarks/datasets/msmarco-v2/data
+mkdir -p "$data"
+base=https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking
+curl -fL --retry 3 "$base/msmarco_v2_doc.tar" \
+    -o "$data/msmarco_v2_doc.tar"
+curl -fL --retry 3 "$base/docv2_dev_queries.tsv" \
+    -o "$data/docv2_dev_queries.tsv"
+
+runner=benchmarks/datasets/msmarco-v2/multi_field.py
+python3 "$runner" prepare \
+    --corpus "$data/msmarco_v2_doc.tar" \
+    --queries "$data/docv2_dev_queries.tsv" \
+    --output "$data/title-body-1k" --limit 1000 --query-limit 100
+
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=msmarco_multifield
+createdb "$PGDATABASE"
+hardware="$(uname -a; lscpu; free -h; lsblk -d -o NAME,MODEL,SIZE,ROTA)"
+python3 "$runner" run --data "$data/title-body-1k" \
+    --output benchmarks/results/title-body-1k \
+    --extension-revision "$(git rev-parse HEAD)" --hardware "$hardware" \
+    --top-k 10 --repetitions 5
+```
+
+Set `PGUSER` and use `.pgpass` if needed. Specify the database with
+`PGDATABASE`, `PGSERVICE` or `--dbname`. The runner leaves the
+`pgts_mf_bench` schema in place even on a partial load. Include any VM or
+container limits in `--hardware`.
+
+`prepare` hashes the entire archive and records the selection and CSV
+checksums in `manifest.json`. It rejects NUL characters, including one
+in document 3,543 of the raw corpus. If you filter the input for a larger
+run, record the filter and use `--label` to identify the sample.
+
+One client searches both fields with `english`, `k1=1.2` and `b=0.75`.
+Title matches get twice the weight of body matches. Each query runs once
+to warm the cache, then five times with `EXPLAIN ANALYZE`. Every measured
+plan must use the BM25 index. `summary.json` reports server execution time
+including instrumentation, excluding planning and network time. This
+sample has no relevance judgments.
+
+Keep `run.sql`, `build.csv` (time and sizes), `results.csv` (hits and
+scores) and `samples.csv` (plans and timings) with the manifest and
+summary. Compare runs on the same input, hardware and server settings.
+
+[msmarco-v2]: https://microsoft.github.io/msmarco/TREC-Deep-Learning.html
+
+`make test-multi-field-benchmark` checks the converter without a download.
+To test the SQL runner too, point `PGDATABASE` at a fresh disposable
+database with pg_textsearch preloaded and run:
+
+```bash
+MULTI_FIELD_BENCHMARK_TEST=1 \
+MULTI_FIELD_EXTENSION_REVISION="$(git rev-parse HEAD)" \
+python3 test/scripts/multi_field_benchmark_test.py
+```
 
 ### Wikipedia (Real-World Content)
 - **Size:** Configurable (10K, 100K, 1M, or full ~6M articles)

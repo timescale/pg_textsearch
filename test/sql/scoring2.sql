@@ -108,6 +108,16 @@ ORDER BY content <@> 'domination', id;
 -- Validate BM25 scoring for 'domination' (incremental)
 SELECT validate_bm25_scoring('scoring2_incr', 'content', 'scoring2_incr_idx', 'domination', 'english', 1.2, 0.75) as domination_incr_valid;
 
+-- The exhaustive field-aware scorer is the correctness oracle for BM25
+-- ranking.  On a single-field index it must reproduce the index scan's
+-- ranking exactly; <@> exposes the negation of the oracle's positive
+-- score, so the orders coincide and the values negate.
+SELECT validate_field_oracle_vs_index('scoring2_bulk', 'content',
+    'scoring2_bulk_idx', 'hello', 'english', 10) as hello_bulk_oracle;
+
+SELECT validate_field_oracle_vs_index('scoring2_incr', 'content',
+    'scoring2_incr_idx', 'domination', 'english', 10) as domination_incr_oracle;
+
 -- Cleanup
 DROP TABLE scoring2_bulk CASCADE;
 DROP TABLE scoring2_incr CASCADE;

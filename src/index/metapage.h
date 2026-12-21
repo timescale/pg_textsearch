@@ -14,6 +14,21 @@
 #include <utils/rel.h>
 
 #include "constants.h"
+#include "index/fields.h"
+
+typedef struct TpTextConfigIdentity
+{
+	NameData schema;
+	NameData name;
+} TpTextConfigIdentity;
+
+/* The v9 prefix plus the v10 count and padding occupy 128 bytes.
+ * Small-block builds must fit all three per-key arrays on block zero. */
+#define TP_MAX_FIELDS                                                     \
+	Min(INDEX_MAX_KEYS,                                                   \
+		(int)((BLCKSZ - MAXALIGN(SizeOfPageHeaderData) - 128) /           \
+			  (sizeof(TpTextConfigIdentity) + sizeof(TpFieldDescriptor) + \
+			   sizeof(TpFieldStats))))
 
 /*
  * Tapir Index Metapage Structure
@@ -115,13 +130,12 @@ typedef struct TpIndexMetaPageData
 	 */
 	uint32 capabilities;
 
-	/*
-	 * Text-search configuration identity captured when the index is built.
-	 * These fields are appended without changing the metapage version;
-	 * empty text_config_name marks an index built by an older release.
-	 */
-	NameData text_config_schema;
-	NameData text_config_name;
+	/* Named v9 pages already store the first pair at this offset. */
+	TpTextConfigIdentity configs[TP_MAX_FIELDS];
+	uint16				 field_count;
+	uint16				 _field_padding;
+	TpFieldDescriptor	 fields[TP_MAX_FIELDS];
+	TpFieldStats		 field_stats[TP_MAX_FIELDS];
 } TpIndexMetaPageData;
 
 typedef TpIndexMetaPageData *TpIndexMetaPage;
@@ -172,20 +186,60 @@ StaticAssertDecl(
 		"v8 metapage prefix layout changed - "
 		"backward-compat is broken");
 
+#define TP_INDEX_METAPAGE_DATA_SIZE_V9 offsetof(TpIndexMetaPageData, configs)
+#define TP_INDEX_METAPAGE_DATA_SIZE_V9_NAMED \
+	(TP_INDEX_METAPAGE_DATA_SIZE_V9 + sizeof(TpTextConfigIdentity))
+
 StaticAssertDecl(
-		offsetof(TpIndexMetaPageData, text_config_name) >= 128,
-		"text_config_name must lie above the v1.6.x metapage");
+		TP_INDEX_METAPAGE_DATA_SIZE_V9 == 124,
+		"v9 metapage prefix layout changed - "
+		"backward-compat is broken");
+
+/*
+ * v10 extends the v9 name pair to one per key and appends the descriptor
+ * and statistics arrays. A v10 reader locates both by struct offset, and
+ * tp_get_metapage() rejects a page whose pd_lower does not cover the
+ * whole struct, so any drift in this tail silently reinterprets
+ * on-disk field metadata.  Pin the tail relative to the v9 prefix
+ * rather than to absolute byte numbers, and keep the whole metapage
+ * inside one block.
+ */
+StaticAssertDecl(
+		offsetof(TpTextConfigIdentity, name) == NAMEDATALEN &&
+				sizeof(TpTextConfigIdentity) == 2 * NAMEDATALEN,
+		"v9 configuration identity layout changed");
+
+StaticAssertDecl(
+		offsetof(TpIndexMetaPageData, fields) ==
+				TP_INDEX_METAPAGE_DATA_SIZE_V9 +
+						TP_MAX_FIELDS * sizeof(TpTextConfigIdentity) +
+						2 * sizeof(uint16),
+		"v10 field descriptors no longer follow configuration names");
+
+StaticAssertDecl(
+		offsetof(TpIndexMetaPageData, field_stats) ==
+				offsetof(TpIndexMetaPageData, fields) +
+						TP_MAX_FIELDS * sizeof(TpFieldDescriptor),
+		"v10 field statistics are not packed behind the descriptors");
+
+StaticAssertDecl(
+		sizeof(TpIndexMetaPageData) ==
+				offsetof(TpIndexMetaPageData, field_stats) +
+						TP_MAX_FIELDS * sizeof(TpFieldStats),
+		"v10 metapage gained unexpected trailing padding");
+
+StaticAssertDecl(
+		TP_MAX_FIELDS > 0 &&
+				MAXALIGN(SizeOfPageHeaderData) + sizeof(TpIndexMetaPageData) <=
+						BLCKSZ,
+		"v10 metapage no longer fits in one block");
 
 /*
  * Metapage operations
  */
-extern void tp_init_metapage(
-		Page			page,
-		Oid				text_config_oid,
-		const NameData *text_config_schema,
-		const NameData *text_config_name);
 /* Caller must hold at least BUFFER_LOCK_SHARE on the metapage buffer. */
 extern TpIndexMetaPage tp_metapage_copy_from_page(Relation index, Page page);
+extern void			   tp_init_metapage(Relation index, Page page);
 extern TpIndexMetaPage tp_get_metapage(Relation index);
 extern void
 tp_check_level_count_increment(TpIndexMetaPage metap, uint32 level);

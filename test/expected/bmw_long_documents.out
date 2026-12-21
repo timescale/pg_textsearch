@@ -56,11 +56,11 @@ FROM (
 ) AS scored;
 -- Verify that the top-1 test actually uses the ordered index scan.
 EXPLAIN (COSTS OFF) EXECUTE bmw_long_top1('needle');
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using bmw_long_documents_idx on bmw_long_documents
-         Order By: (content <@> 'bmw_long_documents_idx:needle'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.bmw_long_documents_idx:needle'::bm25query)
 (3 rows)
 
 -- Memtable-only top-1 selection, before the segment iterators are involved.
