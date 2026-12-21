@@ -12,16 +12,63 @@
 #include <utils/hsearch.h>
 #include <utils/memutils.h>
 
+#include "access/boolean.h"
 #include "constants.h"
 #include "index/metapage.h"
 #include "index/source.h"
+#include "memtable/cache_source.h"
 #include "memtable/chain_source.h"
 #include "scoring/bm25.h"
 #include "scoring/bmw.h"
+#include "scoring/snapshot.h"
 #include "segment/alive_bitset.h"
 #include "segment/compression.h"
 #include "segment/fieldnorm.h"
 #include "segment/io.h"
+
+/*
+ * Prepared exact Boolean filters for one search.
+ *
+ * `count == 0` (or a NULL set) means "no filtering", which is what
+ * every legacy unweighted caller passes, so their behaviour is
+ * unchanged.  Filters are only ever consulted to accept or reject an
+ * already-scored candidate; no upper bound is derived from them.
+ */
+typedef struct TpFilterSet
+{
+	TpBooleanFilter **filters;
+	int				  count;
+} TpFilterSet;
+
+static bool
+filters_accept_source(const TpFilterSet *set, ItemPointer ctid)
+{
+	if (set == NULL)
+		return true;
+
+	for (int i = 0; i < set->count; i++)
+	{
+		if (!tp_boolean_filter_source_matches(set->filters[i], ctid))
+			return false;
+	}
+
+	return true;
+}
+
+static bool
+filters_accept_segment(const TpFilterSet *set, uint32 doc_id)
+{
+	if (set == NULL)
+		return true;
+
+	for (int i = 0; i < set->count; i++)
+	{
+		if (!tp_boolean_filter_segment_matches(set->filters[i], doc_id))
+			return false;
+	}
+
+	return true;
+}
 
 /*
  * ------------------------------------------------------------
@@ -37,7 +84,7 @@ tp_topk_init(TpTopKHeap *heap, int k, MemoryContext ctx)
 	heap->ctids		 = palloc(k * sizeof(ItemPointerData));
 	heap->seg_blocks = palloc(k * sizeof(BlockNumber));
 	heap->doc_ids	 = palloc(k * sizeof(uint32));
-	heap->scores	 = palloc(k * sizeof(float4));
+	heap->scores	 = palloc(k * sizeof(float8));
 	heap->capacity	 = k;
 	heap->size		 = 0;
 
@@ -80,7 +127,7 @@ heap_swap(TpTopKHeap *heap, int i, int j)
 	ItemPointerData tmp_ctid	  = heap->ctids[i];
 	BlockNumber		tmp_seg_block = heap->seg_blocks[i];
 	uint32			tmp_doc_id	  = heap->doc_ids[i];
-	float4			tmp_score	  = heap->scores[i];
+	float8			tmp_score	  = heap->scores[i];
 
 	heap->ctids[i]		= heap->ctids[j];
 	heap->seg_blocks[i] = heap->seg_blocks[j];
@@ -100,8 +147,14 @@ heap_swap(TpTopKHeap *heap, int i, int j)
  *
  * Primary: lower score = weaker = closer to root.
  * Secondary: among equal scores, higher CTID = weaker (lower CTID wins
- * ties in the final output). For segment entries whose CTIDs are not
- * yet resolved, doc_id within the segment is a reliable proxy.
+ * ties in the final output).
+ *
+ * The doc_id/seg_block fallback below only applies to entries added by
+ * tp_topk_add_segment(), whose CTIDs are still unresolved.  A
+ * segment-local doc ID orders documents only within one segment, so it
+ * is a proxy, not an ordering: scorers that must be exact on ties
+ * resolve CTIDs before insertion (tp_topk_add_resolved) and never reach
+ * these branches.
  */
 static inline bool
 heap_less(TpTopKHeap *heap, int a, int b)
@@ -169,12 +222,13 @@ heap_sift_down(TpTopKHeap *heap, int i)
  * Check if a candidate entry should replace the heap root.
  *
  * Higher score always wins. For equal scores, lower CTID wins
- * (matching the extraction sort order). When CTIDs are not both
- * available (memtable vs segment), doc_id serves as proxy.
+ * (matching the extraction sort order). The doc_id proxy and the
+ * "don't evict" fallback below are only reachable for entries added
+ * with deferred CTID resolution; see heap_less().
  */
 static inline bool
 heap_beats_root(
-		TpTopKHeap *heap, float4 score, ItemPointerData *ctid, uint32 doc_id)
+		TpTopKHeap *heap, float8 score, ItemPointerData *ctid, uint32 doc_id)
 {
 	if (score > heap->scores[0])
 		return true;
@@ -195,18 +249,18 @@ heap_beats_root(
 }
 
 /*
- * Add a memtable result to the top-k heap.
- * CTID is known immediately for memtable entries.
+ * Add a result whose CTID is already known (memtable postings, or a
+ * segment document resolved while its reader was open).
  */
 void
-tp_topk_add_memtable(TpTopKHeap *heap, ItemPointerData ctid, float4 score)
+tp_topk_add_resolved(TpTopKHeap *heap, ItemPointerData ctid, float8 score)
 {
 	if (heap->size < heap->capacity)
 	{
 		/* Heap not full - just add */
 		int i				= heap->size++;
 		heap->ctids[i]		= ctid;
-		heap->seg_blocks[i] = InvalidBlockNumber; /* Marks as memtable entry */
+		heap->seg_blocks[i] = InvalidBlockNumber; /* Nothing to resolve */
 		heap->doc_ids[i]	= 0;
 		heap->scores[i]		= score;
 		heap_sift_up(heap, i);
@@ -229,7 +283,7 @@ tp_topk_add_memtable(TpTopKHeap *heap, ItemPointerData ctid, float4 score)
  */
 void
 tp_topk_add_segment(
-		TpTopKHeap *heap, BlockNumber seg_block, uint32 doc_id, float4 score)
+		TpTopKHeap *heap, BlockNumber seg_block, uint32 doc_id, float8 score)
 {
 	if (heap->size < heap->capacity)
 	{
@@ -326,7 +380,7 @@ compare_heap_entries(const void *a, const void *b, void *arg)
  * This ensures CTIDs are available for tie-breaking to match exhaustive path.
  */
 int
-tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float4 *scores)
+tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float8 *scores)
 {
 	int	 count = heap->size;
 	int *indices;
@@ -358,6 +412,32 @@ tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float4 *scores)
 }
 
 /*
+ * Extract sorted results into a float4 score array.
+ *
+ * The unweighted single-field entry points below still report float4
+ * scores.  They only ever insert float4-valued scores into the heap, so
+ * narrowing the heap's float8 slots back down is exact.
+ */
+static int
+topk_extract_float4(TpTopKHeap *heap, ItemPointerData *ctids, float4 *scores)
+{
+	float8 *wide;
+	int		count;
+	int		i;
+
+	if (heap->size == 0)
+		return 0;
+
+	wide  = palloc(heap->size * sizeof(float8));
+	count = tp_topk_extract(heap, ctids, wide);
+	for (i = 0; i < count; i++)
+		scores[i] = (float4)wide[i];
+	pfree(wide);
+
+	return count;
+}
+
+/*
  * ------------------------------------------------------------
  * Block Max Score Computation
  * ------------------------------------------------------------
@@ -377,9 +457,6 @@ tp_compute_block_max_score(
 	return idf * tf_component;
 }
 
-/*
- * Compute BM25 score for a single posting.
- */
 static inline float4
 compute_bm25_score_from_norm(float4 idf, int32 tf, float4 len_norm, float4 k1)
 {
@@ -402,20 +479,6 @@ fill_len_norms(float4 *len_norms, float4 b, float4 avg_doc_len)
 	for (int i = 0; i < (int)lengthof(FIELDNORM_DECODE_TABLE); i++)
 		len_norms[i] = compute_len_norm(
 				(int32)decode_fieldnorm((uint8)i), b, avg_doc_len);
-}
-
-static inline float4
-compute_bm25_score(
-		float4 idf,
-		int32  tf,
-		int32  doc_len,
-		float4 k1,
-		float4 b,
-		float4 avg_doc_len)
-{
-	float4 len_norm = compute_len_norm(doc_len, b, avg_doc_len);
-
-	return compute_bm25_score_from_norm(idf, tf, len_norm, k1);
 }
 
 /*
@@ -451,7 +514,7 @@ score_memtable_single_term(
 		return;
 
 	/* Get postings for this term */
-	postings = tp_source_get_postings(source, term);
+	postings = tp_source_get_postings(source, 0, term);
 	if (!postings || postings->count == 0)
 	{
 		if (postings)
@@ -471,19 +534,19 @@ score_memtable_single_term(
 			CHECK_FOR_INTERRUPTS();
 
 		/* Get document length */
-		doc_len = tp_source_get_doc_length(source, ctid);
+		doc_len = tp_source_get_doc_length(source, 0, ctid);
 		if (doc_len <= 0)
 			doc_len = 1; /* Fallback for missing entries */
 
 		/* Quantize like segments so scores do not change on spill */
-		doc_len = (int32)decode_fieldnorm(encode_fieldnorm((uint32)doc_len));
+		doc_len = (int32)tp_quantize_doc_length(doc_len);
 
-		score = compute_bm25_score(idf, tf, doc_len, k1, b, avg_doc_len);
+		score = tp_bm25_term_score(idf, tf, doc_len, k1, b, avg_doc_len);
 
 		if (!tp_topk_dominated(heap, score) &&
 			(filter == NULL ||
 			 filter->memtable_matches(filter->state, source, ctid)))
-			tp_topk_add_memtable(heap, *ctid, score);
+			tp_topk_add_resolved(heap, *ctid, score);
 
 		if (stats)
 			stats->memtable_docs++;
@@ -519,7 +582,7 @@ score_segment_single_term_bmw(
 	/* Initialize iterator for this term */
 	if (!tp_segment_posting_iterator_init(&iter, reader, term))
 		return; /* Term not found in segment */
-	iter.force_copy = filter != NULL;
+	iter.force_copy = true;
 
 	if (drive_candidates)
 	{
@@ -662,7 +725,7 @@ score_segment_single_term_bmw(
 				continue;
 			}
 
-			score = compute_bm25_score(
+			score = tp_bm25_term_score(
 					idf,
 					posting->frequency,
 					posting->doc_length,
@@ -761,7 +824,7 @@ tp_score_single_term_bmw(
 	tp_topk_resolve_ctids(&heap, index);
 
 	/* Extract sorted results */
-	result_count = tp_topk_extract(&heap, result_ctids, result_scores);
+	result_count = topk_extract_float4(&heap, result_ctids, result_scores);
 
 	if (stats)
 		stats->docs_in_results = result_count;
@@ -777,16 +840,26 @@ tp_score_single_term_bmw(
 
 /*
  * Per-term state for multi-term BMW scoring.
+ *
+ * `field_id` is the durable zero-based index key ordinal the term was
+ * resolved against, `avg_doc_len` is that field's average document
+ * length, and `weight` is the clause weight multiplying every score and
+ * every upper bound derived from this term.  The unweighted single-field
+ * entry points use field zero and weight 1.0.
  */
 typedef struct TpTermState
 {
-	const char *term;
-	float4		idf;
-	int32		query_freq; /* Query term frequency (for boosting) */
-	bool		required;	/* Required by the Boolean predicate */
+	const char	 *term;
+	TpFieldId	  field_id;
+	float4		  idf;
+	float4		  avg_doc_len;
+	float8		  weight;
+	int32		  query_freq; /* Query term frequency (for boosting) */
+	bool		  required;	  /* Required by the Boolean predicate */
+	const float4 *len_norms;  /* Cached normalization for this term's field */
 
-	/* Global maximum score across all blocks (for WAND pivot) */
-	float4 max_score;
+	/* Global maximum weighted score across all blocks (for WAND pivot) */
+	float8 max_score;
 
 	/* Segment-specific state (reset per segment) */
 	bool					 found; /* Term found in current segment */
@@ -797,6 +870,59 @@ typedef struct TpTermState
 	uint32	bound_block;
 	bool	seek_pending;
 } TpTermState;
+
+/*
+ * Weighted BM25 contribution of one posting for one term.
+ *
+ * The unweighted part is computed in float4 exactly like
+ * tp_bm25_term_score() times the query frequency, and only then widened
+ * and scaled by the float8 clause weight -- the same order the
+ * exhaustive oracle and typed standalone scoring use, so all three agree
+ * numerically per term.  A field with no populated document has no
+ * defined average length and contributes zero.
+ */
+static inline float8
+term_weighted_score(
+		const TpTermState *ts, int32 tf, int32 doc_len, float4 k1, float4 b)
+{
+	float4 unweighted;
+
+	if (tf <= 0 || ts->avg_doc_len <= 0.0f)
+		return 0.0;
+
+	unweighted =
+			tp_bm25_term_score(ts->idf, tf, doc_len, k1, b, ts->avg_doc_len) *
+			ts->query_freq;
+
+	return (float8)unweighted * ts->weight;
+}
+
+/*
+ * Legacy scans rounded every addition, including WAND bounds, to float4.
+ * Narrow before heap selection, not just when extracting the final results.
+ */
+static inline float8
+score_sum(float8 sum, float8 contribution, bool legacy_float4)
+{
+	return legacy_float4 ? (float8)(float4)(sum + contribution)
+						 : sum + contribution;
+}
+
+/*
+ * A lower TF can round above the block maximum. Allow for five float4
+ * roundings on each side (numerator, denominator, division, IDF, query
+ * frequency), then for the two float8 summation orders. Tiny weights can
+ * make the sum subnormal, where a relative allowance alone isn't enough.
+ */
+static inline float8
+score_bound(float8 sum, int term_count, bool legacy_float4)
+{
+	double roundoff = 8.0 * FLT_EPSILON + 4.0 * term_count * DBL_EPSILON;
+
+	if (legacy_float4)
+		return sum;
+	return nextafter(Max(sum, DBL_MIN) / (1.0 - roundoff), INFINITY);
+}
 
 /*
  * Refresh cached doc ID from iterator state.
@@ -823,18 +949,29 @@ term_current_doc_id(TpTermState *ts)
 /*
  * Score memtable postings for multiple terms.
  * Memtable has no skip index, so we score all postings exhaustively.
+ *
+ * Each term reads its own field's postings, document lengths and average
+ * length, and contributes its clause's weight.  A term whose weight (or
+ * whose field average) is zero still registers its documents as
+ * candidates with a zero contribution, exactly like the exhaustive
+ * scorer.
+ *
+ * `filters` (may be NULL) rejects accumulated candidates before they
+ * reach the heap.  Accumulation is unaffected, so a rejected document
+ * costs exactly what it cost before, and no bound depends on it.
  */
 static void
 score_memtable_multi_term(
-		TpTopKHeap	 *heap,
-		TpDataSource *source,
-		TpTermState **terms,
-		int			  term_count,
-		float4		  k1,
-		float4		  b,
-		float4		  avg_doc_len,
-		TpBMWStats	 *stats,
-		TpBMWFilter	 *filter)
+		TpTopKHeap		  *heap,
+		TpDataSource	  *source,
+		TpTermState		 **terms,
+		int				   term_count,
+		float4			   k1,
+		float4			   b,
+		bool			   legacy_float4,
+		const TpFilterSet *filters,
+		TpBMWStats		  *stats,
+		TpBMWFilter		  *filter)
 {
 	HTAB   *doc_accum;
 	HASHCTL hash_ctl;
@@ -858,7 +995,7 @@ score_memtable_multi_term(
 		TpPostingData *postings;
 		int			   i;
 
-		postings = tp_source_get_postings(source, ts->term);
+		postings = tp_source_get_postings(source, ts->field_id, ts->term);
 		if (!postings || postings->count == 0)
 		{
 			if (postings)
@@ -872,7 +1009,7 @@ score_memtable_multi_term(
 			ItemPointerData	   *ctid = &postings->ctids[i];
 			int32				tf	 = postings->frequencies[i];
 			int32				doc_len;
-			float4				term_score;
+			float8				term_score;
 			DocumentScoreEntry *entry;
 			bool				found;
 
@@ -883,18 +1020,15 @@ score_memtable_multi_term(
 				CHECK_FOR_INTERRUPTS();
 
 			/* Get document length */
-			doc_len = tp_source_get_doc_length(source, ctid);
+			doc_len = tp_source_get_doc_length(source, ts->field_id, ctid);
 			if (doc_len <= 0)
 				doc_len = 1;
 
 			/* Quantize like segments so scores do not change on spill */
-			doc_len = (int32)decode_fieldnorm(
-					encode_fieldnorm((uint32)doc_len));
+			doc_len = (int32)tp_quantize_doc_length(doc_len);
 
-			/* Compute BM25 term contribution */
-			term_score = compute_bm25_score(
-								 ts->idf, tf, doc_len, k1, b, avg_doc_len) *
-						 ts->query_freq;
+			/* Compute the weighted BM25 term contribution */
+			term_score = term_weighted_score(ts, tf, doc_len, k1, b);
 
 			/* Accumulate in hash table */
 			entry = (DocumentScoreEntry *)
@@ -908,7 +1042,8 @@ score_memtable_multi_term(
 			}
 			else
 			{
-				entry->score += term_score;
+				entry->score =
+						score_sum(entry->score, term_score, legacy_float4);
 			}
 		}
 
@@ -923,14 +1058,17 @@ score_memtable_multi_term(
 		hash_seq_init(&seq, doc_accum);
 		while ((entry = hash_seq_search(&seq)) != NULL)
 		{
-			if (!tp_topk_dominated(heap, entry->score) &&
-				(filter == NULL ||
-				 filter->memtable_matches(
-						 filter->state, source, &entry->ctid)))
-				tp_topk_add_memtable(heap, entry->ctid, entry->score);
-
 			if (stats)
 				stats->memtable_docs++;
+
+			if (!filters_accept_source(filters, &entry->ctid) ||
+				(filter != NULL &&
+				 !filter->memtable_matches(
+						 filter->state, source, &entry->ctid)))
+				continue;
+
+			if (!tp_topk_dominated(heap, entry->score))
+				tp_topk_add_resolved(heap, entry->ctid, entry->score);
 		}
 	}
 
@@ -1129,7 +1267,9 @@ seek_term_to_doc(TpTermState *ts, uint32 target_doc_id)
 /*
  * Initialize term states for a segment.
  * Returns count of active iterators (terms found in segment).
- * Terms array is sorted by doc ID after initialization.
+ * Terms array is sorted by doc ID after initialization.  Iterators copy
+ * their blocks rather than each retaining a buffer lock, bounding the locks
+ * held by queries whose clause count is not limited by distinct lexemes.
  */
 static int
 init_segment_term_states(
@@ -1137,8 +1277,7 @@ init_segment_term_states(
 		int				 term_count,
 		TpSegmentReader *reader,
 		float4			 k1,
-		float4			 b,
-		float4			 avg_doc_len)
+		float4			 b)
 {
 	int active_count = 0;
 	int term_idx;
@@ -1148,17 +1287,19 @@ init_segment_term_states(
 		TpTermState *ts = terms[term_idx];
 
 		ts->found			   = false;
-		ts->max_score		   = 0.0f;
+		ts->max_score		   = 0.0;
 		ts->cur_doc_id		   = UINT32_MAX;
 		ts->block_max_scores   = NULL;
 		ts->block_last_doc_ids = NULL;
 		ts->bound_block		   = 0;
 		ts->seek_pending	   = false;
 
-		if (!tp_segment_posting_iterator_init(&ts->iter, reader, ts->term))
+		if (!tp_segment_posting_iterator_init_field(
+					&ts->iter, reader, ts->field_id, ts->term))
 			continue;
 
-		ts->found = true;
+		ts->found			= true;
+		ts->iter.force_copy = true;
 
 		/* Pre-load skip entries for BMW threshold checks and fast seeking */
 		if (ts->iter.dict_entry.block_count > 0)
@@ -1166,6 +1307,7 @@ init_segment_term_states(
 			uint32		 block_idx;
 			uint32		 block_count = ts->iter.dict_entry.block_count;
 			TpSkipEntry *skip_cache;
+			float4		 best_block_max = 0.0f;
 
 			ts->block_max_scores   = palloc(block_count * sizeof(float4));
 			ts->block_last_doc_ids = palloc(block_count * sizeof(uint32));
@@ -1181,15 +1323,25 @@ init_segment_term_states(
 						block_idx,
 						&skip_cache[block_idx]);
 				ts->block_max_scores[block_idx] = tp_compute_block_max_score(
-						&skip_cache[block_idx], ts->idf, k1, b, avg_doc_len);
+						&skip_cache[block_idx],
+						ts->idf,
+						k1,
+						b,
+						ts->avg_doc_len);
 				ts->block_last_doc_ids[block_idx] =
 						skip_cache[block_idx].last_doc_id;
 
-				if (ts->block_max_scores[block_idx] > ts->max_score)
-					ts->max_score = ts->block_max_scores[block_idx];
+				if (ts->block_max_scores[block_idx] > best_block_max)
+					best_block_max = ts->block_max_scores[block_idx];
 			}
 
-			ts->max_score *= ts->query_freq;
+			/*
+			 * Weight the global upper bound exactly like the exact
+			 * scores are weighted, so it stays an upper bound and WAND
+			 * pruning stays exact.  A zero weight bounds to zero.
+			 */
+			ts->max_score = (float8)(best_block_max * ts->query_freq) *
+							ts->weight;
 
 			/* Set caches on iterator for load_block to use */
 			ts->iter.cached_skip_entries  = skip_cache;
@@ -1306,17 +1458,21 @@ restore_ordering(TpTermState **terms, int term_count, int ord)
  * can beat threshold. Sets *pivot_len_out to the number of terms
  * participating (terms[0..pivot_len-1]) and *pivot_doc_id_out to
  * the pivot document.
+ *
+ * The typed scorer includes equal bounds so CTID ties remain exact; the
+ * legacy scorer keeps strict comparisons.
  */
 static bool
 find_wand_pivot(
 		TpTermState **terms,
 		int			  term_count,
 		int			  required_count,
-		float4		  threshold,
+		float8		  threshold,
+		bool		  legacy_float4,
 		int			 *pivot_len_out,
 		uint32		 *pivot_doc_id_out)
 {
-	float4 accumulated = 0.0f;
+	float8 accumulated = 0.0;
 	int	   i;
 
 	for (i = 0; i < term_count; i++)
@@ -1325,10 +1481,16 @@ find_wand_pivot(
 		if (doc_id == UINT32_MAX)
 			break; /* No more active terms */
 
-		accumulated += terms[i]->max_score;
+		accumulated =
+				score_sum(accumulated, terms[i]->max_score, legacy_float4);
 		if (terms[i]->required)
 			required_count--;
-		if (accumulated > threshold && required_count == 0)
+		if (required_count == 0 &&
+			(!legacy_float4
+					 ? (score_bound(accumulated, term_count, legacy_float4) >=
+						threshold)
+					 : (score_bound(accumulated, term_count, legacy_float4) >
+						threshold)))
 		{
 			/*
 			 * Found pivot: terms[i] is the pivot term.
@@ -1373,14 +1535,14 @@ shallow_seek_block(TpTermState *ts, uint32 target)
 }
 
 /*
- * Bound the complete score over [pivot_doc_id, min_block_end] before
- * loading postings. Every term, including non-pivot terms (#365), has
- * a cached block covering that range, or starts beyond it.
- * WAND already excluded documents before the pivot.
+ * Bound the complete weighted score over [pivot_doc_id, min_block_end]
+ * before loading postings. Every term, including non-pivot terms (#365),
+ * has a cached block covering that range, or starts beyond it. WAND already
+ * excluded documents before the pivot.
  *
- * A rejected range advances every term's lower bound past its end.
- * Posting iterators catch up only when a competitive pivot needs them.
- * Advancing the earliest-ending block guarantees progress (#355).
+ * A rejected range advances every term's lower bound past its end. Posting
+ * iterators catch up only when a competitive pivot needs them. Advancing
+ * the earliest-ending block guarantees progress (#355).
  */
 static bool
 shallow_skip(
@@ -1388,7 +1550,8 @@ shallow_skip(
 		int			  term_count,
 		int			  pivot_len,
 		uint32		  pivot_doc_id,
-		float4		  threshold,
+		float8		  threshold,
+		bool		  legacy_float4,
 		int			 *active_count,
 		uint32		 *bound_end,
 		float8		 *bound_score,
@@ -1404,7 +1567,7 @@ shallow_skip(
 	bool   exhausted	 = false;
 	int	   i;
 
-	if (threshold <= 0.0f || term_count * FLT_EPSILON >= 0.5)
+	if (threshold <= 0.0 || term_count * FLT_EPSILON >= 0.5)
 		return false;
 	min_block_end = range_end;
 
@@ -1416,13 +1579,20 @@ shallow_skip(
 			return false;
 		if (ts->iter.skip_entry.last_doc_id < pivot_doc_id)
 			continue;
-		loaded_bound += ts->block_max_scores[ts->iter.current_block] *
-						ts->query_freq;
+		loaded_bound = score_sum(
+				loaded_bound,
+				(float8)(ts->block_max_scores[ts->iter.current_block] *
+						 ts->query_freq) *
+						ts->weight,
+				legacy_float4);
 		loaded_end = Min(loaded_end, ts->iter.skip_entry.last_doc_id);
-		if (loaded_bound >= threshold)
+		if (!legacy_float4
+					? score_bound(loaded_bound, term_count, false) >= threshold
+					: loaded_bound >= threshold)
 		{
-			*bound_end	 = Min(loaded_end, range_end);
-			*bound_score = loaded_bound;
+			*bound_end = Min(loaded_end, range_end);
+			*bound_score =
+					score_bound(loaded_bound, term_count, legacy_float4);
 			return false;
 		}
 	}
@@ -1461,10 +1631,17 @@ shallow_skip(
 		if (!ts->found || ts->iter.finished ||
 			term_current_doc_id(ts) > min_block_end)
 			continue;
-		upper_bound += ts->block_max_scores[ts->bound_block] * ts->query_freq;
+		upper_bound = score_sum(
+				upper_bound,
+				(float8)(ts->block_max_scores[ts->bound_block] *
+						 ts->query_freq) *
+						ts->weight,
+				legacy_float4);
 	}
-	/* Allow score-sum roundoff; equal scores may win via CTID tie-breaking. */
-	upper_bound *= 1.0 + 2.0 * term_count * FLT_EPSILON;
+	/* Allow roundoff and retain equal scores for the CTID tie-break. */
+	upper_bound	 = legacy_float4
+						 ? upper_bound * (1.0 + 2.0 * term_count * FLT_EPSILON)
+						 : score_bound(upper_bound, term_count, false);
 	*bound_end	 = min_block_end;
 	*bound_score = upper_bound;
 	if (upper_bound >= threshold)
@@ -1581,31 +1758,76 @@ verify_pivot_alignment(TpTermState **terms, int pivot_len, uint32 pivot_doc_id)
  * terms are positioned at pivot_doc_id, so each term's current
  * posting is guaranteed to be the pivot document.
  */
-static float4
+static float8
 score_pivot_document(
-		TpTermState **terms, int pivot_len, float4 k1, const float4 *len_norms)
+		TpTermState **terms,
+		int			  pivot_len,
+		uint32		  pivot_doc_id,
+		float4		  k1,
+		bool		  legacy_float4)
 {
-	float4 doc_score = 0.0f;
+	float8 doc_score = 0.0;
 	int	   i;
 
 	for (i = 0; i < pivot_len; i++)
 	{
 		TpTermState	   *ts = terms[i];
 		TpBlockPosting *bp;
-		float4			term_score;
 
-		if (!ts->found || ts->iter.finished)
+		if (!ts->found || ts->iter.finished ||
+			term_current_doc_id(ts) != pivot_doc_id)
 			continue;
 
 		bp = &ts->iter.block_postings[ts->iter.current_in_block];
-		term_score =
-				compute_bm25_score_from_norm(
-						ts->idf, bp->frequency, len_norms[bp->fieldnorm], k1) *
-				ts->query_freq;
-		doc_score += term_score;
+		if (ts->len_norms == NULL)
+			continue;
+		doc_score = score_sum(
+				doc_score,
+				(float8)(compute_bm25_score_from_norm(
+								 ts->idf,
+								 bp->frequency,
+								 ts->len_norms[bp->fieldnorm],
+								 k1) *
+						 ts->query_freq) *
+						ts->weight,
+				legacy_float4);
 	}
 
 	return doc_score;
+}
+
+/*
+ * Insert one live segment document into the top-K heap.
+ *
+ * `exact_ties` resolves the document's CTID from the still-open reader
+ * so every heap comparison (and the final sort) can use the only
+ * ordering that is valid across sources.  A document whose CTID does
+ * not resolve has no heap identity and cannot be a result, exactly like
+ * in the exhaustive scorer.  Without `exact_ties` the entry keeps the
+ * classic deferred resolution.
+ */
+static void
+topk_add_segment_doc(
+		TpTopKHeap		*heap,
+		TpSegmentReader *reader,
+		uint32			 doc_id,
+		float8			 score,
+		bool			 exact_ties)
+{
+	if (exact_ties)
+	{
+		ItemPointerData ctid;
+
+		tp_segment_lookup_ctid(reader, doc_id, &ctid);
+		if (!ItemPointerIsValid(&ctid))
+			return;
+
+		tp_topk_add_resolved(heap, ctid, score);
+	}
+	else
+	{
+		tp_topk_add_segment(heap, reader->root_block, doc_id, score);
+	}
 }
 
 /*
@@ -1618,25 +1840,42 @@ score_pivot_document(
  *
  * Shallow block bounds reject noncompetitive intervals before seeking
  * the real posting iterators to the pivot.
+ *
+ * Every multi-term path resolves CTIDs before insertion, so segment order
+ * cannot change an equal-score winner. The typed path additionally uses
+ * inclusive bounds, making its order exact on (score DESC, CTID ASC).
+ *
+ * When `scored_docs` is non-NULL, every live pivot document this pass
+ * scores is recorded there (keyed by segment-local doc ID), so a
+ * following zero-contribution candidate pass can skip documents that
+ * already carry a score.
+ *
+ * `filters` (may be NULL) rejects scored documents before they reach
+ * the heap.  Rejected documents are still recorded in `scored_docs`:
+ * they are not candidates for the zero-contribution pass either.  No
+ * upper bound, pivot decision or block skip consults the filters, so
+ * pruning is exactly what it would be without them.
  */
 static void
 score_segment_multi_term_bmw(
-		TpTopKHeap		*heap,
-		TpSegmentReader *reader,
-		TpTermState	   **terms,
-		int				 term_count,
-		float4			 k1,
-		float4			 b,
-		float4			 avg_doc_len,
-		TpBMWStats		*stats,
-		TpBMWFilter		*filter)
+		TpTopKHeap		  *heap,
+		TpSegmentReader	  *reader,
+		TpTermState		 **terms,
+		int				   term_count,
+		float4			   k1,
+		float4			   b,
+		bool			   legacy_float4,
+		HTAB			  *scored_docs,
+		const TpFilterSet *filters,
+		TpBMWStats		  *stats,
+		TpBMWFilter		  *filter)
 {
 	int	   active_count;
 	int	   required_count	   = 0;
 	uint32 shallow_bound_end   = 0;
 	float8 shallow_bound_score = 0.0;
-	bool   drive_candidates = filter != NULL && filter->segment_next != NULL;
-	float4 len_norms[lengthof(FIELDNORM_DECODE_TABLE)];
+	bool   drive_candidates	  = filter != NULL && filter->segment_next != NULL;
+	TpTermState **query_order = terms;
 
 	for (int i = 0; i < term_count; i++)
 		required_count += terms[i]->required;
@@ -1650,8 +1889,7 @@ score_segment_multi_term_bmw(
 			return;
 	}
 
-	active_count = init_segment_term_states(
-			terms, term_count, reader, k1, b, avg_doc_len);
+	active_count = init_segment_term_states(terms, term_count, reader, k1, b);
 
 	if (active_count == 0)
 	{
@@ -1659,18 +1897,23 @@ score_segment_multi_term_bmw(
 		return;
 	}
 
+	/* Keep typed contributions in query order while WAND reorders pointers. */
+	if (!legacy_float4)
+	{
+		terms = palloc_array(TpTermState *, term_count);
+		memcpy(terms, query_order, sizeof(*terms) * term_count);
+	}
+
 	/* Sort terms by current doc_id for WAND traversal */
 	sort_terms_by_doc_id(terms, term_count);
-
-	fill_len_norms(len_norms, b, avg_doc_len);
 
 	/* WAND main loop */
 	while (active_count > 0)
 	{
 		int	   pivot_len;
 		uint32 pivot_doc_id;
-		float4 threshold;
-		float4 doc_score;
+		float8 threshold;
+		float8 doc_score;
 		int	   i;
 
 		CHECK_FOR_INTERRUPTS();
@@ -1709,6 +1952,7 @@ score_segment_multi_term_bmw(
 					term_count,
 					required_count,
 					threshold,
+					legacy_float4,
 					&pivot_len,
 					&pivot_doc_id))
 			break; /* No term combination can beat threshold */
@@ -1717,7 +1961,7 @@ score_segment_multi_term_bmw(
 		 * Defer redundant pruning checks within a competitive block range.
 		 * This cache only bypasses pruning; it never rejects a document.
 		 */
-		if (threshold > 0.0f &&
+		if (threshold > 0.0 &&
 			(pivot_doc_id > shallow_bound_end ||
 			 threshold > shallow_bound_score) &&
 			shallow_skip(
@@ -1726,6 +1970,7 @@ score_segment_multi_term_bmw(
 					pivot_len,
 					pivot_doc_id,
 					threshold,
+					legacy_float4,
 					&active_count,
 					&shallow_bound_end,
 					&shallow_bound_score,
@@ -1739,7 +1984,7 @@ score_segment_multi_term_bmw(
 
 		/* A required term may have sought beyond the proposed pivot. */
 		if (!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
-			continue;
+			continue; /* Re-pivot with new positions */
 
 		if (stats)
 			stats->blocks_scanned++;
@@ -1753,13 +1998,28 @@ score_segment_multi_term_bmw(
 		else
 		{
 			/* Step 5: Score the pivot document */
-			doc_score = score_pivot_document(terms, pivot_len, k1, len_norms);
+			doc_score = score_pivot_document(
+					legacy_float4 ? terms : query_order,
+					legacy_float4 ? pivot_len : term_count,
+					pivot_doc_id,
+					k1,
+					legacy_float4);
 
-			if (doc_score > 0.0f && !tp_topk_dominated(heap, doc_score) &&
+			if ((!legacy_float4 || doc_score > 0.0f) &&
+				!tp_topk_dominated(heap, doc_score) &&
+				filters_accept_segment(filters, pivot_doc_id) &&
 				(filter == NULL ||
 				 filter->segment_matches(filter->state, reader, pivot_doc_id)))
-				tp_topk_add_segment(
-						heap, reader->root_block, pivot_doc_id, doc_score);
+				topk_add_segment_doc(
+						heap, reader, pivot_doc_id, doc_score, true);
+
+			/*
+			 * Record the document even when it lost the threshold
+			 * comparison: a zero-contribution candidate pass must not
+			 * re-add it with score zero.
+			 */
+			if (scored_docs != NULL)
+				hash_search(scored_docs, &pivot_doc_id, HASH_ENTER, NULL);
 
 			if (stats)
 				stats->segment_docs_scored++;
@@ -1782,6 +2042,8 @@ score_segment_multi_term_bmw(
 	}
 
 	cleanup_segment_term_states(terms, term_count);
+	if (!legacy_float4)
+		pfree(terms);
 }
 
 /*
@@ -1808,6 +2070,7 @@ tp_score_multi_term_bmw(
 {
 	TpTopKHeap	  heap;
 	TpTermState **terms;
+	float4		  len_norms[lengthof(FIELDNORM_DECODE_TABLE)];
 	int			  result_count;
 	int			  i;
 
@@ -1819,16 +2082,25 @@ tp_score_multi_term_bmw(
 
 	/* Initialize top-k heap */
 	tp_topk_init(&heap, max_results, CurrentMemoryContext);
+	fill_len_norms(len_norms, b, avg_doc_len);
 
-	/* Initialize term states */
+	/*
+	 * Initialize term states.  An unweighted scan addresses key ordinal
+	 * zero with weight 1.0. Shared scorers also round every addition to
+	 * float4 to preserve pre-multi-field accumulation and selection.
+	 */
 	terms = palloc(term_count * sizeof(TpTermState *));
 	for (i = 0; i < term_count; i++)
 	{
-		terms[i]			 = palloc(sizeof(TpTermState));
-		terms[i]->term		 = query_terms[i];
-		terms[i]->idf		 = idfs[i];
-		terms[i]->query_freq = query_freqs[i];
-		terms[i]->required	 = false;
+		terms[i]			  = palloc(sizeof(TpTermState));
+		terms[i]->term		  = query_terms[i];
+		terms[i]->field_id	  = 0;
+		terms[i]->idf		  = idfs[i];
+		terms[i]->avg_doc_len = avg_doc_len;
+		terms[i]->weight	  = 1.0;
+		terms[i]->query_freq  = query_freqs[i];
+		terms[i]->required	  = false;
+		terms[i]->len_norms	  = len_norms;
 		if (filter != NULL)
 		{
 			for (int j = 0; j < filter->term_count; j++)
@@ -1851,7 +2123,8 @@ tp_score_multi_term_bmw(
 			term_count,
 			k1,
 			b,
-			avg_doc_len,
+			true,
+			NULL,
 			stats,
 			filter);
 	if (filter != NULL)
@@ -1877,7 +2150,9 @@ tp_score_multi_term_bmw(
 					term_count,
 					k1,
 					b,
-					avg_doc_len,
+					true,
+					NULL,
+					NULL,
 					stats,
 					filter);
 			if (filter != NULL)
@@ -1895,10 +2170,683 @@ tp_score_multi_term_bmw(
 	tp_topk_resolve_ctids(&heap, index);
 
 	/* Extract sorted results */
-	result_count = tp_topk_extract(&heap, result_ctids, result_scores);
+	result_count = topk_extract_float4(&heap, result_ctids, result_scores);
 
 	if (stats)
 		stats->docs_in_results = result_count;
 
 	return result_count;
+}
+
+/*
+ * ------------------------------------------------------------
+ * Optimized field-aware weighted scoring
+ * ------------------------------------------------------------
+ *
+ * Same answer as the exhaustive scorer in bm25.c restricted to the
+ * documents every Boolean filter accepts, plus the filter-only documents
+ * at score 0 (see bmw.h), with less work: WAND pivots and block-max
+ * bounds prune documents that cannot enter the top-K.  Every bound is
+ * scaled by the same clause weight as the exact score, so it stays an
+ * upper bound and the pruning stays exact.
+ */
+
+/*
+ * Register a zero-contribution clause's documents as score-zero
+ * candidates.
+ *
+ * A clause whose weight is zero (or whose field never populated a
+ * document, leaving its average length undefined) contributes exactly
+ * nothing, so it cannot drive a WAND pivot -- yet its documents are
+ * still part of the candidate union.  This pass walks those postings
+ * directly and inserts the documents the scoring pass did not already
+ * score, which `scored_docs` records.
+ *
+ * The caller runs this whenever the heap threshold is still zero, which
+ * is exactly the condition under which the scoring pass pruned nothing
+ * and a score-zero candidate can still take a slot (either because the
+ * heap has room, or because it can evict an equal-scoring entry with a
+ * higher CTID).
+ *
+ * `filters` (may be NULL) rejects candidates before they reach the
+ * heap, exactly like in the scoring pass.
+ */
+static void
+fill_segment_zero_candidates(
+		TpTopKHeap		  *heap,
+		TpSegmentReader	  *reader,
+		TpTermState		 **terms,
+		int				   term_count,
+		HTAB			  *scored_docs,
+		const TpFilterSet *filters)
+{
+	int i;
+
+	for (i = 0; i < term_count; i++)
+	{
+		TpTermState				*ts = terms[i];
+		TpSegmentPostingIterator iter;
+		TpSegmentPosting		*posting;
+		uint32					 visited = 0;
+
+		if (!tp_segment_posting_iterator_init_field(
+					&iter, reader, ts->field_id, ts->term))
+			continue;
+		/* The lookups below read pages; hold no block lock. */
+		iter.force_copy = true;
+
+		while (tp_segment_posting_iterator_next(&iter, &posting))
+		{
+			uint32 doc_id = posting->doc_id;
+			bool   found;
+
+			if ((++visited & 0xFFF) == 0)
+				CHECK_FOR_INTERRUPTS();
+
+			/* Documents removed by VACUUM never become candidates. */
+			if (!tp_segment_is_alive(reader, doc_id))
+				continue;
+
+			hash_search(scored_docs, &doc_id, HASH_ENTER, &found);
+			if (found)
+				continue; /* already scored, or already a candidate */
+
+			if (!filters_accept_segment(filters, doc_id))
+				continue;
+
+			if (!tp_topk_dominated(heap, 0.0))
+				topk_add_segment_doc(heap, reader, doc_id, 0.0, true);
+		}
+
+		tp_segment_posting_iterator_free(&iter);
+	}
+}
+
+/*
+ * Record every CTID currently in the top-K heap.
+ *
+ * The Boolean tail must not offer a document the ranked pass already
+ * placed, which would duplicate it in the result.  Every weighted-path
+ * heap entry carries a resolved CTID, so one snapshot covers memtable
+ * and segment entries alike.
+ */
+static HTAB *
+collect_heap_ctids(TpTopKHeap *heap)
+{
+	HASHCTL hash_ctl;
+	HTAB   *seen;
+
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize   = sizeof(ItemPointerData);
+	hash_ctl.entrysize = sizeof(ItemPointerData);
+	hash_ctl.hcxt	   = CurrentMemoryContext;
+	seen			   = hash_create(
+			  "BMW Boolean Tail Seen",
+			  Max(heap->size, 1),
+			  &hash_ctl,
+			  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	for (int i = 0; i < heap->size; i++)
+	{
+		if (ItemPointerIsValid(&heap->ctids[i]))
+			hash_search(seen, &heap->ctids[i], HASH_ENTER, NULL);
+	}
+
+	return seen;
+}
+
+/* Index of the filter with the cheapest candidate stream in `set`. */
+static int
+cheapest_filter(const TpFilterSet *set, bool segment)
+{
+	int	   best		 = 0;
+	uint64 best_cost = 0;
+
+	for (int i = 0; i < set->count; i++)
+	{
+		uint64 cost =
+				segment ? tp_boolean_filter_segment_estimate(set->filters[i])
+						: tp_boolean_filter_source_estimate(set->filters[i]);
+
+		if (i == 0 || cost < best_cost)
+		{
+			best	  = i;
+			best_cost = cost;
+		}
+	}
+
+	return best;
+}
+
+/*
+ * Add the exact zero-score Boolean tail.
+ *
+ * A document can satisfy every filter and still carry no ranked
+ * contribution -- no ranked term at all, or only zero-weight ones.  Such
+ * a document scores exactly 0.0 and belongs in the result whenever the
+ * ranked pass did not already fill the heap with positive scores.
+ *
+ * The intersection is enumerated per source from the cheapest filter's
+ * own candidate stream and verified against every filter, which is the
+ * same drive-the-smallest-stream strategy the Boolean-only scan uses.
+ * Every filter requires at least one term match (enforced at filter
+ * creation), so its stream is a superset of its matches and the
+ * enumeration is complete.
+ *
+ * The caller runs this only while the heap threshold is 0.0.  That is
+ * precisely when a zero-score row can still take a slot: with a
+ * positive threshold every score-zero document is dominated.  It is
+ * also what makes the pass exact -- while the threshold is zero nothing
+ * was pruned, so `seen` really does hold every already-placed document.
+ */
+static void
+fill_boolean_tail(
+		TpTopKHeap					 *heap,
+		Relation					  index,
+		TpDataSource				 *memtable_source,
+		const TpSegmentGraphSnapshot *snapshot,
+		const TpFilterSet			 *filters)
+{
+	HTAB  *seen = collect_heap_ctids(heap);
+	uint32 root;
+
+	if (memtable_source != NULL)
+	{
+		int				driver = cheapest_filter(filters, false);
+		ItemPointerData ctid;
+
+		tp_boolean_filter_source_rescan(filters->filters[driver]);
+		while (tp_boolean_filter_source_next(filters->filters[driver], &ctid))
+		{
+			bool found;
+
+			CHECK_FOR_INTERRUPTS();
+
+			if (!filters_accept_source(filters, &ctid))
+				continue;
+
+			hash_search(seen, &ctid, HASH_ENTER, &found);
+			if (found)
+				continue;
+
+			if (!tp_topk_dominated(heap, 0.0))
+				tp_topk_add_resolved(heap, ctid, 0.0);
+		}
+	}
+
+	for (root = 0; root < snapshot->root_count; root++)
+	{
+		TpSegmentReader *reader;
+		int				 driver;
+		uint32			 doc_id;
+
+		CHECK_FOR_INTERRUPTS();
+
+		reader = tp_segment_open(index, snapshot->roots[root]);
+		if (reader == NULL)
+			break;
+
+		tp_segment_enable_ctid_lookup_cache(reader);
+		for (int i = 0; i < filters->count; i++)
+			tp_boolean_filter_open_segment(filters->filters[i], reader);
+
+		driver = cheapest_filter(filters, true);
+		while (tp_boolean_filter_segment_next(
+				filters->filters[driver], &doc_id))
+		{
+			ItemPointerData ctid;
+			bool			found;
+
+			CHECK_FOR_INTERRUPTS();
+
+			if (!tp_segment_is_alive(reader, doc_id))
+				continue;
+
+			if (!filters_accept_segment(filters, doc_id))
+				continue;
+
+			tp_segment_lookup_ctid(reader, doc_id, &ctid);
+			if (!ItemPointerIsValid(&ctid))
+				continue;
+
+			hash_search(seen, &ctid, HASH_ENTER, &found);
+			if (found)
+				continue;
+
+			if (!tp_topk_dominated(heap, 0.0))
+				tp_topk_add_resolved(heap, ctid, 0.0);
+		}
+
+		for (int i = 0; i < filters->count; i++)
+			tp_boolean_filter_close_segment(filters->filters[i]);
+
+		tp_segment_close(reader);
+	}
+
+	hash_destroy(seen);
+}
+
+static int
+score_filtered_bmw(
+		TpLocalIndexState			 *local_state,
+		Relation					  index,
+		const TpSegmentGraphSnapshot *snapshot,
+		TpDataSource				 *memtable_source,
+		const TpSearchQuery			 *query,
+		int							  max_results,
+		ItemPointer					  result_ctids,
+		float8						 *result_scores)
+{
+	const TpScoringQuery	  *ranking;
+	TpTopKHeap				   heap;
+	const TpIndexMetaPageData *metap;
+	float4					   avg_doc_lens[INDEX_MAX_KEYS];
+	float4					  *field_len_norms;
+	TpTermState				  *states;
+	TpTermState				 **all_terms;
+	TpTermState				 **scoring_terms;
+	TpTermState				 **candidate_terms;
+	TpFilterSet				   filter_set = {0};
+	float4					   k1;
+	float4					   b;
+	int64					   total_docs64;
+	int32					   total_docs;
+	int						   term_capacity   = 0;
+	int						   term_count	   = 0;
+	int						   scoring_count   = 0;
+	int						   candidate_count = 0;
+	int						   filter_operands = 0;
+	int						   result_count;
+	uint32					   root;
+	int						   i;
+	uint16					   field_count;
+	uint16					   c;
+
+	Assert(local_state != NULL);
+	Assert(query != NULL);
+	Assert(result_ctids != NULL);
+	Assert(result_scores != NULL);
+
+	ranking = &query->ranking;
+	if (ranking->clause_count == 0 || max_results <= 0)
+		return 0;
+
+	if (!local_state->shared)
+		elog(ERROR, "tp_score_filtered_bmw: shared state is NULL!");
+
+	if (OidIsValid(ranking->index_oid) &&
+		ranking->index_oid != RelationGetRelid(index))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 scoring query targets index %u, not \"%s\"",
+						ranking->index_oid,
+						RelationGetRelationName(index))));
+
+	metap		 = &snapshot->metapage;
+	k1			 = metap->k1;
+	b			 = metap->b;
+	total_docs64 = (int64)metap->total_docs;
+
+	/*
+	 * field_count comes from the metapage, so bound it by the array the
+	 * page itself carries before indexing anything with it.
+	 */
+	field_count = Min(metap->field_count, (uint16)INDEX_MAX_KEYS);
+
+	for (c = 0; c < ranking->clause_count; c++)
+	{
+		const TpScoringClause *clause = &ranking->clauses[c];
+
+		if (clause->field_id >= field_count)
+		{
+			TpFieldId requested = clause->field_id;
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 field ID %u exceeds index field count %u",
+							requested,
+							field_count)));
+		}
+
+		/*
+		 * Block-max pruning multiplies an upper bound by the weight, so
+		 * only a finite nonnegative weight keeps that bound an upper
+		 * bound.  Reject anything else instead of silently returning a
+		 * wrong ranking.
+		 */
+		if (isnan(clause->weight) || isinf(clause->weight) ||
+			clause->weight < 0.0)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 clause weight must be finite and "
+							"nonnegative")));
+		}
+
+		if (clause->term_count > 0)
+			term_capacity += clause->term_count;
+	}
+
+	/*
+	 * Filters address key ordinals exactly like ranking clauses do, and
+	 * are prepared before any scoring so an unsupported shape is
+	 * rejected before work starts.
+	 */
+	for (c = 0; c < query->filter_count; c++)
+	{
+		if (query->filters[c].field_id >= field_count)
+		{
+			TpFieldId requested = query->filters[c].field_id;
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("bm25 field ID %u exceeds index field count %u",
+							requested,
+							field_count)));
+		}
+	}
+
+	if (term_capacity == 0 && query->filter_count == 0)
+	{
+		return 0;
+	}
+
+	if (query->filter_count > 0)
+	{
+		filter_set.filters =
+				palloc_array(TpBooleanFilter *, query->filter_count);
+		for (c = 0; c < query->filter_count; c++)
+		{
+			TpBooleanFilter *filter = tp_boolean_filter_create(
+					query->filters[c].field_id, query->filters[c].query);
+
+			filter_set.filters[filter_set.count++] = filter;
+
+			/*
+			 * Every exact operand of every filter can retain one
+			 * segment iterator, so the documented LWLock budget is a
+			 * budget for the whole search, not per clause.
+			 */
+			filter_operands += tp_boolean_filter_exact_operand_count(filter);
+			if (filter_operands > TP_BOOLEAN_MAX_EXACT_OPERANDS)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("BM25 Boolean queries support at most %d "
+								"exact term operands",
+								TP_BOOLEAN_MAX_EXACT_OPERANDS),
+						 errdetail(
+								 "The filters of this query contain %d "
+								 "exact term operands.",
+								 filter_operands)));
+		}
+	}
+
+	if (memtable_source != NULL)
+		total_docs64 += memtable_source->total_docs;
+	total_docs = (total_docs64 > PG_INT32_MAX) ? PG_INT32_MAX
+											   : (int32)total_docs64;
+	if (total_docs <= 0)
+	{
+		for (i = 0; i < filter_set.count; i++)
+			tp_boolean_filter_free(filter_set.filters[i]);
+		if (filter_set.filters != NULL)
+			pfree(filter_set.filters);
+		return 0;
+	}
+
+	for (i = 0; i < (int)field_count; i++)
+	{
+		tp_collect_field_stats(
+				metap, memtable_source, (TpFieldId)i, &avg_doc_lens[i]);
+	}
+
+	field_len_norms = palloc_array(
+			float4, field_count * lengthof(FIELDNORM_DECODE_TABLE));
+	for (i = 0; i < (int)field_count; i++)
+	{
+		float4 *len_norms =
+				&field_len_norms[i * lengthof(FIELDNORM_DECODE_TABLE)];
+
+		if (avg_doc_lens[i] > 0.0f)
+			fill_len_norms(len_norms, b, avg_doc_lens[i]);
+	}
+
+	for (i = 0; i < filter_set.count; i++)
+		tp_boolean_filter_open_source(filter_set.filters[i], memtable_source);
+
+	/*
+	 * Resolve every (field, term) pair before scoring anything: document
+	 * frequencies are corpus-wide, so they must combine the memtable and
+	 * all segments before the first posting is weighted.
+	 */
+	states			= palloc_array(TpTermState, term_capacity);
+	all_terms		= palloc_array(TpTermState *, term_capacity);
+	scoring_terms	= palloc_array(TpTermState *, term_capacity);
+	candidate_terms = palloc_array(TpTermState *, term_capacity);
+
+	for (c = 0; c < ranking->clause_count; c++)
+	{
+		const TpScoringClause *clause = &ranking->clauses[c];
+		uint32				  *doc_freqs;
+
+		if (clause->term_count <= 0)
+			continue;
+
+		doc_freqs = palloc_array(uint32, clause->term_count);
+		tp_batch_get_unified_doc_freq(
+				memtable_source,
+				index,
+				clause->field_id,
+				clause->terms,
+				clause->term_count,
+				snapshot,
+				doc_freqs);
+
+		for (i = 0; i < clause->term_count; i++)
+		{
+			TpTermState *ts;
+
+			/* No posting anywhere: no candidate and no contribution. */
+			if (doc_freqs[i] == 0)
+				continue;
+
+			ts			 = &states[term_count];
+			ts->term	 = clause->terms[i];
+			ts->field_id = clause->field_id;
+			ts->idf		 = tp_calculate_idf((int32)doc_freqs[i], total_docs);
+			ts->avg_doc_len = avg_doc_lens[clause->field_id];
+			ts->weight		= clause->weight;
+			ts->query_freq	= (clause->query_frequencies != NULL)
+									? clause->query_frequencies[i]
+									: 1;
+			ts->required	= false;
+			ts->len_norms	= ts->avg_doc_len > 0.0f
+									? &field_len_norms
+											  [clause->field_id *
+											   lengthof(FIELDNORM_DECODE_TABLE)]
+									: NULL;
+
+			all_terms[term_count++] = ts;
+
+			/*
+			 * A zero weight, or a field no document ever populated,
+			 * contributes exactly zero.  Such a term can never drive a
+			 * WAND pivot, so it is enumerated separately as a
+			 * candidate-only term.
+			 */
+			if (ts->weight > 0.0 && ts->avg_doc_len > 0.0f)
+				scoring_terms[scoring_count++] = ts;
+			else
+				candidate_terms[candidate_count++] = ts;
+		}
+
+		pfree(doc_freqs);
+	}
+
+	tp_topk_init(&heap, max_results, CurrentMemoryContext);
+
+	/* Memtable postings: no skip index, so every posting is visited. */
+	if (term_count > 0)
+		score_memtable_multi_term(
+				&heap,
+				memtable_source,
+				all_terms,
+				term_count,
+				k1,
+				b,
+				false,
+				&filter_set,
+				NULL,
+				NULL);
+
+	/* Immutable segments: WAND per segment, then zero candidates. */
+	for (root = 0; term_count > 0 && root < snapshot->root_count; root++)
+	{
+		TpSegmentReader *reader;
+		HTAB			*scored_docs = NULL;
+
+		CHECK_FOR_INTERRUPTS();
+
+		reader = tp_segment_open(index, snapshot->roots[root]);
+		if (reader == NULL)
+			break;
+
+		/*
+		 * Every scored document's CTID is resolved before it enters
+		 * the heap, so give the reader the sliding CTID-map window
+		 * the exhaustive scorer uses.  WAND visits doc IDs in
+		 * ascending order within a segment, so the window advances
+		 * monotonically and costs a couple of page reads per
+		 * thousand documents.
+		 */
+		tp_segment_enable_ctid_lookup_cache(reader);
+
+		for (i = 0; i < filter_set.count; i++)
+			tp_boolean_filter_open_segment(filter_set.filters[i], reader);
+
+		if (candidate_count > 0)
+		{
+			HASHCTL hash_ctl;
+
+			memset(&hash_ctl, 0, sizeof(hash_ctl));
+			hash_ctl.keysize   = sizeof(uint32);
+			hash_ctl.entrysize = sizeof(uint32);
+			hash_ctl.hcxt	   = CurrentMemoryContext;
+			scored_docs		   = hash_create(
+					   "BMW Scored Segment Docs",
+					   256,
+					   &hash_ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		}
+
+		if (scoring_count > 0)
+			score_segment_multi_term_bmw(
+					&heap,
+					reader,
+					scoring_terms,
+					scoring_count,
+					k1,
+					b,
+					false,
+					scored_docs,
+					&filter_set,
+					NULL,
+					NULL);
+
+		/*
+		 * Zero-contribution clauses can only take a slot while the
+		 * heap threshold is still zero: either the heap has room, or
+		 * it is full of score-zero entries one of which a lower CTID
+		 * can evict.  A positive threshold dominates every
+		 * score-zero candidate, so the pass is pure waste then.
+		 *
+		 * A zero threshold is also exactly the condition under which
+		 * the scoring pass above pruned nothing (every positive
+		 * bound beats a zero threshold, and the block-max skip needs
+		 * a bound below it), so `scored_docs` holds every document
+		 * the scoring terms could have scored and this pass adds
+		 * only genuinely score-zero documents.
+		 */
+		if (candidate_count > 0 && tp_topk_threshold(&heap) == 0.0)
+			fill_segment_zero_candidates(
+					&heap,
+					reader,
+					candidate_terms,
+					candidate_count,
+					scored_docs,
+					&filter_set);
+
+		if (scored_docs != NULL)
+			hash_destroy(scored_docs);
+
+		for (i = 0; i < filter_set.count; i++)
+			tp_boolean_filter_close_segment(filter_set.filters[i]);
+
+		tp_segment_close(reader);
+	}
+
+	/*
+	 * Exact zero-score tail: a document every filter accepts is a
+	 * result even when nothing ranked it.  Only reachable while the
+	 * threshold is zero, which is also what makes it exact -- see
+	 * fill_boolean_tail().
+	 */
+	if (filter_set.count > 0 && tp_topk_threshold(&heap) == 0.0)
+		fill_boolean_tail(
+				&heap, index, memtable_source, snapshot, &filter_set);
+
+	for (i = 0; i < filter_set.count; i++)
+		tp_boolean_filter_free(filter_set.filters[i]);
+	if (filter_set.filters != NULL)
+		pfree(filter_set.filters);
+
+	/*
+	 * No deferred CTIDs to resolve: every entry was inserted with its
+	 * heap-tuple CTID already known, which is what makes the
+	 * (score DESC, CTID ASC) ordering exact across sources.  The caller's
+	 * context can outlive many rescans, so release this pass's scratch.
+	 */
+	result_count = tp_topk_extract(&heap, result_ctids, result_scores);
+	tp_topk_free(&heap);
+	pfree(states);
+	pfree(all_terms);
+	pfree(scoring_terms);
+	pfree(candidate_terms);
+	pfree(field_len_norms);
+	return result_count;
+}
+
+int
+tp_score_filtered_bmw(
+		TpLocalIndexState	*local_state,
+		Relation			 index,
+		const TpSearchQuery *query,
+		int					 max_results,
+		ItemPointer			 result_ctids,
+		float8				*result_scores)
+{
+	TpScoringSnapshot *scoring;
+	TpDataSource	  *memtable_src;
+	int				   count;
+
+	/* Every ranked and filter term is read, so build no term filter. */
+	scoring = tp_scoring_snapshot_get(index, NULL, 0, &memtable_src);
+	if (memtable_src == NULL)
+		memtable_src = tp_memtable_source_create_for_snapshot(
+				local_state,
+				index,
+				&scoring->graph->memtable,
+				scoring->recovery,
+				NULL,
+				0);
+	count = score_filtered_bmw(
+			local_state,
+			index,
+			scoring->graph,
+			memtable_src,
+			query,
+			max_results,
+			result_ctids,
+			result_scores);
+	if (memtable_src != NULL)
+		tp_source_close(memtable_src);
+	return count;
 }

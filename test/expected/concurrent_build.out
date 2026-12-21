@@ -45,11 +45,11 @@ SELECT COUNT(*) = 1 AS no_duplicates FROM (
 EXPLAIN (COSTS OFF) SELECT id FROM cic_basic
 ORDER BY content <@> to_bm25query('database', 'cic_basic_idx')
 LIMIT 3;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using cic_basic_idx on cic_basic
-         Order By: (content <@> 'cic_basic_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.cic_basic_idx:database'::bm25query)
 (3 rows)
 
 --------------------------------------------------------------------------------

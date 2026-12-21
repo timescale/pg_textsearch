@@ -107,6 +107,20 @@ assert_insert_search() {
   assert_equal "$table insert search" 1 "$found"
 }
 
+assert_field_search() {
+  local port="$1" expected="$2"
+  local results
+  results="$(scalar_on "$port" "
+    SET enable_seqscan = off;
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('title', 'run')) LIMIT 1;
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('body', 'cheval')) LIMIT 1;
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('tag', 'walk')) LIMIT 1;")"
+  assert_equal "field-specific ranking" "$expected" "$results"
+}
+
 stop_servers() {
   as_pg "$OLD_BINDIR/pg_ctl" -D "$OLD_DATA" stop -m immediate \
     >/dev/null 2>&1 || true
@@ -177,6 +191,13 @@ psql_on "$OLD_PORT" -q -c "
   INSERT INTO custom_docs VALUES (1, 'running fox'), (2, 'walking dog');
   CREATE INDEX custom_idx ON custom_docs USING bm25(content)
     WITH (text_config = 'text_config_upgrade.english_cfg');
+  CREATE TABLE field_docs (id int, title text, body text, tag text);
+  INSERT INTO field_docs VALUES (1, 'running', 'autre', 'other'),
+      (2, 'other', 'chevaux', 'other'), (3, 'other', 'autre', 'walking');
+  CREATE INDEX field_idx ON field_docs USING bm25(
+      title, body text_bm25_ops (text_config = 'pg_catalog.french'),
+      tag text_bm25_ops (text_config = 'text_config_upgrade.english_cfg'))
+    WITH (text_config = 'english');
   CREATE UNLOGGED TABLE unlogged_docs (id integer PRIMARY KEY, content text);
   INSERT INTO unlogged_docs VALUES (1, 'running fox'), (2, 'walking dog');
   CREATE INDEX unlogged_idx ON unlogged_docs USING bm25(content)
@@ -184,6 +205,7 @@ psql_on "$OLD_PORT" -q -c "
 named_before="$(ranked_ids "$OLD_PORT" named_docs named_idx)"
 custom_before="$(ranked_ids "$OLD_PORT" custom_docs custom_idx)"
 unlogged_before="$(ranked_ids "$OLD_PORT" unlogged_docs unlogged_idx)"
+assert_field_search "$OLD_PORT" $'1\n2\n3'
 as_pg "$OLD_BINDIR/pg_ctl" -D "$OLD_DATA" stop -m fast -w
 
 echo "Installing the candidate binary for PostgreSQL $NEW_PG_VERSION"
@@ -228,6 +250,13 @@ assert_equal "unlogged index results" "$unlogged_before" \
 assert_insert_search "$NEW_PORT" named_docs named_idx 3
 assert_insert_search "$NEW_PORT" custom_docs custom_idx 3
 assert_insert_search "$NEW_PORT" unlogged_docs unlogged_idx 3
+assert_field_search "$NEW_PORT" $'1\n2\n3'
+psql_on "$NEW_PORT" -q -c "
+  DELETE FROM field_docs;
+  INSERT INTO field_docs VALUES (4, 'running', 'autre', 'other'),
+      (5, 'other', 'chevaux', 'other'), (6, 'other', 'autre', 'walking');"
+psql_on "$NEW_PORT" -q -c 'VACUUM field_docs;'
+assert_field_search "$NEW_PORT" $'4\n5\n6'
 
 legacy_error="$BASE_DIR/legacy-error.txt"
 if psql_on "$NEW_PORT" -q -c "

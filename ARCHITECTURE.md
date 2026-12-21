@@ -44,6 +44,10 @@ extension publishes the old tail's link and the new tail pointer atomically.
 The write raises an index-corruption error with a `REINDEX` hint rather than
 spinning while holding the per-index lock.
 
+Lazy `VACUUM` takes no transaction ID, so its commit need not flush WAL.
+A crash can undo its alive-bit updates or a spill. The heap still filters
+dead rows and a later `VACUUM` repeats the work.
+
 Queries compose postings from the memtable and all published segments. Each
 live heap TID occurs in at most one published segment. Segment-local numeric
 `doc_id` values may repeat across segments. This disjointness permits merge and
@@ -138,6 +142,175 @@ No LWLock is held between rows or cursor fetches; the executor's heap
 snapshot protects retired pages from
 reclaim. Executor memory-context cleanup releases the captured generations,
 including on errors and nested execution.
+
+## Multi-Field Indexes
+
+The [SQL interface](README.md#multi-field-ranking) names fields by their
+index column names; `bm25_query()` resolves each name when it builds the
+query. On disk, a field ID is the zero-based position in the index
+(`uint16`).
+An index can mix `text` and `text[]`. The field count is limited by
+`INDEX_MAX_KEYS` and the space for descriptors, statistics and configuration
+names on the metapage: 32 fields by default, 25 with 4 KiB blocks.
+
+Operator class support function 10 reads each field's `text_config` option.
+Fields without an override inherit the index setting at build time.
+`ALTER INDEX` doesn't rewrite the descriptors. The v10 metapage saves each
+configuration's schema and name because `pg_upgrade` can reassign built-in
+OIDs. A valid custom OID survives a rename. The first name pair occupies
+the same bytes as on named v9 pages. For v9 pages without names, see the
+[upgrade notes](UPGRADING.md#v170-in-development).
+
+V6 segments sort the dictionary by field, then lexeme. Immediately after
+the field statistics, one `uint32` per field gives its first term ordinal.
+The next start, or the segment's term count, ends the range. Equal bounds
+mean the field has no terms. This avoids tagging every dictionary string.
+V3 through V5 dictionaries belong entirely to field zero.
+
+Each indexed row counts once toward the document count used for IDF, even if
+no field emits a term. A multi-field index averages each field's length
+over rows that contributed terms to that field. Single-field indexes keep
+counting empty rows in the average. The document map stores quantized
+lengths in field order, so a merge can't recover exact token counts from
+individual rows. `VACUUM` marks rows dead but leaves the statistics stale
+until merge or compaction.
+
+### Ranking and standalone scoring
+
+`a <@> bm25_query('articles_bm25', ...)` scores the row `a`. PostgreSQL
+orders an index scan only by `indexed_expression <op> query`, so before
+planning, `src/planner/row_score.c` replaces the row with one of the index's
+keys on that row. In `ORDER BY` it uses the first key, which the rules
+below bind to every requested field. A single clause elsewhere uses the
+key it names. The row must belong to a table in the same query that the
+index covers, or to a partition or inheritance child of it; a child's
+columns are matched by name. Lowering also replaces the index name with the
+resolved index's qualified name, so the plan stays bound to that index even
+if a same-named index later shadows it; the plan depends on the index and
+its table.
+
+Outside `ORDER BY`, lowering needs one clause with a field name known at
+planning time. If the planner cannot lower the expression, the row operator
+raises an error when evaluated. `bm25_query()` validates the field names.
+The lowered score uses the key's index collation, so a `varchar`, domain
+or `COLLATE` key still matches its ordered index scan.
+
+Lowering uses a private binary-compatible relabel from `bm25rowquery`
+to `bm25query` to reuse the existing index operator and scorer. SQL does
+not expose that cast or accept a column operand for a `bm25rowquery`.
+In an ordered scan or ranked heap fallback, a NULL field contributes
+zero. In standalone single-field scoring, a NULL key gives NULL.
+
+The planner follows sort expressions through each query's target list.
+It can reuse the ordered scan's score for an identical projection in that
+scope via the internal `bm25_get_current_score()`. Other expressions run
+standalone, which raises `FEATURE_NOT_SUPPORTED` for multiple clauses.
+Row locks and `UPDATE`, `DELETE` or `MERGE` also rule out multi-clause
+rankings because the executor rechecks scores.
+
+Both paths analyze each clause with its field's configuration and apply
+the same [chunking rules](README.md#token-and-document-limits). They widen
+each `float4` term score to `float8`, multiply by the weight and sum in
+query order. Fused operations or extended precision can change the last
+bit. Standalone `to_bm25query()` keeps double-precision term arithmetic
+and uses the first field, as do plain search strings.
+
+An ordered scan returns posting hits, including hits whose weight is zero
+or underflows. It breaks ties by ascending CTID. If the scan applies an
+`@@` filter, every row that passes qualifies. Rows without a ranking hit
+score zero. A heap sort can include nonmatches at zero even without a
+filter. It leaves ties unordered, so `LIMIT` can select different rows.
+
+Each Boolean scan uses one field's postings. Its `text_config` must match
+`default_text_search_config`. Combining `@@` with ranking in the scan
+requires constant queries. Phrases, prefixes, weight restrictions and
+pure exclusions can force a separate sort, as can filters across fields.
+
+### Index selection and permissions
+
+`bm25_query()` is `STABLE`. A generic plan can bind a literal index name
+in the constructor even when the search text is parameterized. For an
+opaque `bm25rowquery` value in `ORDER BY`, it binds only when exactly one
+eligible BM25 index is visible on the row's relation or its ancestors.
+The scorer checks the value's actual index at execution. Stored values
+keep their index identity; runtime values use the default scan depth and
+backoff.
+
+The planner checks constant queries. For runtime values the scorer checks
+the first field and source relation on first use, even for a NULL ranking
+operand. An empty scan makes no such call. A binary-compatible cast such
+as `varchar` to `text` preserves the column's identity. Rankings on
+unrelated columns fail. Outside `ORDER BY`, an untyped runtime query can
+still score an unrelated column as text, as can an untyped query over a
+cast. A constant untyped query on the bare column fails.
+
+Scoring checks `SELECT` on the columns each requested field reads,
+including expression inputs and zero-weight fields. It skips unrequested
+fields. A row operand is a whole-row reference, so PostgreSQL also requires
+`SELECT` on every column of its table. Ordered scans use the scanned
+relation's permission checks, which may run as a view owner. Standalone
+scoring checks the current role and also requires access to a partial
+index's predicate columns.
+
+### Inheritance and partitions
+
+Scores use the physical table's index statistics, even when the parent
+contains rows. A substitute index on a sibling, child or chunk must match
+the ordered fields, expressions, predicate and stored `text_config`, `k1`
+and `b`. PostgreSQL can [attach a partition](README.md#partitioned-tables)
+without checking those settings. A parent missing an attached index can
+still serve an attached leaf, but fails on an unattached one.
+
+The planner needs a known source or a `tableoid` from the same scan.
+A literal OID isn't proof. Projections must preserve the source, even
+in recursive queries. Without row identity, a scalar query naming an
+empty parent can use its only descendant. But it can't choose among
+several. For a group, matching minimum and maximum `tableoid` values prove
+that all rows come from one leaf without splitting the group. A `HAVING`
+condition that needs this check must stay above grouping.
+
+When statistics depend on the source, each `UNION` arm must establish it.
+Either side of `INTERSECT` can prove it. Only the left side of `EXCEPT`
+supplies output rows.
+The planner checks each bare column against its own relation before
+parameter substitution. It can use partition pruning on that arm's
+constant restrictions. A materialized CTE shares one computed score;
+inlined references can use different fields.
+
+### Weights and SQL functions
+
+`bm25_field()` is `IMMUTABLE PARALLEL SAFE`, so implicit conversions to
+`double precision` must be too. Otherwise write `weight::double precision`.
+Stored expressions such as generated columns also need an explicit cast
+for function casts on collatable inputs: folding a `CASE` can erase the
+original collation before the planner hook sees it.
+
+For ordinary queries the planner exposes these casts before folding,
+preserving the domain and column collation as an explicit cast would.
+It follows `pg_depend` to expand defaults that supply weights and records
+cast dependencies so a replacement invalidates cached plans. SQL wrappers
+that would lose these dependencies or change a score's role keep their
+own plan. The planner checks table function bodies with typed placeholders
+to avoid evaluating caller arguments. It skips inlining when signatures
+are ambiguous or a PostgreSQL 19 support callback could change the plan.
+
+### Query text formats
+
+The `bm25query` format `pg_textsearch.query.v2:<index>:<literal payload>`
+preserves the original query text. The `bm25rowquery` format
+`pg_textsearch.query.v3:<index>:{<field>:<weight>:<text>;...}`
+writes each field as an SQL identifier, quoted when needed, and escapes `;`
+and `\` in it and in the clause text. Values are stored by field position,
+so the output shows a field's current name. A v3 value must name its index;
+a v2 value's index is empty for an indexless value. The index is a quoted
+schema-qualified name for an existing index, or `[oid=N]` for a dropped
+one, whose fields then print as `[field=N]`. Only a colon outside
+identifier quotes separates the name from the payload. The named index must
+exist when the value is read.
+
+The parser rejects malformed versioned input. Unmarked input still splits
+at the first colon and takes the payload literally, including braces and
+backslashes. The binary layout of older values is unchanged.
 
 ## Memtable Cache
 

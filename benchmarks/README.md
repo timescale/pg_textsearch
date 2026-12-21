@@ -5,8 +5,9 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 ## Quick Start
 
 ```bash
-# Run Cranfield benchmark (quick validation, ~1400 docs)
-./runner/run_benchmark.sh cranfield
+# From benchmarks/, against an existing disposable database with the
+# installed extension preloaded. WARNING: drops Cranfield benchmark tables.
+PGHOST=localhost PGPORT=5433 PGDATABASE=pgts_bench bash run_cranfield.sh
 
 # Run MS MARCO benchmark (8.8M passages) - requires download
 ./runner/run_benchmark.sh msmarco --download --load --query
@@ -14,7 +15,7 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 # Run Wikipedia benchmark
 ./runner/run_benchmark.sh wikipedia --download --load --query
 
-# Run all benchmarks
+# Run download-backed suites (run Cranfield separately as above)
 ./runner/run_benchmark.sh all
 
 # Measure the filtered-seed top-K optimization (synthetic, no download)
@@ -24,9 +25,309 @@ Performance benchmarks for the pg_textsearch BM25 full-text search extension.
 python3 run_build_memory.py
 ```
 
+## Comparing a PR against its base
+
+The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
+By default it runs **full MS MARCO (8,841,823 passages) and Simple Wikipedia
+(100,000 articles)**, matching the existing nightly corpora.
+Each dataset builds two reviewed, full upstream commit SHAs on its own
+disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
+PR comments require explicit opt-in and an activated trusted reporter.
+The existing `baseline` suite is PostgreSQL GIN, not an
+earlier pg_textsearch revision.
+
+Review both exact commits before dispatching: the runner builds their code
+and executes their installation scripts. Only commits reachable from fetched
+upstream branches are accepted; fork-only PR heads are not supported. The
+comparison job has read-only repository permissions and no persisted checkout
+credentials. Never add write tokens or secrets to it.
+
+```bash
+# Get exact upstream PR revisions, then review them.
+gh pr view <PR-number> --repo timescale/pg_textsearch \
+  --json baseRefOid,headRefOid
+
+# Substitute the reviewed full 40-character SHAs. --ref selects the harness.
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
+# Optional individual runs; explicitly select dataset and size.
+# The existing wikipedia_size input is reused for BOTH comparison datasets.
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
+# Deprecated correctness/debug smoke only, not a performance benchmark
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=cranfield \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+```
+
+Open the run's **Summary** for the median milliseconds/query and percentage
+change (positive means slower). Download each dataset's
+`revision-comparison-<dataset>-*` artifact for all three samples per arm,
+query correctness results, corpus
+and harness checksums, effective settings, binary identities and build/server
+logs. Invalid or interrupted runs do not produce a successful comparison;
+available diagnostics are uploaded even on failure. No comparison results
+are written to the historical dashboard.
+
+Compatibility fixes the common PostgreSQL settings and
+`pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
+separately as `extension_settings` provenance, not required to match:
+adding/removing a GUC or retuning a default is part of the revision being
+measured. Ranking validation must still pass.
+
+Legacy manual full/insert runs default to compression on, matching nightly.
+Explicit compression-off runs retain summaries/artifacts but do not publish
+to the compressed historical dashboard series. Publication readiness is
+captured after successful production/extraction/formatting, before uploads
+and summaries; a failed publisher does not suppress later valid series.
+
+### Posting comparison results to a PR
+
+Comparisons remain **artifacts-only by default**. After the reporter is on
+the default branch, request a PR comment explicitly:
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f publish_comparison=true \
+  -f compare_base=<current-base-SHA> -f compare_head=<current-PR-head-SHA>
+```
+
+`dry_run=true` overrides that opt-in. Scheduled/other suites never request
+comparison comments. Builds still have only `contents: read`, no secrets
+and no persisted checkout credentials. Never give candidate-code jobs a
+PR write token or use `pull_request_target` to execute candidate code.
+
+`.github/workflows/benchmark-report.yml` is a separate
+[`workflow_run` reporter](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run).
+**Activation requires it and its Python helpers on the default branch.**
+Adding it only to an unmerged PR cannot trigger it as trusted code. Before
+that deployment, local read-only verification and simulated API tests do
+not prove live bot posting. Repository policy must also permit the requested
+PR-comment permission; no policy bypass or alternate write credential is
+provided.
+
+The reporter checks out only the trusted default branch `main`, never the
+candidate or artifact scripts. Only this job receives `actions: read`,
+`contents: read` and `pull-requests: write`. It authenticates repository,
+workflow identity/path, successful dispatch/run/attempt, successful complete
+dataset jobs, one open upstream PR, exact current head and default-branch
+base through GitHub APIs. Forks, stale revisions and partial reruns fail
+closed. Older retained attempt artifacts are ignored, never substituted.
+
+Publish intent, workload selection and both SHAs are encoded in GitHub's
+run name, not trusted from a result manifest. The source run's immutable
+workflow bytes must equal the trusted reporter checkout's workflow bytes.
+This authenticates the opt-in/dry-run expression; a candidate-modified
+workflow cannot forge authorization in an artifact. If a PR changes that
+workflow, dispatch from `main` with the PR SHA as `compare_head` instead.
+Benchmark evidence is still self-reported: artifact checks do not prove
+that candidate code honestly measured performance or correctness.
+
+Artifact names/provenance and GitHub's SHA-256 archive digest are checked.
+ZIPs are read in memory, never extracted: at most 8 MiB compressed, 64
+members and 64 MiB total declared uncompressed, with at most 8 MiB per JSON.
+Traversal/duplicate paths, symlinks, encryption, duplicate JSON keys,
+excessive nesting/collections, nonfinite numbers and incomplete or
+incompatible reports are rejected. The trusted helper recomputes all shown
+medians/deltas. Only fixed labels/prose, validated counts/numbers and exact
+SHAs enter comments; artifact Markdown, query text and URLs are not copied.
+Oversized diagnostics can prevent a comment without discarding the source
+run's retained artifacts.
+
+The reporter serializes its writes and upserts one versioned-marker comment
+owned by `github-actions[bot]`. It never edits human/manual comments or
+another bot's comments; duplicate/malformed bot markers fail closed. Newer
+run numbers/attempts cannot be overwritten by older runs. PR/run state and
+comment ownership/content are rechecked before editing; a revision change
+detected immediately after writing withdraws the measurements. GitHub has
+no atomic PR-head-plus-comment transaction, and subsequent commits do not
+automatically remove historical comments; every comment names its exact
+covered revisions.
+
+Maintainers can inspect an opted-in run without permitting HTTP writes:
+
+```bash
+python3 benchmarks/runner/report_comparison.py --dry-run --run-id <run-id>
+```
+
+Use the reviewed checkout matching the trusted workflow. Authentication
+uses `GH_TOKEN`/`GITHUB_TOKEN` or the local `gh auth token`; tokens are never
+sent to signed artifact-download hosts. `--run-id` without `--dry-run` is
+rejected. Normal publishing requires the trusted `workflow_run` context.
+Until activated and verified, any maintainer-posted measurements must be
+explicitly labeled manual. A benchmark-pipeline change is not a product
+optimization; small movements do not establish a speedup or regression.
+
+### Workload sizes, validation and resource limits
+
+`dataset=all` selects full MS MARCO and 100K Simple Wikipedia,
+independently of `wikipedia_size`. These are the largest existing corpora
+that fit the standard runner admission budgets: full MS MARCO needs
+28 GiB free; full English Wikipedia needs 160 GiB and is normally
+infeasible. Simple Wikipedia does not provide a million eligible articles.
+Choose an individual dataset to change its size.
+
+**Cranfield and 10K subsets are deprecated as performance benchmarks.**
+They remain explicitly selectable only for correctness/debug smoke tests,
+not informative speedup/regression evidence, and are absent from comparison
+defaults. Historical nightly series and legacy scheduled workloads are
+preserved, not deleted or silently rewritten.
+
+The two matrix jobs may run in parallel, but each has a different hosted
+VM, checkout, installed extension and private cluster/socket directories.
+Within each job base and head run sequentially on that same VM, with
+isolated arm state. There is no cross-dataset shared installation or data
+cache. `fail-fast: false` lets the other datasets finish if one fails; each
+has its own summary, report and always-upload diagnostics. No combined
+latency average or cross-dataset performance verdict is produced.
+
+For Cranfield, comparison uses the checked-in 1,400-document corpus and all
+225 actual query IDs. Each query must use the BM25 index and match a full-corpus
+standalone oracle before timing: top-10 scores, cardinality and returned
+document/score association. Ties may return different document IDs.
+
+MS MARCO and Wikipedia use their existing loaders and all 800 existing
+bucketed queries, not Cranfield or a replacement synthetic workload. Query
+setup is reused without the legacy random warmup/timing loops. Every query
+must use the index; every returned document's score is checked against
+standalone scoring. Additionally, the first query ID in each of the eight
+buckets is checked against a full-corpus standalone top-10 oracle. This is
+**sampled exhaustive correctness coverage**, not an exhaustive 800-query
+oracle. All 800 queries' ranked scores/cardinalities must also match between
+base and head. Empty results remain in the manifest and are compared.
+Intentional ranking changes invalidate the performance-only comparison.
+
+| Comparison | Explicit sizes | Corpus |
+|---|---|---|
+| Cranfield (deprecated smoke only) | 1,400 | Checked-in collection |
+| MS MARCO | `10K`, `100K`, `1M`, `full` | Ordered passage prefix, or all 8,841,823 passages |
+| Wikipedia | `10K`, `100K`, `full` | Pinned Simple Wikipedia prefix, or full English Wikipedia |
+
+Wikipedia `1M` is rejected: the existing subset downloader uses Simple
+Wikipedia, which does not contain one million eligible articles. Full
+English Wikipedia is a **different workload**, not an enlarged Simple
+Wikipedia prefix. Never compare metrics across different datasets/sizes.
+The prepared TSV checksum, exact row/byte count, requested size, preparation
+time and source identity are retained in `dataset.json`. A short download
+fails instead of being silently treated as the requested size.
+
+Larger runs are optional and can be costly. MS MARCO downloads the full
+1,035,009,698-byte archive even for a prefix. The pinned Simple Wikipedia
+archive is 348,092,888 bytes (source HEAD observations, December 2026).
+Prior full MS MARCO artifacts observed a 6.15 GB table plus 2.55 GB BM25
+index; arbitrary candidate revisions can use more. Admission guards require
+12 GiB free for MS MARCO prefixes, 28 GiB for full MS MARCO, 8 GiB for
+Simple Wikipedia, and 160 GiB for full English Wikipedia (XML, extraction,
+TSV, database/WAL). These are conservative guards, **not measured upper
+bounds or completion guarantees**. Full English is normally infeasible on
+standard hosted runners and fails with free/required bytes before downloading;
+it never falls back to Simple Wikipedia. There is no larger-runner routing.
+Each stopped arm's private cluster is deleted before loading the next arm.
+Both arms consume the exact same once-prepared corpus and query harness.
+
+Cranfield retains a 25-minute comparison-step limit and 30-minute job limit.
+MS MARCO/Wikipedia, including both default jobs, have a 300-minute
+comparison-step limit and 330-minute job limit;
+individual commands are
+capped at 75 minutes and the combined SQL preflight/warmup/timing statement
+at 60 minutes. Timeouts fail, never report partial samples as success.
+Logs/initial incomplete JSON survive step cancellation when artifact upload
+can run; forced job cancellation or runner disk exhaustion can prevent
+uploads. Per-arm database bytes, load/index duration and remaining disk are
+retained for successful arms. Full-size runtime has not been calibrated.
+
+Scale selection evidence: the successful
+[2026-12-16 nightly](https://github.com/timescale/pg_textsearch/actions/runs/49731373556)
+used full MS MARCO and 100K Wikipedia. Its full benchmark job took
+15m27s: MS MARCO benchmark 5m14s, download 19s; Wikipedia preparation
+4m05s. These are **not paired-comparison runtime estimates**: the comparison
+builds/loads twice and runs standalone oracles absent from nightly timing.
+The longer limits accommodate those checks. Larger corpora alone do not
+eliminate noise.
+
+The [paired default validation](https://github.com/timescale/pg_textsearch/actions/runs/49771625695)
+passed on PostgreSQL 17.12: full MS MARCO **2h10m34s**, 100K Wikipedia
+**13m20s**, **2h10m49s** overall. This is a deliberate manual, longer-running
+comparison, not an automatic per-PR benchmark. Base was
+`c636671d8be0805065c95f7cfb67df0d334b0c88`; candidate/harness was
+`064414a0c0fb1b7d5c9d1956ffd1c597726be4f3`.
+Both reports were digest-checked and independently recomputed from their
+arm results with the trusted validator. All 800 queries, eight full-corpus
+oracles and three timing passes completed in both arms of each workload.
+
+MS MARCO's prepared TSV was 3,061,567,852 bytes; each private arm database
+was 12,673,373,875 bytes, with over 73.2 GB disk free after loading. Serial
+load/index time was 15m42s / 16m12s; correctness checks and the second arm
+explain why the complete comparison takes much longer than nightly timing.
+Wikipedia's 100K TSV was 110,670,990 bytes; databases were about 149.7 MB,
+with over 88.5 GB free after loading. These observations establish feasibility
+on those runners, not arbitrary-candidate resource guarantees or calibrated
+performance-regression thresholds.
+
+Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
+
+| Dataset | Rows / prepared TSV bytes | Queries / returned rows per pass | Comparison job |
+|---|---|---|---|
+| [MS MARCO `10K`](https://github.com/timescale/pg_textsearch/actions/runs/49308022274) | 10,000 / 3,224,289 | 800 / 7,339 | 3m40s |
+| [Simple Wikipedia `10K`](https://github.com/timescale/pg_textsearch/actions/runs/49308032444) | 10,000 / 22,664,422 | 800 / 8,000 | 7m40s |
+
+Both arms completed all three passes and eight full-corpus oracle checks.
+MS MARCO's 52 empty-query results were retained. Preparation took 28.29s
+and 212.74s respectively; private database sizes were 16,586,419 and
+34,330,291 bytes per arm. The runners initially had about 90.1 and 93.2 GB
+free, far below the full-English admission budget. These checks verify the
+pipeline, not a speedup or a full-size capacity/runtime claim. The larger
+default validation above supersedes them for scale selection.
+
+This is **report-only**, not a merge gate or a full-scale performance claim.
+JIT is disabled in this fixed protocol. Each arm has one serial index build,
+one full-query warmup after correctness checks, and three warm sequential
+query passes. Base always runs first.
+The metric includes server-side query-loop overhead, not client/network
+latency. Runner/cache/order noise is not calibrated; repeated passes are
+not independent builds. There is no invented regression threshold.
+The manual compression/profile/scaling switches do not alter this fixed
+protocol. This common comparison timing loop is not identical to the legacy
+nightly percentile/weighted reports. Full nightly suites remain separate.
+
+Run the lightweight parser/comparison checks locally (Bash, Python 3 and
+`bc` required), from the repository root:
+
+```bash
+python3 -m unittest discover -s benchmarks/runner -v
+```
+
 ## Datasets
 
-### Cranfield Collection (Quick Validation)
+### Multi-Field SQL Gold Set (No Download)
+
+Five queries over eight documents check field weights, stemming, empty
+fields and ties. From the repository root, compare the SQL reference with
+the checked-in CSV, then check the BM25 index scan:
+
+```bash
+psql -Xq -v ON_ERROR_STOP=1 -v emit=1 \
+    -f benchmarks/sql/multi_field_gold.sql |
+    diff --strip-trailing-cr -u benchmarks/expected/multi_field_gold.csv -
+
+# Requires pg_textsearch installed and preloaded
+psql -Xq -v ON_ERROR_STOP=1 -f benchmarks/sql/multi_field_gold.sql
+```
+
+`multi_field_bm25_reference()` in `test/sql/validation.sql` generates the
+scores without using the extension. The CSV records positive BM25 scores
+rounded to four decimals. `<@>` returns their negatives. Both commands
+roll back their changes.
+
+### Cranfield Collection (Deprecated Performance Benchmark)
+- **Status:** Correctness/debug smoke only; not a performance default.
 - **Size:** 1,400 aerodynamics abstracts, 225 queries
 - **Purpose:** Quick validation of BM25 correctness and basic performance
 - **Time:** ~1-2 minutes total
@@ -37,6 +338,71 @@ python3 run_build_memory.py
 - **Source:** [Microsoft MS MARCO](https://microsoft.github.io/msmarco/)
 - **Download:** ~2GB compressed
 - **Time:** Index build may take 30+ minutes depending on hardware
+
+### MS MARCO v2 Title/Body (Optional Multi-Field)
+
+Use the [MS MARCO v2 document corpus][msmarco-v2] (32.3 GiB) and its
+dev1 queries. This example takes the first 1,000 documents and 100 queries.
+Run it from the repository root on the database server with Python 3.10+,
+`psql` and pg_textsearch built from this checkout and preloaded. Use a
+disposable database and new output directories.
+
+```bash
+data=benchmarks/datasets/msmarco-v2/data
+mkdir -p "$data"
+base=https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking
+curl -fL --retry 3 "$base/msmarco_v2_doc.tar" \
+    -o "$data/msmarco_v2_doc.tar"
+curl -fL --retry 3 "$base/docv2_dev_queries.tsv" \
+    -o "$data/docv2_dev_queries.tsv"
+
+runner=benchmarks/datasets/msmarco-v2/multi_field.py
+python3 "$runner" prepare \
+    --corpus "$data/msmarco_v2_doc.tar" \
+    --queries "$data/docv2_dev_queries.tsv" \
+    --output "$data/title-body-1k" --limit 1000 --query-limit 100
+
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=msmarco_multifield
+createdb "$PGDATABASE"
+hardware="$(uname -a; lscpu; free -h; lsblk -d -o NAME,MODEL,SIZE,ROTA)"
+python3 "$runner" run --data "$data/title-body-1k" \
+    --output benchmarks/results/title-body-1k \
+    --extension-revision "$(git rev-parse HEAD)" --hardware "$hardware" \
+    --top-k 10 --repetitions 5
+```
+
+Set `PGUSER` and use `.pgpass` if needed. Specify the database with
+`PGDATABASE`, `PGSERVICE` or `--dbname`. The runner leaves the
+`pgts_mf_bench` schema in place even on a partial load. Include any VM or
+container limits in `--hardware`.
+
+`prepare` hashes the entire archive and records the selection and CSV
+checksums in `manifest.json`. It rejects NUL characters, including one
+in document 3,543 of the raw corpus. If you filter the input for a larger
+run, record the filter and use `--label` to identify the sample.
+
+One client searches both fields with `english`, `k1=1.2` and `b=0.75`.
+Title matches get twice the weight of body matches. Each query runs once
+to warm the cache, then five times with `EXPLAIN ANALYZE`. Every measured
+plan must use the BM25 index. `summary.json` reports server execution time
+including instrumentation, excluding planning and network time. This
+sample has no relevance judgments.
+
+Keep `run.sql`, `build.csv` (time and sizes), `results.csv` (hits and
+scores) and `samples.csv` (plans and timings) with the manifest and
+summary. Compare runs on the same input, hardware and server settings.
+
+[msmarco-v2]: https://microsoft.github.io/msmarco/TREC-Deep-Learning.html
+
+`make test-multi-field-benchmark` checks the converter without a download.
+To test the SQL runner too, point `PGDATABASE` at a fresh disposable
+database with pg_textsearch preloaded and run:
+
+```bash
+MULTI_FIELD_BENCHMARK_TEST=1 \
+MULTI_FIELD_EXTENSION_REVISION="$(git rev-parse HEAD)" \
+python3 test/scripts/multi_field_benchmark_test.py
+```
 
 ### Wikipedia (Real-World Content)
 - **Size:** Configurable (10K, 100K, 1M, or full ~6M articles)
@@ -69,7 +435,7 @@ The main runner script is `runner/run_benchmark.sh`:
 # Datasets:
 #   msmarco     - MS MARCO Passage Ranking (8.8M passages)
 #   wikipedia   - Wikipedia articles
-#   cranfield   - Cranfield collection (1,400 docs)
+# For Cranfield use bash run_cranfield.sh, not this unified runner.
 #   all         - Run all benchmarks
 
 # Options:
@@ -242,10 +608,12 @@ output. The `read_only_pgbench.*`, `mixed_reader_pgbench.*`, and
 
 ## CI Integration
 
-Benchmarks run automatically:
-- **On PR:** Cranfield only (quick validation)
-- **Nightly:** MS MARCO subset
-- **Weekly:** Full benchmark suite
+The existing workflow provides:
+- **On relevant PR changes:** lightweight benchmark-helper tests, not timings.
+- **Nightly:** existing full MS MARCO / 100K Wikipedia suites and retained
+  legacy Cranfield series.
+- **Manual `compare`:** paired full MS MARCO / 100K Wikipedia by default;
+  deprecated tiny workloads are explicit correctness/debug smoke only.
 
 See `.github/workflows/benchmark.yml` for configuration.
 
@@ -265,7 +633,7 @@ Each run produces:
 
 | Dataset | Expected Time (Release Build) |
 |---------|------------------------------|
-| Cranfield | < 5 seconds |
+| Cranfield (deprecated performance workload) | < 5 seconds |
 | MS MARCO | 15-60 minutes |
 | Wikipedia (100K) | 2-10 minutes |
 | Wikipedia (full) | 1-4 hours |

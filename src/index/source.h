@@ -13,6 +13,8 @@
 
 #include <storage/itemptr.h>
 
+#include "index/fields.h"
+
 /*
  * Columnar posting data for a term.
  * Arrays are parallel - ctids[i] corresponds to frequencies[i].
@@ -39,7 +41,8 @@ typedef struct TpDataSourceOps
 	 * Returns NULL if term not found.
 	 * Caller must free with free_postings().
 	 */
-	TpPostingData *(*get_postings)(TpDataSource *source, const char *term);
+	TpPostingData *(*get_postings)(
+			TpDataSource *source, TpFieldId field_id, const char *term);
 
 	/*
 	 * Free posting data returned by get_postings().
@@ -50,7 +53,8 @@ typedef struct TpDataSourceOps
 	 * Get document length for a CTID.
 	 * Returns -1 if not found.
 	 */
-	int32 (*get_doc_length)(TpDataSource *source, ItemPointer ctid);
+	int32 (*get_doc_length)(
+			TpDataSource *source, TpFieldId field_id, ItemPointer ctid);
 
 	/*
 	 * Get the per-term document frequency without materializing
@@ -59,7 +63,8 @@ typedef struct TpDataSourceOps
 	 * index/htab — this is on the BM25 IDF hot path and must not
 	 * allocate or copy postings.
 	 */
-	uint32 (*get_doc_freq)(TpDataSource *source, const char *term);
+	uint32 (*get_doc_freq)(
+			TpDataSource *source, TpFieldId field_id, const char *term);
 
 	/*
 	 * Invoke callback once for every document known to the source.
@@ -78,19 +83,24 @@ struct TpDataSource
 	const TpDataSourceOps *ops;
 	int32				   total_docs; /* Corpus document count */
 	int64				   total_len;  /* Corpus total length */
+	uint16				   field_count;
+	TpFieldStats		  *field_stats; /* field_count entries */
 };
+
+extern const TpFieldStats *
+tp_source_get_field_stats(TpDataSource *source, TpFieldId field_id);
 
 /*
  * Convenience macros for calling interface methods
  */
-#define tp_source_get_postings(src, term) \
-	((src)->ops->get_postings((src), (term)))
+#define tp_source_get_postings(src, field_id, term) \
+	((src)->ops->get_postings((src), (field_id), (term)))
 #define tp_source_free_postings(src, data) \
 	((src)->ops->free_postings((src), (data)))
-#define tp_source_get_doc_length(src, ctid) \
-	((src)->ops->get_doc_length((src), (ctid)))
-#define tp_source_get_doc_freq(src, term) \
-	((src)->ops->get_doc_freq((src), (term)))
+#define tp_source_get_doc_length(src, field_id, ctid) \
+	((src)->ops->get_doc_length((src), (field_id), (ctid)))
+#define tp_source_get_doc_freq(src, field_id, term) \
+	((src)->ops->get_doc_freq((src), (field_id), (term)))
 #define tp_source_foreach_document(src, callback, arg) \
 	((src)->ops->foreach_document((src), (callback), (arg)))
 #define tp_source_close(src) ((src)->ops->close((src)))
@@ -105,3 +115,7 @@ extern TpPostingData *tp_alloc_posting_data(int32 capacity);
  * Helper to free posting data allocated by tp_alloc_posting_data().
  */
 extern void tp_free_posting_data(TpPostingData *data);
+
+/* Internal regression-test summary used by chain/cache source scaffolds. */
+extern char *
+tp_source_test_summary(TpDataSource *source, const char *case_name);

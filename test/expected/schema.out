@@ -53,9 +53,10 @@ NOTICE:  BM25 index scan: tid=(0,3), BM25_score=-0.4471
 
 -- Reset search_path
 SET search_path = public;
--- Test 3b: A bm25query names an index outside the search path with its
--- schema, so its text reads back as the same index, not as an index of the
--- same name on the search path
+-- Test 3b: Legacy catalogs still use the unversioned output function.
+-- An index outside the search path must read back as the same index.
+CREATE FUNCTION pg_temp.legacy_query_out(bm25query) RETURNS cstring
+  AS '$libdir/pg_textsearch', 'tpquery_out' LANGUAGE C STRICT;
 CREATE TABLE articles (id int, content text);
 CREATE INDEX articles_idx ON articles USING bm25(content)
   WITH (text_config='english');
@@ -63,10 +64,12 @@ NOTICE:  BM25 index build started for relation articles_idx
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
-SELECT to_bm25query('hello', 'docs.articles_idx');
-      to_bm25query       
--------------------------
- docs.articles_idx:hello
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'docs.articles_idx'))
+    ::text::bm25query = to_bm25query('hello', 'docs.articles_idx')
+    AS legacy_reads_back;
+ legacy_reads_back 
+-------------------
+ t
 (1 row)
 
 SELECT to_bm25query('hello', 'docs.articles_idx')::text::bm25query
@@ -77,8 +80,8 @@ SELECT to_bm25query('hello', 'docs.articles_idx')::text::bm25query
 (1 row)
 
 SET search_path = docs, public;
-SELECT to_bm25query('hello', 'articles_idx');
-    to_bm25query    
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'articles_idx'));
+  legacy_query_out  
 --------------------
  articles_idx:hello
 (1 row)
@@ -92,12 +95,6 @@ NOTICE:  BM25 index build started for relation Articles.Idx
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 3 documents, avg_length=2.67
-SELECT to_bm25query('hello', 'docs."Articles.Idx"');
-       to_bm25query        
----------------------------
- docs."Articles.Idx":hello
-(1 row)
-
 SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
     = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
  reads_back 
@@ -106,15 +103,17 @@ SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
 (1 row)
 
 SET search_path = docs, public;
-SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
-    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
- reads_back 
-------------
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'docs."Articles.Idx"'))
+    ::text::bm25query = to_bm25query('hello', 'docs."Articles.Idx"')
+    AS legacy_reads_back;
+ legacy_reads_back 
+-------------------
  t
 (1 row)
 
 SET search_path = public;
 DROP INDEX docs."Articles.Idx";
+DROP FUNCTION pg_temp.legacy_query_out(bm25query);
 -- Test 4: Table in public schema works with unqualified names
 CREATE TABLE public_articles (
     id SERIAL PRIMARY KEY,
@@ -337,7 +336,7 @@ ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_text_idx on schema_docs
-        Order By: (content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -351,7 +350,7 @@ LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_text_idx on schema_docs
-        Order By: (content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query
@@ -365,7 +364,7 @@ ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_array_idx on schema_docs
-        Order By: (tags OPERATOR(bm25_real.<@>) 'schema_array_idx:target'::bm25_real.bm25query)
+        Order By: (tags OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_array_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -378,7 +377,7 @@ ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query LIMIT 1;
 QUERY PLAN
 Limit
   ->  Index Scan using schema_array_idx on schema_docs
-        Order By: (tags OPERATOR(bm25_real.<@>) 'schema_array_idx:target'::bm25_real.bm25query)
+        Order By: (tags OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_array_idx:target'::bm25_real.bm25query)
 (3 rows)
 SELECT id FROM schema_docs
 ORDER BY tags OPERATOR(bm25_real.<@>) 'target'::bm25_real.bm25query LIMIT 1;
@@ -418,7 +417,7 @@ Limit
   Output: id, (bm25_real.bm25_get_current_score((1)::internal))
   ->  Index Scan using schema_text_idx on bm25_real.schema_docs
         Output: id, bm25_real.bm25_get_current_score((1)::internal)
-        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (5 rows)
 SELECT id FROM schema_docs
 ORDER BY content OPERATOR(bm25_real.<@>) 'target'::text LIMIT 1;
@@ -445,7 +444,7 @@ Limit
   Output: id, (bm25_real.bm25_get_current_score((1)::internal))
   ->  Index Scan using schema_text_idx on bm25_real.schema_docs
         Output: id, bm25_real.bm25_get_current_score((1)::internal)
-        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'schema_text_idx:target'::bm25_real.bm25query)
+        Order By: (schema_docs.content OPERATOR(bm25_real.<@>) 'pg_textsearch.query.v2:bm25_real.schema_text_idx:target'::bm25_real.bm25query)
 (5 rows)
 SELECT id, round((content OPERATOR(bm25_real.<@>) 'target'::text)::numeric,
                  6) AS score
@@ -491,6 +490,15 @@ id
 SET search_path = public;
 SELECT id FROM bm25_renamed.schema_docs
 ORDER BY tags OPERATOR(bm25_renamed.<@>) 'target'::text LIMIT 1;
+id
+1
+(1 row)
+-- The typed constructor must not name the schema it was installed in.
+SELECT id FROM bm25_renamed.schema_docs AS schema_docs
+ORDER BY schema_docs OPERATOR(bm25_renamed.<@>)
+    bm25_renamed.bm25_query(
+    'bm25_renamed.schema_text_idx', bm25_renamed.bm25_field('content', 'target', 2))
+LIMIT 1;
 id
 1
 (1 row)
