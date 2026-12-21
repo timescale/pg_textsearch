@@ -1051,7 +1051,7 @@ bm25_cache_cold_build(PG_FUNCTION_ARGS)
 {
 	text				  *idx_text = PG_GETARG_TEXT_PP(0);
 	char				  *idx_name = text_to_cstring(idx_text);
-	Oid					   oid		= tp_resolve_index_name_shared(idx_name);
+	Oid					   oid		= tp_resolve_physical_index_name(idx_name);
 	Relation			   rel;
 	TpLocalIndexState	  *state;
 	TpMemtable			  *memtable;
@@ -1107,7 +1107,7 @@ bm25_cache_apply_to_tail(PG_FUNCTION_ARGS)
 {
 	text			  *idx_text = PG_GETARG_TEXT_PP(0);
 	char			  *idx_name = text_to_cstring(idx_text);
-	Oid				   oid		= tp_resolve_index_name_shared(idx_name);
+	Oid				   oid		= tp_resolve_physical_index_name(idx_name);
 	Relation		   rel;
 	TpLocalIndexState *state;
 	TpMemtable		  *memtable;
@@ -1177,7 +1177,7 @@ bm25_cache_bump_spill_generation(PG_FUNCTION_ARGS)
 {
 	text			  *idx_text = PG_GETARG_TEXT_PP(0);
 	char			  *idx_name = text_to_cstring(idx_text);
-	Oid				   oid		= tp_resolve_index_name_shared(idx_name);
+	Oid				   oid		= tp_resolve_physical_index_name(idx_name);
 	TpLocalIndexState *state;
 	uint64			   new_gen;
 
@@ -1238,7 +1238,7 @@ bm25_cache_evict_largest(PG_FUNCTION_ARGS)
 {
 	text			  *idx_text = PG_GETARG_TEXT_PP(0);
 	char			  *idx_name = text_to_cstring(idx_text);
-	Oid				   oid		= tp_resolve_index_name_shared(idx_name);
+	Oid				   oid		= tp_resolve_physical_index_name(idx_name);
 	TpCacheEvictResult r;
 	const char		  *txt;
 

@@ -457,6 +457,30 @@ tp_compute_block_max_score(
 	return idf * tf_component;
 }
 
+static inline float4
+compute_bm25_score_from_norm(float4 idf, int32 tf, float4 len_norm, float4 k1)
+{
+	float4 tf_component = ((float4)tf * (k1 + 1.0f)) /
+						  ((float4)tf + k1 * len_norm);
+
+	return idf * tf_component;
+}
+
+static inline float4
+compute_len_norm(int32 doc_len, float4 b, float4 avg_doc_len)
+{
+	return 1.0f - b + b * ((float4)doc_len / avg_doc_len);
+}
+
+/* Normalize all fieldnorm buckets once, not every scored posting. */
+static void
+fill_len_norms(float4 *len_norms, float4 b, float4 avg_doc_len)
+{
+	for (int i = 0; i < (int)lengthof(FIELDNORM_DECODE_TABLE); i++)
+		len_norms[i] = compute_len_norm(
+				(int32)decode_fieldnorm((uint8)i), b, avg_doc_len);
+}
+
 /*
  * ------------------------------------------------------------
  * Single-Term BMW Scoring
@@ -825,12 +849,14 @@ tp_score_single_term_bmw(
  */
 typedef struct TpTermState
 {
-	const char *term;
-	TpFieldId	field_id;
-	float4		idf;
-	float4		avg_doc_len;
-	float8		weight;
-	int32		query_freq; /* Query term frequency (for boosting) */
+	const char	 *term;
+	TpFieldId	  field_id;
+	float4		  idf;
+	float4		  avg_doc_len;
+	float8		  weight;
+	int32		  query_freq; /* Query term frequency (for boosting) */
+	bool		  required;	  /* Required by the Boolean predicate */
+	const float4 *len_norms;  /* Cached normalization for this term's field */
 
 	/* Global maximum weighted score across all blocks (for WAND pivot) */
 	float8 max_score;
@@ -840,7 +866,9 @@ typedef struct TpTermState
 	TpSegmentPostingIterator iter;	/* Iterator (contains dict_entry) */
 	float4 *block_max_scores;		/* Pre-computed block max scores */
 	uint32 *block_last_doc_ids;		/* Cached last_doc_id per block */
-	uint32	cur_doc_id;				/* Cached current doc ID */
+	uint32	cur_doc_id; /* Posting ID, or a pending seek lower bound */
+	uint32	bound_block;
+	bool	seek_pending;
 } TpTermState;
 
 /*
@@ -1054,6 +1082,7 @@ score_memtable_multi_term(
 static bool
 advance_term_iterator(TpTermState *ts)
 {
+	Assert(!ts->seek_pending);
 	ts->iter.current_in_block++;
 
 	if (ts->iter.current_in_block >= ts->iter.skip_entry.doc_count)
@@ -1103,11 +1132,13 @@ static bool
 seek_term_to_doc(TpTermState *ts, uint32 target_doc_id)
 {
 	uint32 block_count;
-	int	   left, right, mid;
+	uint32 left, right, mid;
 	uint32 target_block;
 
 	if (!ts->found || ts->iter.finished)
 		return false;
+	Assert(target_doc_id >= ts->cur_doc_id);
+	ts->seek_pending = false;
 
 	/*
 	 * Fast path: target is in (or before) the current block, per the
@@ -1143,7 +1174,9 @@ seek_term_to_doc(TpTermState *ts, uint32 target_doc_id)
 		 */
 		block_count = ts->iter.dict_entry.block_count;
 		left		= ts->iter.current_block + 1;
-		right		= (int)block_count - 1;
+		right		= left;
+		if (left < block_count && ts->block_last_doc_ids[left] < target_doc_id)
+			right = block_count - 1;
 
 		while (left < right)
 		{
@@ -1258,6 +1291,8 @@ init_segment_term_states(
 		ts->cur_doc_id		   = UINT32_MAX;
 		ts->block_max_scores   = NULL;
 		ts->block_last_doc_ids = NULL;
+		ts->bound_block		   = 0;
+		ts->seek_pending	   = false;
 
 		if (!tp_segment_posting_iterator_init_field(
 					&ts->iter, reader, ts->field_id, ts->term))
@@ -1431,6 +1466,7 @@ static bool
 find_wand_pivot(
 		TpTermState **terms,
 		int			  term_count,
+		int			  required_count,
 		float8		  threshold,
 		bool		  legacy_float4,
 		int			 *pivot_len_out,
@@ -1447,11 +1483,14 @@ find_wand_pivot(
 
 		accumulated =
 				score_sum(accumulated, terms[i]->max_score, legacy_float4);
-		if (!legacy_float4
-					? (score_bound(accumulated, term_count, legacy_float4) >=
-					   threshold)
-					: (score_bound(accumulated, term_count, legacy_float4) >
-					   threshold))
+		if (terms[i]->required)
+			required_count--;
+		if (required_count == 0 &&
+			(!legacy_float4
+					 ? (score_bound(accumulated, term_count, legacy_float4) >=
+						threshold)
+					 : (score_bound(accumulated, term_count, legacy_float4) >
+						threshold)))
 		{
 			/*
 			 * Found pivot: terms[i] is the pivot term.
@@ -1473,20 +1512,90 @@ find_wand_pivot(
 	return false; /* Can't beat threshold */
 }
 
-/*
- * Compute block-max score upper bound at pivot.
- *
- * After WAND pivot selection using global max_scores, refine
- * with actual block-level upper bounds. Only considers terms
- * [0..pivot_len-1] since they're the only ones at or before
- * the pivot.
- */
-static float8
-compute_block_max_at_pivot(
-		TpTermState **terms, int pivot_len, bool legacy_float4)
+static uint32
+shallow_seek_block(TpTermState *ts, uint32 target)
 {
-	float8 upper_bound = 0.0;
+	uint32 left	 = Max(ts->bound_block, ts->iter.current_block);
+	uint32 right = ts->iter.dict_entry.block_count;
+
+	if (left < right && ts->block_last_doc_ids[left] >= target)
+		return ts->bound_block = left;
+	if (left < right)
+		left++;
+	while (left < right)
+	{
+		uint32 mid = left + (right - left) / 2;
+		if (ts->block_last_doc_ids[mid] < target)
+			left = mid + 1;
+		else
+			right = mid;
+	}
+	ts->bound_block = left;
+	return left;
+}
+
+/*
+ * Bound the complete weighted score over [pivot_doc_id, min_block_end]
+ * before loading postings. Every term, including non-pivot terms (#365),
+ * has a cached block covering that range, or starts beyond it. WAND already
+ * excluded documents before the pivot.
+ *
+ * A rejected range advances every term's lower bound past its end. Posting
+ * iterators catch up only when a competitive pivot needs them. Advancing
+ * the earliest-ending block guarantees progress (#355).
+ */
+static bool
+shallow_skip(
+		TpTermState **terms,
+		int			  term_count,
+		int			  pivot_len,
+		uint32		  pivot_doc_id,
+		float8		  threshold,
+		bool		  legacy_float4,
+		int			 *active_count,
+		uint32		 *bound_end,
+		float8		 *bound_score,
+		TpBMWStats	 *stats)
+{
+	uint32 min_block_end = UINT32_MAX;
+	uint32 range_end	 = pivot_len < *active_count
+								 ? term_current_doc_id(terms[pivot_len]) - 1
+								 : UINT32_MAX;
+	float8 upper_bound	 = 0.0;
+	float8 loaded_bound	 = 0.0;
+	uint32 loaded_end	 = UINT32_MAX;
+	bool   exhausted	 = false;
 	int	   i;
+
+	if (threshold <= 0.0 || term_count * FLT_EPSILON >= 0.5)
+		return false;
+	min_block_end = range_end;
+
+	/* Loaded pivot blocks may already prove that no shallow skip is useful. */
+	for (i = 0; i < pivot_len; i++)
+	{
+		TpTermState *ts = terms[i];
+		if (ts->block_max_scores == NULL)
+			return false;
+		if (ts->iter.skip_entry.last_doc_id < pivot_doc_id)
+			continue;
+		loaded_bound = score_sum(
+				loaded_bound,
+				(float8)(ts->block_max_scores[ts->iter.current_block] *
+						 ts->query_freq) *
+						ts->weight,
+				legacy_float4);
+		loaded_end = Min(loaded_end, ts->iter.skip_entry.last_doc_id);
+		if (!legacy_float4
+					? score_bound(loaded_bound, term_count, false) >= threshold
+					: loaded_bound >= threshold)
+		{
+			*bound_end = Min(loaded_end, range_end);
+			*bound_score =
+					score_bound(loaded_bound, term_count, legacy_float4);
+			return false;
+		}
+	}
 
 	for (i = 0; i < pivot_len; i++)
 	{
@@ -1495,129 +1604,74 @@ compute_block_max_at_pivot(
 
 		if (!ts->found || ts->iter.finished)
 			continue;
-		if (ts->block_max_scores == NULL)
+		if (term_current_doc_id(ts) > range_end)
 			continue;
-
-		block = ts->iter.current_block;
-		if (block < ts->iter.dict_entry.block_count)
-			upper_bound = score_sum(
-					upper_bound,
-					(float8)(ts->block_max_scores[block] * ts->query_freq) *
-							ts->weight,
-					legacy_float4);
+		if (ts->block_last_doc_ids == NULL || ts->block_max_scores == NULL)
+			return false;
+		block = shallow_seek_block(
+				ts, Max(pivot_doc_id, term_current_doc_id(ts)));
+		if (block >= ts->iter.dict_entry.block_count)
+		{
+			ts->iter.finished = true;
+			ts->seek_pending  = false;
+			ts->cur_doc_id	  = UINT32_MAX;
+			(*active_count)--;
+			restore_ordering(terms, term_count, i);
+			return true;
+		}
+		if (ts->block_last_doc_ids[block] < min_block_end)
+			min_block_end = ts->block_last_doc_ids[block];
 	}
 
-	return upper_bound;
-}
-
-/*
- * When block-max upper bound < threshold, advance one scorer.
- *
- * We pick the pivot term whose current block ends *soonest*
- * (min_block_end), because seeking that term to min_block_end+1 is
- * guaranteed to advance it past its current block boundary, which
- * guarantees forward progress of the outer WAND loop.
- *
- * A previous version picked the pivot term with the highest max_score
- * and seeked it to min_block_end+1. That term's cur_doc_id could be
- * greater than min_block_end+1, in which case seek_term_to_doc was a
- * no-op and the outer WAND loop would spin forever (issue #355).
- * High-max-score selection is a performance heuristic; forward progress
- * is the correctness requirement.
- */
-static void
-block_max_skip_advance(
-		TpTermState **terms,
-		int			  term_count,
-		int			  pivot_len,
-		int			 *active_count,
-		TpBMWStats	 *stats)
-{
-	int	   seek_term_idx = -1;
-	uint32 min_block_end = UINT32_MAX;
-	uint32 seek_target;
-	int	   i;
-
-	/* Find pivot term whose current block ends soonest. */
+	if (min_block_end == UINT32_MAX)
+		return false;
 	for (i = 0; i < pivot_len; i++)
 	{
 		TpTermState *ts = terms[i];
-		uint32		 doc_id;
-		uint32		 block;
-		uint32		 block_last;
-
-		doc_id = term_current_doc_id(ts);
-		if (doc_id == UINT32_MAX)
+		if (!ts->found || ts->iter.finished ||
+			term_current_doc_id(ts) > min_block_end)
 			continue;
-
-		block = ts->iter.current_block;
-		if (ts->block_last_doc_ids != NULL &&
-			block < ts->iter.dict_entry.block_count)
-		{
-			block_last = ts->block_last_doc_ids[block];
-			if (block_last < min_block_end)
-			{
-				min_block_end = block_last;
-				seek_term_idx = i;
-			}
-		}
-		else if (seek_term_idx < 0)
-		{
-			/*
-			 * Fallback: term has no cached block_last_doc_ids. Pick
-			 * the first such term so we still make progress.
-			 */
-			seek_term_idx = i;
-		}
+		upper_bound = score_sum(
+				upper_bound,
+				(float8)(ts->block_max_scores[ts->bound_block] *
+						 ts->query_freq) *
+						ts->weight,
+				legacy_float4);
 	}
+	/* Allow roundoff and retain equal scores for the CTID tie-break. */
+	upper_bound	 = legacy_float4
+						 ? upper_bound * (1.0 + 2.0 * term_count * FLT_EPSILON)
+						 : score_bound(upper_bound, term_count, false);
+	*bound_end	 = min_block_end;
+	*bound_score = upper_bound;
+	if (upper_bound >= threshold)
+		return false;
 
-	if (seek_term_idx < 0)
-		return;
-
-	/* Seek target: past the chosen term's current block. */
-	if (min_block_end == UINT32_MAX)
-		seek_target = term_current_doc_id(terms[seek_term_idx]) + 1;
-	else
-		seek_target = min_block_end + 1;
-
-	/* Don't skip past the first non-pivot term */
-	if (pivot_len < term_count)
+	for (i = 0;
+		 i < term_count && term_current_doc_id(terms[i]) <= min_block_end;
+		 i++)
 	{
-		uint32 next_doc = term_current_doc_id(terms[pivot_len]);
-		if (next_doc < seek_target)
-			seek_target = next_doc;
-	}
-
-	/*
-	 * Defense-in-depth: seek_term_to_doc(target <= cur_doc_id) is a
-	 * no-op and would leave us in an infinite loop. The selection
-	 * above guarantees forward progress in the normal case (the
-	 * min-block-end term is by construction at cur_doc_id <=
-	 * min_block_end < seek_target), but the non-pivot cap above can
-	 * pull seek_target back to next_doc, which can equal the chosen
-	 * term's cur_doc_id when pivot_doc_id and next_doc coincide on a
-	 * tie boundary. In that edge case force a single posting
-	 * advance to guarantee progress.
-	 */
-	if (seek_target <= term_current_doc_id(terms[seek_term_idx]))
-	{
-		if (!advance_term_iterator(terms[seek_term_idx]))
+		TpTermState *ts = terms[i];
+		if (ts->bound_block + 1 >= ts->iter.dict_entry.block_count &&
+			ts->block_last_doc_ids[ts->bound_block] <= min_block_end)
+		{
+			ts->iter.finished = true;
+			ts->seek_pending  = false;
+			ts->cur_doc_id	  = UINT32_MAX;
 			(*active_count)--;
-		if (stats)
-			stats->blocks_skipped++;
-	}
-	else
-	{
-		if (!seek_term_to_doc(terms[seek_term_idx], seek_target))
-			(*active_count)--;
-		if (stats)
+			exhausted = true;
+		}
+		else
 		{
-			stats->blocks_skipped++;
-			stats->seeks_performed++;
+			ts->cur_doc_id	 = min_block_end + 1;
+			ts->seek_pending = true;
 		}
 	}
-
-	restore_ordering(terms, term_count, seek_term_idx);
+	if (stats != NULL)
+		stats->blocks_skipped++;
+	if (exhausted)
+		sort_terms_by_doc_id(terms, term_count);
+	return true;
 }
 
 /*
@@ -1660,7 +1714,8 @@ seek_to_pivot(
 			return false;
 		}
 
-		if (doc_id < pivot_doc_id)
+		if (doc_id < pivot_doc_id ||
+			(doc_id == pivot_doc_id && terms[i]->seek_pending))
 		{
 			if (!seek_term_to_doc(terms[i], pivot_doc_id))
 			{
@@ -1709,7 +1764,6 @@ score_pivot_document(
 		int			  pivot_len,
 		uint32		  pivot_doc_id,
 		float4		  k1,
-		float4		  b,
 		bool		  legacy_float4)
 {
 	float8 doc_score = 0.0;
@@ -1724,15 +1778,18 @@ score_pivot_document(
 			term_current_doc_id(ts) != pivot_doc_id)
 			continue;
 
-		bp		  = &ts->iter.block_postings[ts->iter.current_in_block];
+		bp = &ts->iter.block_postings[ts->iter.current_in_block];
+		if (ts->len_norms == NULL)
+			continue;
 		doc_score = score_sum(
 				doc_score,
-				term_weighted_score(
-						ts,
-						bp->frequency,
-						(int32)decode_fieldnorm(bp->fieldnorm),
-						k1,
-						b),
+				(float8)(compute_bm25_score_from_norm(
+								 ts->idf,
+								 bp->frequency,
+								 ts->len_norms[bp->fieldnorm],
+								 k1) *
+						 ts->query_freq) *
+						ts->weight,
 				legacy_float4);
 	}
 
@@ -1781,12 +1838,12 @@ topk_add_segment_doc(
  * exceeded to find the "pivot" document. This skips large doc_id
  * ranges that can't contribute to top-k results.
  *
- * Block-max refinement then checks if block-level upper bounds
- * at the pivot still beat the threshold, and uses Tantivy-style
- * skip advancement when they don't.
+ * Shallow block bounds reject noncompetitive intervals before seeking
+ * the real posting iterators to the pivot.
  *
- * The typed path uses inclusive bounds and resolves CTIDs before insertion,
- * so its order is exact on (score DESC, CTID ASC) across sources.
+ * Every multi-term path resolves CTIDs before insertion, so segment order
+ * cannot change an equal-score winner. The typed path additionally uses
+ * inclusive bounds, making its order exact on (score DESC, CTID ASC).
  *
  * When `scored_docs` is non-NULL, every live pivot document this pass
  * scores is recorded there (keyed by segment-local doc ID), so a
@@ -1813,9 +1870,15 @@ score_segment_multi_term_bmw(
 		TpBMWStats		  *stats,
 		TpBMWFilter		  *filter)
 {
-	int	 active_count;
-	bool drive_candidates	  = filter != NULL && filter->segment_next != NULL;
+	int	   active_count;
+	int	   required_count	   = 0;
+	uint32 shallow_bound_end   = 0;
+	float8 shallow_bound_score = 0.0;
+	bool   drive_candidates	  = filter != NULL && filter->segment_next != NULL;
 	TpTermState **query_order = terms;
+
+	for (int i = 0; i < term_count; i++)
+		required_count += terms[i]->required;
 
 	if (drive_candidates)
 	{
@@ -1850,7 +1913,6 @@ score_segment_multi_term_bmw(
 		int	   pivot_len;
 		uint32 pivot_doc_id;
 		float8 threshold;
-		float8 block_upper;
 		float8 doc_score;
 		int	   i;
 
@@ -1888,86 +1950,44 @@ score_segment_multi_term_bmw(
 		if (!find_wand_pivot(
 					terms,
 					term_count,
+					required_count,
 					threshold,
 					legacy_float4,
 					&pivot_len,
 					&pivot_doc_id))
 			break; /* No term combination can beat threshold */
 
+		/*
+		 * Defer redundant pruning checks within a competitive block range.
+		 * This cache only bypasses pruning; it never rejects a document.
+		 */
+		if (threshold > 0.0 &&
+			(pivot_doc_id > shallow_bound_end ||
+			 threshold > shallow_bound_score) &&
+			shallow_skip(
+					terms,
+					term_count,
+					pivot_len,
+					pivot_doc_id,
+					threshold,
+					legacy_float4,
+					&active_count,
+					&shallow_bound_end,
+					&shallow_bound_score,
+					stats))
+			continue;
+
 		/* Step 2: Seek pre-pivot terms to pivot_doc_id */
 		if (!seek_to_pivot(
 					terms, term_count, pivot_len, pivot_doc_id, &active_count))
 			continue; /* Re-pivot with updated positions */
 
-		/*
-		 * Step 3: Block-max refinement.
-		 * Check if block-level upper bound still beats threshold.
-		 *
-		 * Correctness note (#365): block_max_skip_advance() advances
-		 * a pivot term past its current block via seek_term_to_doc.
-		 * Docs in the skipped block that exist in *non-pivot* terms'
-		 * posting lists too can still be top-K candidates -- their
-		 * total true score includes non-pivot term contributions
-		 * that the pivot's block_upper alone doesn't capture.
-		 *
-		 * The safe-skip condition is therefore:
-		 *   block_upper(pivot) + max_score_sum(non-pivot) <= threshold
-		 * (an upper bound on a hypothetical doc's score using
-		 * pivot terms' actual block-max plus non-pivot terms' global
-		 * max). Only then can we skip without losing a top-K
-		 * candidate -- or under-scoring one we later see via another
-		 * pivot, after a relevant term already jumped over it.
-		 *
-		 * Previous version used block_upper alone, which let
-		 * block_max_skip_advance jump a term past a doc that other
-		 * pivot iterations would later pick up with one term missing
-		 * from its score sum. Manifests at large K (low heap
-		 * threshold) where the looser check fires for blocks whose
-		 * docs are still top-K when non-pivot contributions count.
-		 */
-		block_upper =
-				compute_block_max_at_pivot(terms, pivot_len, legacy_float4);
-
-		{
-			float8 non_pivot_max = 0.0;
-			bool   can_skip;
-			int	   np;
-
-			for (np = pivot_len; np < term_count; np++)
-			{
-				TpTermState *ts = terms[np];
-				if (!ts->found || ts->iter.finished)
-					continue;
-				non_pivot_max =
-						score_sum(non_pivot_max, ts->max_score, legacy_float4);
-			}
-
-			/*
-			 * With exact tie-breaking a block whose bound merely equals
-			 * the threshold must still be scanned: an equal score can
-			 * take the top-K slot on the CTID tie-break.
-			 */
-			block_upper = score_bound(
-					score_sum(block_upper, non_pivot_max, legacy_float4),
-					term_count,
-					legacy_float4);
-			can_skip = !legacy_float4 ? (block_upper < threshold)
-									  : (block_upper <= threshold);
-
-			if (can_skip)
-			{
-				block_max_skip_advance(
-						terms, term_count, pivot_len, &active_count, stats);
-				continue;
-			}
-		}
+		/* A required term may have sought beyond the proposed pivot. */
+		if (!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
+			continue; /* Re-pivot with new positions */
 
 		if (stats)
 			stats->blocks_scanned++;
-
-		/* Step 4: Verify all pivot terms are at pivot_doc_id */
-		if (!verify_pivot_alignment(terms, pivot_len, pivot_doc_id))
-			continue; /* Re-pivot with new positions */
 
 		/* Skip dead docs */
 		if (!tp_segment_is_alive(reader, pivot_doc_id))
@@ -1983,7 +2003,6 @@ score_segment_multi_term_bmw(
 					legacy_float4 ? pivot_len : term_count,
 					pivot_doc_id,
 					k1,
-					b,
 					legacy_float4);
 
 			if ((!legacy_float4 || doc_score > 0.0f) &&
@@ -1992,7 +2011,7 @@ score_segment_multi_term_bmw(
 				(filter == NULL ||
 				 filter->segment_matches(filter->state, reader, pivot_doc_id)))
 				topk_add_segment_doc(
-						heap, reader, pivot_doc_id, doc_score, !legacy_float4);
+						heap, reader, pivot_doc_id, doc_score, true);
 
 			/*
 			 * Record the document even when it lost the threshold
@@ -2051,6 +2070,7 @@ tp_score_multi_term_bmw(
 {
 	TpTopKHeap	  heap;
 	TpTermState **terms;
+	float4		  len_norms[lengthof(FIELDNORM_DECODE_TABLE)];
 	int			  result_count;
 	int			  i;
 
@@ -2062,6 +2082,7 @@ tp_score_multi_term_bmw(
 
 	/* Initialize top-k heap */
 	tp_topk_init(&heap, max_results, CurrentMemoryContext);
+	fill_len_norms(len_norms, b, avg_doc_len);
 
 	/*
 	 * Initialize term states.  An unweighted scan addresses key ordinal
@@ -2078,6 +2099,20 @@ tp_score_multi_term_bmw(
 		terms[i]->avg_doc_len = avg_doc_len;
 		terms[i]->weight	  = 1.0;
 		terms[i]->query_freq  = query_freqs[i];
+		terms[i]->required	  = false;
+		terms[i]->len_norms	  = len_norms;
+		if (filter != NULL)
+		{
+			for (int j = 0; j < filter->term_count; j++)
+			{
+				if (filter->required[j] &&
+					strcmp(query_terms[i], filter->terms[j]) == 0)
+				{
+					terms[i]->required = true;
+					break;
+				}
+			}
+		}
 	}
 
 	/* Score memtable (exhaustive - no skip index) */
@@ -2406,6 +2441,7 @@ score_filtered_bmw(
 	TpTopKHeap				   heap;
 	const TpIndexMetaPageData *metap;
 	float4					   avg_doc_lens[INDEX_MAX_KEYS];
+	float4					  *field_len_norms;
 	TpTermState				  *states;
 	TpTermState				 **all_terms;
 	TpTermState				 **scoring_terms;
@@ -2557,8 +2593,21 @@ score_filtered_bmw(
 	}
 
 	for (i = 0; i < (int)field_count; i++)
+	{
 		tp_collect_field_stats(
 				metap, memtable_source, (TpFieldId)i, &avg_doc_lens[i]);
+	}
+
+	field_len_norms = palloc_array(
+			float4, field_count * lengthof(FIELDNORM_DECODE_TABLE));
+	for (i = 0; i < (int)field_count; i++)
+	{
+		float4 *len_norms =
+				&field_len_norms[i * lengthof(FIELDNORM_DECODE_TABLE)];
+
+		if (avg_doc_lens[i] > 0.0f)
+			fill_len_norms(len_norms, b, avg_doc_lens[i]);
+	}
 
 	for (i = 0; i < filter_set.count; i++)
 		tp_boolean_filter_open_source(filter_set.filters[i], memtable_source);
@@ -2608,6 +2657,12 @@ score_filtered_bmw(
 			ts->query_freq	= (clause->query_frequencies != NULL)
 									? clause->query_frequencies[i]
 									: 1;
+			ts->required	= false;
+			ts->len_norms	= ts->avg_doc_len > 0.0f
+									? &field_len_norms
+											  [clause->field_id *
+											   lengthof(FIELDNORM_DECODE_TABLE)]
+									: NULL;
 
 			all_terms[term_count++] = ts;
 
@@ -2755,6 +2810,7 @@ score_filtered_bmw(
 	pfree(all_terms);
 	pfree(scoring_terms);
 	pfree(candidate_terms);
+	pfree(field_len_norms);
 	return result_count;
 }
 

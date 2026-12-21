@@ -64,12 +64,31 @@ SET pg_textsearch.segments_per_level = 64;
 -- Non-bm25 relations are rejected.
 SELECT bm25_level_counts('compaction_btree_idx'::regclass);
 SELECT bm25_level_counts('compaction_step'::regclass);
+SELECT bm25_spill_index('compaction_btree_idx');
+SELECT bm25_force_merge('compaction_btree_idx');
+SELECT bm25_spill_index('compaction_step');
+SELECT bm25_force_merge('compaction_step');
 
 -- Partitioned parents have no storage; their physical leaves remain usable.
 SELECT bm25_level_counts('compaction_partitioned_idx'::regclass);
 SELECT bm25_compact('compaction_partitioned_idx'::regclass);
 SELECT bm25_compact_step('compaction_partitioned_idx'::regclass);
 SELECT bm25_needs_compaction('compaction_partitioned_idx'::regclass);
+SELECT bm25_spill_index('compaction_partitioned_idx');
+SELECT bm25_force_merge('compaction_partitioned_idx');
+SELECT bm25_summarize_index('compaction_partitioned_idx');
+SELECT bm25_dump_index('compaction_partitioned_idx');
+SELECT bm25_pending_free_pages('compaction_partitioned_idx');
+SELECT * FROM bm25_memtable_chain('compaction_partitioned_idx');
+SELECT * FROM bm25_memtable_dead_pages('compaction_partitioned_idx');
+SELECT * FROM bm25_cache_cold_build('compaction_partitioned_idx');
+SELECT * FROM bm25_cache_apply_to_tail('compaction_partitioned_idx');
+SELECT bm25_cache_bump_spill_generation('compaction_partitioned_idx');
+SELECT bm25_cache_evict_largest('compaction_partitioned_idx');
+SELECT bm25_test_cache_source('compaction_partitioned_idx', 'none');
+SELECT bm25_test_chain_source('compaction_partitioned_idx', 'none');
+SELECT bm25_test_recycle_tombstone_head('compaction_partitioned_idx');
+SELECT bm25_test_corrupt_tombstone_head('compaction_partitioned_idx');
 SELECT array_length(bm25_level_counts(i.inhrelid), 1) = 8
        AS partition_leaf_counts_supported
 FROM pg_inherits i

@@ -291,7 +291,7 @@ tp_summarize_index_to_output(const char *index_name, DumpOutput *out)
 
 	dump_printf(out, "Index: %s\n", index_name);
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 	{
 		dump_printf(out, "ERROR: Index '%s' not found\n", index_name);
@@ -594,7 +594,7 @@ tp_dump_index_to_output(const char *index_name, DumpOutput *out)
 
 	dump_printf(out, "Tapir Index Debug: %s\n", index_name);
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 	{
 		dump_printf(out, "ERROR: Index '%s' not found\n", index_name);
@@ -886,7 +886,7 @@ tp_pending_free_pages(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser to inspect index")));
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
@@ -946,7 +946,7 @@ tp_test_recycle_tombstone_head(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser to recycle tombstone head")));
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
@@ -1004,7 +1004,7 @@ tp_test_corrupt_tombstone_head(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
 				 errmsg("must be superuser to corrupt tombstone head")));
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
@@ -1613,7 +1613,7 @@ tp_debug_pageviz_to_file(const char *index_name, const char *filename)
 	}
 
 	/* Resolve index */
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 	{
 		fprintf(fp, "ERROR: Index '%s' not found\n", index_name);

@@ -75,7 +75,9 @@
 #include <utils/rel.h>
 #include <utils/syscache.h>
 
+#include "access/boolean.h"
 #include "compat.h"
+#include "constants.h"
 #include "index/limit.h"
 #include "index/resolve.h"
 #include "planner/cost.h"
@@ -732,9 +734,15 @@ find_index_for_var(Var *var, ResolveIndexContext *context)
  * Find BM25 index matching an expression on a relation.
  * For plain Var, delegates to find_bm25_index_for_column.
  * For complex expressions, compares expression trees.
+ * With strip_relabel, also looks under a RelabelType if nothing matches.
  */
 static Oid
-find_bm25_index_for_expr(Node *expr, Oid relid, Index varno, Oid bm25_am_oid)
+find_bm25_index_for_expr(
+		Node *expr,
+		Oid	  relid,
+		Index varno,
+		Oid	  bm25_am_oid,
+		bool  strip_relabel)
 {
 	Relation	indexRelation;
 	SysScanDesc scan;
@@ -841,6 +849,22 @@ find_bm25_index_for_expr(Node *expr, Oid relid, Index varno, Oid bm25_am_oid)
 
 	systable_endscan(scan);
 	table_close(indexRelation, AccessShareLock);
+
+	/*
+	 * <@> takes text, so the parser puts a RelabelType on a varchar or domain
+	 * operand.  The index definition may not have it, so look underneath.
+	 */
+	if (index_count == 0 && strip_relabel && IsA(expr, RelabelType))
+	{
+		result = find_bm25_index_for_expr(
+				(Node *)castNode(RelabelType, expr)->arg,
+				relid,
+				varno,
+				bm25_am_oid,
+				strip_relabel);
+		if (OidIsValid(result))
+			return result;
+	}
 
 	if (index_count > 1)
 		ereport(WARNING,
@@ -1174,10 +1198,19 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		Index varno;
 		Oid	  relid;
 
+		/*
+		 * Don't look under a RelabelType.  ORDER BY already works there
+		 * without an index OID, and storing one can break a query on an
+		 * inherited table or a view whose index is recreated.
+		 */
 		relid = get_expr_relid(left, context->query, &varno);
 		if (OidIsValid(relid))
 			index_oid = find_bm25_index_for_expr(
-					left, relid, varno, context->oid_cache->bm25_am_oid);
+					left,
+					relid,
+					varno,
+					context->oid_cache->bm25_am_oid,
+					false);
 		else
 			index_oid = InvalidOid;
 	}
@@ -1255,7 +1288,7 @@ transform_text_text_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		relid = get_expr_relid(left, context->query, &varno);
 		if (OidIsValid(relid))
 			index_oid = find_bm25_index_for_expr(
-					left, relid, varno, context->oid_cache->bm25_am_oid);
+					left, relid, varno, context->oid_cache->bm25_am_oid, true);
 		else
 			index_oid = InvalidOid;
 	}
@@ -6370,6 +6403,46 @@ tp_limit_k(Limit *limit, int64 *k)
 	return true;
 }
 
+static bool
+tp_ranked_indexquals_are_exact(IndexScan *scan)
+{
+	OpExpr	  *clause;
+	Node	  *argument;
+	Const	  *constant;
+	TSQuery	   query;
+	QueryItem *items;
+
+	if (scan->indexqual == NIL)
+		return true;
+	/* Residual quals need their own selectivity, not the combined estimate. */
+	if (scan->scan.plan.qual != NIL || list_length(scan->indexqual) != 1 ||
+		!IsA(linitial(scan->indexqual), OpExpr))
+		return false;
+	clause = linitial_node(OpExpr, scan->indexqual);
+	if (list_length(clause->args) != 2)
+		return false;
+	argument = lsecond(clause->args);
+	if (!IsA(argument, Const))
+		return false;
+	constant = (Const *)argument;
+	if (constant->constisnull || constant->consttype != TSQUERYOID)
+		return false;
+	query = DatumGetTSQuery(constant->constvalue);
+	if (tp_boolean_query_exact_operand_count(query) >
+		TP_BOOLEAN_MAX_EXACT_OPERANDS)
+		return false;
+	items = GETQUERY(query);
+	for (int i = 0; i < query->size; i++)
+	{
+		if ((items[i].type == QI_OPR &&
+			 items[i].qoperator.oper == OP_PHRASE) ||
+			(items[i].type == QI_VAL &&
+			 (items[i].qoperand.prefix || items[i].qoperand.weight != 0)))
+			return false;
+	}
+	return true;
+}
+
 static void
 tp_attach_seed_hint(
 		IndexScan *scan, Limit *limit, List *rtable, BM25OidCache *oids)
@@ -6380,11 +6453,16 @@ tp_attach_seed_hint(
 	Relation	   heap;
 	double		   selectivity = 0.0;
 
-	if (list_length(scan->indexorderby) != 1 || scan->indexqual != NIL ||
-		!tp_limit_k(limit, &k) || scan->scan.scanrelid <= 0)
+	if (list_length(scan->indexorderby) != 1 || !tp_limit_k(limit, &k) ||
+		scan->scan.scanrelid <= 0)
 		return;
 	if (get_rel_relam(scan->indexid) != oids->bm25_am_oid)
 		return;
+	if (!tp_ranked_indexquals_are_exact(scan))
+		return;
+	/* A large Boolean LIMIT can grow through the usual executor backoff. */
+	if (scan->indexqual != NIL)
+		k = Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
 	rte = rt_fetch(scan->scan.scanrelid, rtable);
 	if (rte == NULL || !OidIsValid(rte->relid))
 		return;

@@ -168,10 +168,11 @@ test-cleanup-status:
 
 .PHONY: test-cleanup-status
 
-test: test-replication-transport test-segment-io-limits \
+test: test-replication-transport test-segment-io-limits test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark test-multi-field-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup \
+	test-multi-field-benchmark
 	@echo "Running SQL regression tests..."
 	@$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS)
 
@@ -202,6 +203,27 @@ test-compression:
 test-mixed-update-query-benchmark:
 	@./test/scripts/mixed_update_query_benchmark_test.sh
 
+test-bmw-traversal:
+	@set -eu; \
+	tmp_dir=$$(mktemp -d); \
+	cleanup() { rm -rf "$$tmp_dir"; }; \
+	trap cleanup EXIT; \
+	$(CC) $(CFLAGS) $(CPPFLAGS) -std=gnu11 \
+		-ffunction-sections -fdata-sections \
+		-Isrc \
+		-isystem "$$($(PG_CONFIG) --includedir-server)" \
+		-isystem "$$($(PG_CONFIG) --includedir)" \
+		-c test/scripts/bmw_traversal_test.c \
+		-o "$$tmp_dir/bmw_traversal_test.o"; \
+	if test "$$(uname -s)" = Darwin; then \
+		gc_flag=-Wl,-dead_strip; \
+	else \
+		gc_flag=-Wl,--gc-sections; \
+	fi; \
+	$(CC) $(CFLAGS) "$$tmp_dir/bmw_traversal_test.o" $$gc_flag \
+		-o "$$tmp_dir/bmw_traversal_test"; \
+	"$$tmp_dir/bmw_traversal_test"
+
 test-filtered-seed-benchmark:
 	@bash test/scripts/filtered_seed_benchmark_test.sh
 
@@ -210,6 +232,9 @@ test-build-memory-benchmark:
 
 test-multi-field-benchmark:
 	@python3 test/scripts/multi_field_benchmark_test.py
+
+test-binary-upgrade-cleanup:
+	@bash test/scripts/binary_upgrade_cleanup_test.sh
 
 # No server required: shared replication transport and cleanup contract.
 test-replication-transport:
@@ -220,13 +245,16 @@ test-durable:
 	@cd test/scripts && ./durable_compaction.sh
 
 installcheck: test-replication-transport test-segment-io-limits \
+	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark test-build-memory-benchmark \
-	test-multi-field-benchmark
+	test-binary-upgrade-cleanup test-multi-field-benchmark
 test-local: test-replication-transport test-segment-io-limits \
+	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark test-multi-field-benchmark
+	test-build-memory-benchmark test-binary-upgrade-cleanup \
+	test-multi-field-benchmark
 
 # Custom local test target with dedicated PostgreSQL instance
 test-local: install
@@ -554,9 +582,10 @@ help:
 	@echo "  make format"
 
 .PHONY: \
-	test test-segment-io-limits test-compression \
+	test test-segment-io-limits test-compression test-bmw-traversal \
 	test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark test-build-memory-benchmark \
+	test-binary-upgrade-cleanup \
 	test-replication-transport \
 	test-durable \
 	test-injection-sql test-injection-shell install-test-injection \
