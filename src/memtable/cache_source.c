@@ -675,7 +675,7 @@ bm25_test_cache_source(PG_FUNCTION_ARGS)
 	TpDataSource	  *src;
 	StringInfoData	   buf;
 
-	idx_oid = tp_resolve_index_name_shared(idx_name);
+	idx_oid = tp_resolve_physical_index_name(idx_name);
 	if (!OidIsValid(idx_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),

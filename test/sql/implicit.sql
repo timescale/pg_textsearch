@@ -472,7 +472,67 @@ WHERE id IN (
   )
 );
 
+-- Test 15: varchar and domain operands
+-- <@> takes text, so the parser adds a cast that the index doesn't have
+CREATE DOMAIN implicit_label AS TEXT;
+CREATE TABLE implicit_types (
+    id INT PRIMARY KEY,
+    name VARCHAR(50),
+    label implicit_label,
+    note VARCHAR
+);
+
+INSERT INTO implicit_types VALUES
+    (1, 'hello name', 'goodbye label', NULL),
+    (2, 'goodbye name', 'hello label', NULL),
+    (3, 'neutral name', 'neutral label', 'hello note');
+
+CREATE INDEX implicit_name_idx ON implicit_types USING bm25(name)
+    WITH (text_config='english');
+CREATE INDEX implicit_label_idx ON implicit_types USING bm25(label)
+    WITH (text_config='english');
+CREATE INDEX implicit_note_idx ON implicit_types
+    USING bm25((coalesce(note, ''))) WITH (text_config='english');
+
+EXPLAIN (COSTS OFF)
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+
+SELECT id, label FROM implicit_types
+ORDER BY label <@> 'hello' LIMIT 1;
+
+-- An expression index can return varchar too
+SELECT id, note FROM implicit_types
+ORDER BY coalesce(note, '') <@> 'hello' LIMIT 1;
+
+-- Standalone scoring
+SELECT id, ROUND((name <@> 'hello')::numeric, 4) as score
+FROM implicit_types
+WHERE id = 1;
+
+-- to_bm25query() without an index name stays unresolved here, so the planner
+-- can still pick a partial index
+DROP INDEX implicit_name_idx;
+CREATE INDEX implicit_partial_idx ON implicit_types USING bm25(name)
+    WITH (text_config='english') WHERE id < 3;
+
+SELECT id, name FROM implicit_types
+WHERE id < 3
+ORDER BY name <@> to_bm25query('hello') LIMIT 1;
+
+-- A full index on the cast is found before the partial index on the column
+CREATE INDEX implicit_cast_idx ON implicit_types USING bm25((name::text))
+    WITH (text_config='english');
+
+SELECT id, name FROM implicit_types
+ORDER BY name <@> 'hello' LIMIT 1;
+
 -- Cleanup
+DROP TABLE implicit_types CASCADE;
+DROP DOMAIN implicit_label;
 DROP TABLE implicit_schema.schema_docs CASCADE;
 DROP SCHEMA implicit_schema CASCADE;
 DROP TABLE multi_col_docs CASCADE;

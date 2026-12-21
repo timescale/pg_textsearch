@@ -1049,7 +1049,7 @@ test_open_index(const char *index_name)
 {
 	Oid oid;
 
-	oid = tp_resolve_index_name_shared(index_name);
+	oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
