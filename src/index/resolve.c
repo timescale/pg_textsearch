@@ -633,19 +633,10 @@ tp_report_first_key_error(Oid index_oid, AttrNumber used_attno, bool typed)
 
 	ereport(ERROR,
 			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-			 errmsg("weighted bm25query on index \"%s\" must be ordered "
-					"by its first key column \"%s\"",
-					index_name ? index_name : "(unknown)",
-					first_col ? first_col : "(unknown)"),
-			 errdetail(
-					 "The ORDER BY is anchored on column \"%s\", but a "
-					 "typed bm25query's field positions are defined "
-					 "relative to the index's first key.",
-					 used_col ? used_col : "(unknown)"),
-			 errhint("Order by the first key column \"%s\" of index "
-					 "\"%s\".",
-					 first_col ? first_col : "(unknown)",
-					 index_name ? index_name : "(unknown)")));
+			 errmsg("cannot bind the BM25 row ranking to index \"%s\"",
+					index_name ? index_name : "(unknown)"),
+			 errhint("Score the indexed table row in its own query, before "
+					 "grouping or projecting it.")));
 }
 
 /*

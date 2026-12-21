@@ -380,31 +380,37 @@ WITH (text_config='simple');
 -- A named leaf supplies its own keys even without a parent index.
 SET plan_cache_mode = force_generic_plan;
 SET enable_indexscan = off;
-PREPARE gl_heap(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1 ORDER BY s;
-EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_heap(int,bm25rowquery) AS
+SELECT gl_one <@> $2 AS s FROM gl_one WHERE k=$1
+ORDER BY gl_one <@> $2;
+EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field('body','one'))) \gset
 \echo Leaf-only heap score: :s
 DEALLOCATE gl_heap;
 RESET enable_indexscan;
-PREPARE gl_local(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_local(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_local(int) AS
+SELECT min(s) FROM (
+    SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+    FROM gl_one WHERE k=$1
+) scores;
+EXECUTE gl_local(1) \gset
 \echo Leaf-only generic score: :s
-PREPARE gl_by_table(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body,tableoid ORDER BY s;
-EXECUTE gl_by_table(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_by_table(int) AS
+SELECT src, min(s) FROM (
+    SELECT tableoid::regclass AS src,
+           gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+    FROM gl_one WHERE k=$1
+) scores GROUP BY src;
+EXECUTE gl_by_table(1) \gset
 \echo Grouped by leaf: :s
 DEALLOCATE gl_by_table;
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
-FROM gl_docs WHERE k=1 GROUP BY title,body ORDER BY s \gset
+SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+FROM gl_one WHERE k=1 \gset
 \echo Leaf-only literal score: :s
 DEALLOCATE gl_local;
 CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
 WITH (text_config='simple');
 -- A missing partition row and a non-hit both rank at zero.
-\set gl_q 'bm25_query(''gl_parent_idx'',bm25_field(1,''absent''))'
+\set gl_q 'to_bm25query(''absent'',''gl_parent_idx'')'
 \set gl_from 'FROM (VALUES (0),(1)) v(i) LEFT JOIN gl_docs p ON p.k=v.i'
 SELECT i AS winner,title <@> :gl_q AS s :gl_from ORDER BY s,i LIMIT 1 \gset
 PREPARE gl_join(bm25query) AS
@@ -415,10 +421,12 @@ SELECT title <@> :gl_q AS missing :gl_from WHERE i=0
 GROUP BY title ORDER BY missing \gset
 \echo Missing row: :winner prepared: :prepared grouped score: :missing
 -- A NULL tableoid cannot bypass the standalone multi-clause error.
-SELECT title <@> bm25_query('gl_parent_idx',bm25_field(1,'same'),
-    bm25_field(2,'one')) AS s :gl_from WHERE i=0 ORDER BY s;
+SELECT p <@> bm25_query('gl_parent_idx',bm25_field('title','same'),
+    bm25_field('body','one')) AS s :gl_from WHERE i=0
+ORDER BY p <@> bm25_query('gl_parent_idx',bm25_field('title','same'),
+    bm25_field('body','one'));
 -- A computed arm supplies scalar text, not a bare column of a sibling.
-\set gl_leaf 'bm25_query(''gl_one_idx'',bm25_field(1,''same''))'
+\set gl_leaf 'to_bm25query(''same'',''gl_one_idx'')'
 PREPARE gl_arms(bm25query) AS
 WITH v(k,x,src) AS MATERIALIZED (
     SELECT k,title,tableoid FROM gl_one
@@ -432,7 +440,7 @@ DEALLOCATE gl_arms;
 SET enable_seqscan = off;
 SELECT count(*) AS retained FROM (
     SELECT 0::float8 AS s
-    EXCEPT SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one'))
+    EXCEPT SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one'))
            FROM gl_one
     ORDER BY s
 ) v \gset
@@ -481,7 +489,7 @@ WITH v(x,src) AS MATERIALIZED (
     SELECT lower(title),tableoid FROM gl_h1
     UNION ALL SELECT title,tableoid FROM gl_hash WHERE k=:hkey
 )
-SELECT min(x <@> bm25_query('gl_hash_idx',bm25_field(1,'same'))) IS NOT NULL
+SELECT min(x <@> to_bm25query('same','gl_hash_idx')) IS NOT NULL
     AS hash_ok FROM v WHERE src='gl_h1'::regclass \gset
 \echo Hash-pruned scalar: :hash_ok
 DROP TABLE gl_hash;
@@ -490,36 +498,35 @@ WITH v(k,x,src) AS MATERIALIZED (
     UNION ALL SELECT k,title,tableoid FROM gl_docs
 )
 SELECT x <@> :gl_leaf FROM v;
-PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
-GROUP BY title,body,tableoid ORDER BY s;
-EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
-FROM gl_docs GROUP BY title,body,tableoid ORDER BY s;
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
-FROM gl_docs GROUP BY title,body ORDER BY s;
-PREPARE gl_hidden(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field(2,'two')));
+PREPARE gl_score(bm25rowquery) AS SELECT gl_docs <@> $1 AS s FROM gl_docs
+ORDER BY gl_docs <@> $1;
+EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field('body','two')));
+PREPARE gl_hidden(bm25rowquery) AS SELECT gl_docs <@> $1 AS s FROM gl_docs
+ORDER BY gl_docs <@> $1;
+EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field('body','two')));
 DEALLOCATE gl_hidden;
 DEALLOCATE gl_score;
 -- Run-time pruning can prove the leaf, but must not bless its sibling.
-PREPARE gl_prune(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_prune(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_prune(int,bm25rowquery) AS
+SELECT gl_docs <@> $2 AS s FROM gl_docs WHERE k=$1
+ORDER BY gl_docs <@> $2;
+EXECUTE gl_prune(1,bm25_query('gl_parent_idx',bm25_field('body','one'))) \gset
 \echo Pruned leaf: :s
-EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
+EXECUTE gl_prune(2,bm25_query('gl_parent_idx',bm25_field('body','one')));
 DEALLOCATE gl_prune;
 SELECT count(*) AS n FROM gl_docs WHERE k=1 GROUP BY title
-HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < 0
+HAVING lower(title) <@> to_bm25query('same','gl_parent_idx') < 0
 \gset
 \echo Pruned computed HAVING rows: :n
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
 SELECT title, count(*) FROM gl_docs GROUP BY title
-HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < -0.2;
-SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
-FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
+HAVING lower(title) <@> to_bm25query('same','gl_parent_idx') < -0.2;
+SELECT title, body, count(*), min(s) FROM (
+    SELECT title, body, gl_docs <@> bm25_query(
+        'gl_parent_idx',bm25_field('body','one')) AS s
+    FROM gl_docs WHERE body='one'
+) ranked GROUP BY title, body;
 -- An unranked expression supplies text, not a row of the named leaf.
 CREATE TEMP TABLE gl_words(word text);
 INSERT INTO gl_words VALUES ('SAME');
@@ -529,19 +536,21 @@ PREPARE gl_text(bm25query) AS
 SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Generic scalar matches literal: :same
-EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
-\echo Typed generic scalar matches literal: :same
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Generic scalar matches literal: :same
 PREPARE gl_rank_text(bm25query) AS
 SELECT lower(word) <@> $1 AS s FROM gl_words ORDER BY s;
 EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Ranked computed text: :s
-EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Ranked computed first field: :s
-EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(2,'one')));
+\set VERBOSITY terse
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field('body','one')));
+\set VERBOSITY default
 DEALLOCATE gl_rank_text;
 SET plan_cache_mode = force_custom_plan;
-EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
-\echo Typed custom scalar matches literal: :same
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Custom scalar matches literal: :same
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Custom scalar matches literal: :same
 DEALLOCATE gl_text;

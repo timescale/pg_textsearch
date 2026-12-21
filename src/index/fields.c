@@ -11,6 +11,7 @@
 #include <catalog/namespace.h>
 #include <catalog/pg_type.h>
 #include <funcapi.h>
+#include <lib/stringinfo.h>
 #include <nodes/makefuncs.h>
 #include <tsearch/ts_utils.h>
 #include <utils/builtins.h>
@@ -109,6 +110,61 @@ tp_index_field_count(Relation index)
 						TP_MAX_FIELDS)));
 
 	return field_count;
+}
+
+/*
+ * The field of a BM25 index named field_name, which must equal its index
+ * column name exactly, or -1 if there is none.
+ */
+int
+tp_index_field_lookup(Relation index, const char *field_name)
+{
+	uint16 field_count = tp_index_field_count(index);
+
+	for (uint16 i = 0; i < field_count; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(RelationGetDescr(index), i);
+
+		if (strcmp(NameStr(attr->attname), field_name) == 0)
+			return i;
+	}
+	return -1;
+}
+
+/* As tp_index_field_lookup, but report a missing field and list them all. */
+TpFieldId
+tp_index_field_by_name(Relation index, const char *field_name)
+{
+	int			   field = tp_index_field_lookup(index, field_name);
+	uint16		   field_count;
+	StringInfoData names;
+
+	if (field >= 0)
+		return (TpFieldId)field;
+
+	field_count = tp_index_field_count(index);
+	initStringInfo(&names);
+	for (uint16 i = 0; i < field_count; i++)
+	{
+		if (i > 0)
+			appendStringInfoString(&names, ", ");
+		appendStringInfoString(
+				&names, quote_identifier(tp_index_field_name(index, i)));
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_UNDEFINED_COLUMN),
+			 errmsg("BM25 index \"%s\" has no field \"%s\"",
+					RelationGetRelationName(index),
+					field_name),
+			 errhint("Its fields are: %s.", names.data)));
+	pg_unreachable();
+}
+
+const char *
+tp_index_field_name(Relation index, TpFieldId field_id)
+{
+	Assert(field_id < IndexRelationGetNumberOfKeyAttributes(index));
+	return NameStr(TupleDescAttr(RelationGetDescr(index), field_id)->attname);
 }
 
 bool

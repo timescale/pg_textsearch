@@ -112,12 +112,12 @@ assert_field_search() {
   local results
   results="$(scalar_on "$port" "
     SET enable_seqscan = off;
-    SELECT id FROM field_docs ORDER BY title <@> bm25_query(
-        'field_idx', bm25_field(1, 'run')) LIMIT 1;
-    SELECT id FROM field_docs ORDER BY title <@> bm25_query(
-        'field_idx', bm25_field(2, 'cheval')) LIMIT 1;
-    SELECT id FROM field_docs ORDER BY title <@> bm25_query(
-        'field_idx', bm25_field(3, 'walk')) LIMIT 1;")"
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('title', 'run')) LIMIT 1;
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('body', 'cheval')) LIMIT 1;
+    SELECT id FROM field_docs ORDER BY field_docs <@> bm25_query(
+        'field_idx', bm25_field('tag', 'walk')) LIMIT 1;")"
   assert_equal "field-specific ranking" "$expected" "$results"
 }
 

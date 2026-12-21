@@ -118,6 +118,8 @@ LIMIT 5;
 Supported operations:
 - `text <@> 'query'` - Score text against a query (index auto-detected)
 - `text <@> bm25query` - Score text with explicit index specification
+- `row <@> bm25rowquery` - Score a table row through the fields of a named
+  index (see [Multi-Field Ranking](#multi-field-ranking))
 
 ### Multi-Field Ranking
 
@@ -130,25 +132,33 @@ CREATE INDEX articles_bm25 ON articles USING bm25 (
     body text_bm25_ops (text_config = 'simple')
 ) WITH (text_config = 'english');
 
-SELECT title, title <@> bm25_query('articles_bm25',
-    bm25_field(1, 'running', 2.0),
-    bm25_field(2, 'running')
+SELECT a.title, a <@> bm25_query('articles_bm25',
+    bm25_field('title', 'running', 2.0),
+    bm25_field('body', 'running')
 ) AS score
-FROM articles
+FROM articles AS a
 ORDER BY score
 LIMIT 10;
 ```
 
-`bm25_field()` numbers fields from 1 in `CREATE INDEX` order. Here `title`
-uses the index default (`english`), so `running` also matches `run`.
-`body` uses `simple`, which keeps the two words distinct.
+`bm25_field()` names a field by its index column name, matched exactly.
+A column key keeps the column's name from when the index was built; an
+expression key gets a generated name such as `expr` or `lower`, which you
+can change with `ALTER TABLE articles_bm25 RENAME COLUMN expr TO summary`.
+Here `title` uses the index default (`english`), so `running` also matches
+`run`. `body` uses `simple`, which keeps the two words distinct.
 
 A match in either field counts. `<@>` returns the negative sum of the
 weighted BM25 scores. Weights default to 1 and must be finite and
 nonnegative. A weight of 0 still includes matches.
 
-Put the first indexed field (`title`) to the left of `<@>`, even when
-searching only `body`. A plain search string searches just the first field.
+The left operand is the table row, written as the table name or its alias.
+`bm25_query()` returns a `bm25rowquery`; `to_bm25query()` returns a scalar
+`bm25query` for a text or text array operand. Give `bm25_query()` a literal
+index name; search text can be a parameter. If the `ORDER BY` query value
+isn't visible at planning time (for example, a generic plan parameter),
+the planner can bind it only when there is exactly one eligible BM25
+index. A whole-row reference requires `SELECT` on every table column.
 
 Two or more `bm25_field()` clauses require an ordered BM25 index scan,
 even if they search the same field. If the query fails on a small table,

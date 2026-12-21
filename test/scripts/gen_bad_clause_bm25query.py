@@ -21,8 +21,12 @@
 #                    so a missing version check would succeed rather than
 #                    fail for an unrelated reason
 #   flags <n>        a well-formed v3 body whose header flags byte is <n>
+#
+# v3 bodies name the index whose OID is in BM25_INDEX_OID (default 0); typed
+# clauses are bound to an index, so set it to reach the checks after that.
 
 import math
+import os
 import struct
 import sys
 
@@ -86,5 +90,7 @@ elif case in ("interior_nul", "invalid_encoding"):
 else:
     raise SystemExit(f"unknown case: {case}")
 
-# v3 header: version 3, flags (1 = explicit index by default), index_oid 0.
-sys.stdout.buffer.write(copy_frame(struct.pack(">BBI", 3, header_flags, 0) + body))
+# v3 header: version 3, flags (1 = explicit index by default), index_oid.
+index_oid = int(os.environ.get("BM25_INDEX_OID", "0"))
+sys.stdout.buffer.write(
+    copy_frame(struct.pack(">BBI", 3, header_flags, index_oid) + body))

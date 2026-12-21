@@ -151,8 +151,8 @@ mf_rank() {
 mf_expect_oracle_match() {
     local port=$1
     local label=$2
-    local clauses="bm25_field(1, 'flush', 2.0),"
-    clauses+=" bm25_field(2, 'rewritten', 0.5)"
+    local clauses="bm25_field('title', 'flush', 2.0),"
+    clauses+=" bm25_field('body', 'rewritten', 0.5)"
     local value
     mf_expect_index_scan "${port}" "${clauses}"
     value=$(mf_sql_seqscan_off "${port}" "

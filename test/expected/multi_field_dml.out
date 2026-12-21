@@ -395,9 +395,9 @@ BEGIN
                            true);
         SELECT array_agg(id ORDER BY id) INTO ids FROM (
             SELECT id FROM mf_alter_docs
-            ORDER BY title <@> bm25_query(
-                'mf_alter_idx', bm25_field(1, 'running'),
-                bm25_field(2, 'running'))
+            ORDER BY mf_alter_docs <@> bm25_query(
+                'mf_alter_idx', bm25_field('title', 'running'),
+                bm25_field('body', 'running'))
             LIMIT 10
         ) ranked;
         IF ids IS DISTINCT FROM ARRAY[1,2] THEN
@@ -434,8 +434,8 @@ BEGIN
         ) ranked;
         SELECT array_agg(id ORDER BY id) INTO typed_ids FROM (
             SELECT id FROM mf_override_docs
-            ORDER BY title <@> bm25_query(
-                'mf_override_idx', bm25_field(1, 'running'))
+            ORDER BY mf_override_docs <@> bm25_query(
+                'mf_override_idx', bm25_field('title', 'running'))
             LIMIT 10
         ) ranked;
         IF legacy_ids IS DISTINCT FROM ARRAY[1,2]

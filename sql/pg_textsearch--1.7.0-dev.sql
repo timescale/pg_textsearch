@@ -71,7 +71,7 @@ LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION @extschema@.bm25query_out(@extschema@.bm25query)
 RETURNS cstring
-AS 'MODULE_PATHNAME', 'tpquery_out'
+AS 'MODULE_PATHNAME', 'tpquery_versioned_out'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 CREATE FUNCTION @extschema@.bm25query_recv(internal)
@@ -93,14 +93,44 @@ CREATE TYPE @extschema@.bm25query (
     ALIGNMENT = int4
 );
 
+-- Field queries score table rows and are kept distinct from scalar queries.
+CREATE FUNCTION @extschema@.bm25rowquery_in(cstring)
+RETURNS @extschema@.bm25rowquery
+AS 'MODULE_PATHNAME', 'tpquery_row_in'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_out(@extschema@.bm25rowquery)
+RETURNS cstring
+AS 'MODULE_PATHNAME', 'tpquery_versioned_out'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_recv(internal)
+RETURNS @extschema@.bm25rowquery
+AS 'MODULE_PATHNAME', 'tpquery_row_recv'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_send(@extschema@.bm25rowquery)
+RETURNS bytea
+AS 'MODULE_PATHNAME', 'tpquery_send'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE TYPE @extschema@.bm25rowquery (
+    INPUT = @extschema@.bm25rowquery_in,
+    OUTPUT = @extschema@.bm25rowquery_out,
+    RECEIVE = @extschema@.bm25rowquery_recv,
+    SEND = @extschema@.bm25rowquery_send,
+    STORAGE = extended,
+    ALIGNMENT = int4
+);
+
 CREATE TYPE @extschema@.bm25field AS (
-    position integer,
+    field text,
     query_text text,
     weight double precision
 );
 
 CREATE FUNCTION @extschema@.bm25_field(
-    field_position integer,
+    field_name text,
     query_text text,
     weight anycompatible DEFAULT 1.0
 )
@@ -109,7 +139,7 @@ AS 'MODULE_PATHNAME', 'bm25_field'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 
 CREATE FUNCTION @extschema@.bm25_query(index_name text, VARIADIC clauses @extschema@.bm25field[])
-RETURNS @extschema@.bm25query
+RETURNS @extschema@.bm25rowquery
 AS 'MODULE_PATHNAME', 'bm25_query'
 LANGUAGE C STABLE PARALLEL SAFE;
 
@@ -189,6 +219,12 @@ RETURNS boolean
 AS 'MODULE_PATHNAME', 'tpquery_eq'
 LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
+CREATE FUNCTION @extschema@.bm25rowquery_eq(
+    @extschema@.bm25rowquery, @extschema@.bm25rowquery)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'tpquery_eq'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
 
 
 -- <@> operator for text <@> bm25query operations
@@ -226,11 +262,35 @@ CREATE OPERATOR @extschema@.<@> (
     PROCEDURE = @extschema@.bm25_text_text_score
 );
 
+-- Score a table row through the fields of the named BM25 index:
+--   ORDER BY docs <@> bm25_query('docs_idx', bm25_field('body', 'terms'))
+-- The planner lowers this to a score on one of the index's keys; the
+-- function only reports a row score that escaped that lowering.
+CREATE FUNCTION @extschema@.bm25_record_bm25rowquery_score(
+    record, @extschema@.bm25rowquery)
+RETURNS float8
+AS 'MODULE_PATHNAME', 'bm25_record_bm25query_score'
+LANGUAGE C STABLE PARALLEL SAFE COST 1000;
+
+CREATE OPERATOR @extschema@.<@> (
+    LEFTARG = record,
+    RIGHTARG = @extschema@.bm25rowquery,
+    PROCEDURE = @extschema@.bm25_record_bm25rowquery_score
+);
+
 -- = operator for bm25query equality
 CREATE OPERATOR @extschema@.= (
     LEFTARG = @extschema@.bm25query,
     RIGHTARG = @extschema@.bm25query,
     FUNCTION = @extschema@.bm25query_eq,
+    COMMUTATOR = OPERATOR(@extschema@.=),
+    HASHES
+);
+
+CREATE OPERATOR @extschema@.= (
+    LEFTARG = @extschema@.bm25rowquery,
+    RIGHTARG = @extschema@.bm25rowquery,
+    FUNCTION = @extschema@.bm25rowquery_eq,
     COMMUTATOR = OPERATOR(@extschema@.=),
     HASHES
 );

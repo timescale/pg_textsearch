@@ -82,6 +82,7 @@
 #include "index/resolve.h"
 #include "planner/cost.h"
 #include "planner/hooks.h"
+#include "planner/row_score.h"
 #include "scoring/bm25.h"
 #include "types/query.h"
 
@@ -103,10 +104,12 @@ typedef struct BM25OidCache
 {
 	Oid bm25_am_oid;
 	Oid tpquery_type_oid;
+	Oid rowquery_type_oid;
 	Oid text_tpquery_operator_oid;
 	Oid text_text_operator_oid;
 	Oid textarray_tpquery_operator_oid;
 	Oid textarray_text_operator_oid;
+	Oid record_tpquery_operator_oid;
 	Oid bm25_field_func_oid;
 	Oid bm25_query_func_oid;
 	Oid to_bm25query_func_oid;
@@ -252,6 +255,11 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(schema_oid));
 	if (!OidIsValid(cache->tpquery_type_oid))
 		return false;
+	cache->rowquery_type_oid = GetSysCacheOid2(
+			TYPENAMENSP,
+			Anum_pg_type_oid,
+			CStringGetDatum("bm25rowquery"),
+			ObjectIdGetDatum(schema_oid));
 
 	/* Resolve all four signatures in the extension namespace, never
 	 * search_path. */
@@ -283,6 +291,14 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTARRAYOID),
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
+	if (OidIsValid(cache->rowquery_type_oid))
+		cache->record_tpquery_operator_oid = GetSysCacheOid4(
+				OPERNAMENSP,
+				Anum_pg_operator_oid,
+				CStringGetDatum("<@>"),
+				ObjectIdGetDatum(RECORDOID),
+				ObjectIdGetDatum(cache->rowquery_type_oid),
+				ObjectIdGetDatum(schema_oid));
 
 	{
 		Oid bm25field_oid = GetSysCacheOid2(
@@ -294,7 +310,7 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 		if (OidIsValid(bm25field_oid))
 		{
 			Oid		   args[]		= {TEXTOID, get_array_type(bm25field_oid)};
-			Oid		   field_args[] = {INT4OID, TEXTOID, ANYCOMPATIBLEOID};
+			Oid		   field_args[] = {TEXTOID, TEXTOID, ANYCOMPATIBLEOID};
 			oidvector *argtypes		= buildoidvector(args, lengthof(args));
 
 			cache->bm25_query_func_oid = GetSysCacheOid3(
@@ -937,21 +953,51 @@ Const *
 tp_scan_query_constant(Node *right)
 {
 	BM25OidCache oids;
+	Const		*value;
 	FuncExpr	*func;
+	Node		*query;
+	int16		 typlen;
+	bool		 typbyval;
+	Oid			 result_type;
 
 	if (right == NULL)
 		return NULL;
 	if (IsA(right, Const))
 		return (Const *)right;
-	if (!IsA(right, FuncExpr) || !get_bm25_oids(&oids))
+	if (!get_bm25_oids(&oids))
 		return NULL;
-	func = (FuncExpr *)right;
+	query = right;
+	if (IsA(query, RelabelType))
+	{
+		RelabelType *relabel = (RelabelType *)query;
+
+		if (relabel->resulttype != oids.tpquery_type_oid ||
+			exprType((Node *)relabel->arg) != oids.rowquery_type_oid)
+			return NULL;
+		query = (Node *)relabel->arg;
+	}
+	if (!IsA(query, FuncExpr))
+		return NULL;
+	func = (FuncExpr *)query;
 	if (func->funcid != oids.bm25_query_func_oid ||
 		list_length(func->args) != 2 || !IsA(linitial(func->args), Const) ||
 		!IsA(lsecond(func->args), Const))
 		return NULL;
-	return (Const *)evaluate_expr(
-			(Expr *)func, func->funcresulttype, -1, func->funccollid);
+	result_type = exprType(right);
+	value		= (Const *)evaluate_expr(
+			  (Expr *)func, func->funcresulttype, -1, func->funccollid);
+	if (IsA(right, RelabelType))
+	{
+		RelabelType *relabel = (RelabelType *)right;
+
+		value->consttype   = result_type;
+		value->consttypmod = relabel->resulttypmod;
+		value->constcollid = relabel->resultcollid;
+		get_typlenbyval(value->consttype, &typlen, &typbyval);
+		value->constlen	  = typlen;
+		value->constbyval = typbyval;
+	}
+	return value;
 }
 
 /*
@@ -6552,8 +6598,9 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	Oid				 saved_field_oid = planning_field_oid;
-	ScorePreparation prep			 = {.oids = &oid_cache};
+	Oid				 saved_field_oid  = planning_field_oid;
+	ScorePreparation prep			  = {.oids = &oid_cache};
+	List			*row_dependencies = NIL;
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -6575,6 +6622,22 @@ tp_planner_hook(
 	/* Each recursive planner call owns its context, including calls that
 	 * contain no BM25 operators. Query-level requirements are collected in
 	 * the path hook from the PlannerInfo being processed. */
+	{
+		TpRowScoreOids row_oids = {
+				.row_operator		= oid_cache.record_tpquery_operator_oid,
+				.text_operator		= oid_cache.text_tpquery_operator_oid,
+				.textarray_operator = oid_cache.textarray_tpquery_operator_oid,
+				.query_type			= oid_cache.rowquery_type_oid,
+				.scalar_query_type	= oid_cache.tpquery_type_oid,
+				.bm25_query_func	= oid_cache.bm25_query_func_oid,
+				.bm25_field_func	= oid_cache.bm25_field_func_oid,
+				.to_bm25query_func	= oid_cache.to_bm25query_func_oid,
+				.bm25_am			= oid_cache.bm25_am_oid,
+		};
+
+		/* Before anything inspects scores: they become key scores. */
+		row_dependencies = tp_lower_row_scores(parse, &row_oids);
+	}
 	prepare_score_walker((Node *)parse, &prep);
 	if (prep.found)
 	{
@@ -6637,6 +6700,9 @@ tp_planner_hook(
 		}
 	}
 	PG_END_TRY();
+
+	foreach_oid(relid, row_dependencies) result->relationOids =
+			list_append_unique_oid(result->relationOids, relid);
 
 	if (prep.root)
 		result->invalItems =

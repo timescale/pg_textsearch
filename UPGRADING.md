@@ -179,15 +179,12 @@ Older segments could store an incorrect count if a term appeared more than
 65,535 times in one field. New builds and writes cap that count at the
 [limit](README.md#token-and-document-limits). Rebuild affected indexes.
 
-In `ORDER BY`, use the index's first field to the left of `<@>`. Queries
-on unrelated columns now fail. If several indexes start with that field,
-pass the index name literally: a generic plan can pick an index with a
-different predicate or scoring settings and fail. After changing `k1`, `b`
-or `text_config`, rebuild the parent and child or chunk indexes with
-matching settings.
+For partitioned or inherited indexes, keep `k1`, `b` and `text_config`
+consistent across parent and child or chunk indexes. Rebuild them with
+matching settings after changing these options.
 
 `bm25query` still reads the old text format. Update clients that parse
-its [new output](ARCHITECTURE.md#bm25query-text-format) and upgrade logical
+its [new output](ARCHITECTURE.md#query-text-formats) and upgrade logical
 subscribers before sending them these values. Restore indexes before
 loading stored queries that name them. For a custom dump, use `pg_restore -l`
 to list entries, move the relevant `TABLE DATA` entries after `INDEX` and

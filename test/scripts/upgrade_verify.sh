@@ -175,8 +175,8 @@ BEGIN
     END IF;
     -- 'english' stems the title key; 'simple' keeps the body's surface form.
     SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
-        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
-                   bm25_field(1, 'run'), bm25_field(2, 'run')) AS score
+        SELECT id, upgrade_verify_fields <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field('title', 'run'), bm25_field('body', 'run')) AS score
         FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
     IF ranked IS DISTINCT FROM '1' THEN
         RAISE EXCEPTION 'Per-key analyzers failed after upgrade: %', ranked;
@@ -184,31 +184,31 @@ BEGIN
 
     -- Clause weights decide which key's match ranks first.
     SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
-        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
-                   bm25_field(1, 'running'),
-                   bm25_field(2, 'running', 2.0)) AS score
+        SELECT id, upgrade_verify_fields <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field('title', 'running'),
+                   bm25_field('body', 'running', 2.0)) AS score
         FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
     IF ranked IS DISTINCT FROM '2,1' THEN
         RAISE EXCEPTION 'Weighted ranking failed after upgrade: %', ranked;
     END IF;
     SELECT string_agg(id::text, ',' ORDER BY score, id) INTO ranked FROM (
-        SELECT id, title <@> bm25_query('upgrade_verify_fields_idx',
-                   bm25_field(1, 'running'),
-                   bm25_field(2, 'running', 0.5)) AS score
+        SELECT id, upgrade_verify_fields <@> bm25_query('upgrade_verify_fields_idx',
+                   bm25_field('title', 'running'),
+                   bm25_field('body', 'running', 0.5)) AS score
         FROM upgrade_verify_fields ORDER BY score LIMIT 10) s;
     IF ranked IS DISTINCT FROM '1,2' THEN
         RAISE EXCEPTION 'Weighted ranking failed after upgrade: %', ranked;
     END IF;
 
     -- A heap plan scores a typed clause like the index scan.
-    SELECT title <@> bm25_query('upgrade_verify_fields_idx',
-               bm25_field(2, 'running', 2.0)) AS score
+    SELECT upgrade_verify_fields <@> bm25_query('upgrade_verify_fields_idx',
+               bm25_field('body', 'running', 2.0)) AS score
     INTO index_score FROM upgrade_verify_fields ORDER BY score LIMIT 1;
     PERFORM set_config('enable_seqscan', 'on', true);
     PERFORM set_config('enable_indexscan', 'off', true);
     PERFORM set_config('enable_bitmapscan', 'off', true);
-    SELECT title <@> bm25_query('upgrade_verify_fields_idx',
-               bm25_field(2, 'running', 2.0)) AS score
+    SELECT upgrade_verify_fields <@> bm25_query('upgrade_verify_fields_idx',
+               bm25_field('body', 'running', 2.0)) AS score
     INTO heap_score FROM upgrade_verify_fields ORDER BY score LIMIT 1;
     IF index_score IS NULL OR index_score >= 0 OR
        heap_score IS DISTINCT FROM index_score THEN

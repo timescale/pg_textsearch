@@ -85,7 +85,7 @@ INSERT INTO large_tf VALUES
 SET enable_seqscan = off;
 SELECT string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
        AS unspilled
-FROM (SELECT id, title <@> bm25_query('large_tf_idx', bm25_field(2, 'x'))
+FROM (SELECT id, large_tf <@> bm25_query('large_tf_idx', bm25_field('body', 'x'))
                  AS score
       FROM large_tf ORDER BY score LIMIT 10) s \gset
 -- The spill merges the compressed build segment into an uncompressed one,
@@ -96,7 +96,7 @@ SELECT string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
        AS spilled_scores,
        string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
            = :'unspilled' AS spill_kept_scores
-FROM (SELECT id, title <@> bm25_query('large_tf_idx', bm25_field(2, 'x'))
+FROM (SELECT id, large_tf <@> bm25_query('large_tf_idx', bm25_field('body', 'x'))
                  AS score
       FROM large_tf ORDER BY score LIMIT 10) s;
            spilled_scores            | spill_kept_scores 

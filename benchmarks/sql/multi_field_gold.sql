@@ -85,8 +85,8 @@ DECLARE
 BEGIN
     FOR q IN SELECT * FROM mf_gold_queries LOOP
         expr := format(
-            'title <@> bm25_query(''mf_gold_idx'', '
-            'bm25_field(1, %L, %L), bm25_field(2, %L, %L))',
+            'mf_gold_docs <@> bm25_query(''mf_gold_idx'', '
+            'bm25_field(''title'', %L, %L), bm25_field(''body'', %L, %L))',
             q.title_query, q.title_weight, q.body_query, q.body_weight);
         stmt := format(
             'SELECT id, ctid, %s AS score FROM mf_gold_docs '

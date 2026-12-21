@@ -108,10 +108,10 @@ key1 simple literal: 1
 -- The weighted multi-field query surface must survive an upgrade too
 --
 -- bm25field, bm25_field and bm25_query are new in 1.7.0-dev and are
--- the only way to build a weighted multi-field bm25query.  An upgraded
+-- the only way to build a weighted multi-field bm25rowquery. An upgraded
 -- installation runs only the upgrade scripts,
 -- so it gets this surface solely from
--- sql/pg_textsearch--1.6.1--1.7.0-dev.sql; without it the bm25query
+-- sql/pg_textsearch--1.6.1--1.7.0-dev.sql; without it the bm25rowquery
 -- type exists but no weighted value can be constructed.
 --
 -- As above, the pre-upgrade state is modelled rather than reached: the
@@ -124,12 +124,12 @@ key1 simple literal: 1
 CREATE SCHEMA probe_upg;
 SET search_path = probe_upg, public;
 CREATE TYPE bm25field AS (
-    position integer,
+    field text,
     query_text text,
     weight double precision
 );
 CREATE FUNCTION bm25_field(
-    field_position integer,
+    field_name text,
     query_text text,
     weight anycompatible DEFAULT 1.0
 )
@@ -137,7 +137,7 @@ RETURNS bm25field
 AS '$libdir/pg_textsearch', 'bm25_field'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 CREATE FUNCTION bm25_query(index_name text, VARIADIC clauses bm25field[])
-RETURNS bm25query
+RETURNS bm25rowquery
 AS '$libdir/pg_textsearch', 'bm25_query'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 INSERT INTO opt_upg_docs VALUES
@@ -145,28 +145,28 @@ INSERT INTO opt_upg_docs VALUES
     (3, 'running running', 'charlie quiet');
 SET enable_seqscan = off;
 -- The replayed surface produces a typed value, the default weight and
--- the one-based field positions included.
+-- the field names included.
 \a
 \t
 SELECT 'typed value: ' || bm25_query('opt_upg_idx',
-                                     bm25_field(1, 'running', 3.0),
-                                     bm25_field(2, 'bravo'))::text;
-typed value: pg_textsearch.query.v3:public.opt_upg_idx:{1:3:running;2:1:bravo}
+                                     bm25_field('title', 'running', 3.0),
+                                     bm25_field('body', 'bravo'))::text;
+typed value: pg_textsearch.query.v3:public.opt_upg_idx:{title:3:running;body:1:bravo}
 \t
 \a
 -- ... and that value drives a weighted, field-aware ranked index scan.
 EXPLAIN (COSTS OFF)
 SELECT id
 FROM opt_upg_docs
-ORDER BY title <@> bm25_query('opt_upg_idx',
-                              bm25_field(1, 'running', 3.0),
-                              bm25_field(2, 'bravo'))
+ORDER BY opt_upg_docs <@> bm25_query('opt_upg_idx',
+                              bm25_field('title', 'running', 3.0),
+                              bm25_field('body', 'bravo'))
 LIMIT 3;
-                                                  QUERY PLAN                                                  
---------------------------------------------------------------------------------------------------------------
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using opt_upg_idx on opt_upg_docs
-         Order By: (title <@> 'pg_textsearch.query.v3:public.opt_upg_idx:{1:3:running;2:1:bravo}'::bm25query)
+         Order By: (title <@> 'pg_textsearch.query.v3:public.opt_upg_idx:{title:3:running;body:1:bravo}'::bm25query)
 (3 rows)
 
 \a
@@ -181,9 +181,9 @@ WITH public_scan AS (
     FROM (
         SELECT id
         FROM opt_upg_docs
-        ORDER BY title <@> bm25_query('opt_upg_idx',
-                                      bm25_field(1, 'running', 3.0),
-                                      bm25_field(2, 'bravo'))
+        ORDER BY opt_upg_docs <@> bm25_query('opt_upg_idx',
+                                      bm25_field('title', 'running', 3.0),
+                                      bm25_field('body', 'bravo'))
         LIMIT 3
     ) s
 ), oracle AS (
@@ -204,7 +204,7 @@ upgraded weighted ranking matches oracle: true order=1:3,2:1,3:2
 \a
 RESET enable_seqscan;
 DROP FUNCTION bm25_query(text, bm25field[]);
-DROP FUNCTION bm25_field(integer, text, anycompatible);
+DROP FUNCTION bm25_field(text, text, anycompatible);
 DROP TYPE bm25field;
 RESET search_path;
 DROP SCHEMA probe_upg;

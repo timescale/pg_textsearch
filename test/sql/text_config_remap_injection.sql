@@ -53,12 +53,12 @@ CREATE INDEX remap_fields_idx ON remap_fields USING bm25(
     title, body text_bm25_ops (text_config = 'pg_catalog.french'))
     WITH (text_config = 'english');
 SELECT pg_textsearch_test_set_text_config('remap_fields_idx', 'basque', false);
-SELECT id FROM remap_fields ORDER BY title <@> bm25_query(
-    'remap_fields_idx', bm25_field(1, 'run')) LIMIT 1;
-SELECT id FROM remap_fields ORDER BY title <@> bm25_query(
-    'remap_fields_idx', bm25_field(2, 'cheval')) LIMIT 1;
-SELECT title <@> bm25_query(
-    'remap_fields_idx', bm25_field(2, 'cheval')) < 0 AS standalone_french
+SELECT id FROM remap_fields ORDER BY remap_fields <@> bm25_query(
+    'remap_fields_idx', bm25_field('title', 'run')) LIMIT 1;
+SELECT id FROM remap_fields ORDER BY remap_fields <@> bm25_query(
+    'remap_fields_idx', bm25_field('body', 'cheval')) LIMIT 1;
+SELECT remap_fields <@> bm25_query(
+    'remap_fields_idx', bm25_field('body', 'cheval')) < 0 AS standalone_french
 FROM remap_fields WHERE id = 2;
 INSERT INTO remap_fields VALUES (3, 'other', 'chevaux');
 SET default_text_search_config = 'pg_catalog.french';

@@ -44,7 +44,11 @@ typedef struct TpOpclassOptions
 
 extern PGDLLEXPORT Datum tp_opclass_options(PG_FUNCTION_ARGS);
 extern uint16			 tp_index_field_count(Relation index);
-extern bool				 tp_index_uses_legacy_dense_stats(Relation index);
+extern int tp_index_field_lookup(Relation index, const char *field_name);
+extern TpFieldId
+tp_index_field_by_name(Relation index, const char *field_name);
+extern const char *tp_index_field_name(Relation index, TpFieldId field_id);
+extern bool		   tp_index_uses_legacy_dense_stats(Relation index);
 extern void
 tp_index_load_fields(Relation index, TpFieldDescriptor *descriptors);
 extern Oid tp_index_field_text_config(Relation index, AttrNumber index_attno);

@@ -145,8 +145,10 @@ including on errors and nested execution.
 
 ## Multi-Field Indexes
 
-The [SQL interface](README.md#multi-field-ranking) numbers fields from 1.
-On disk, a field ID is the zero-based position in the index (`uint16`).
+The [SQL interface](README.md#multi-field-ranking) names fields by their
+index column names; `bm25_query()` resolves each name when it builds the
+query. On disk, a field ID is the zero-based position in the index
+(`uint16`).
 An index can mix `text` and `text[]`. The field count is limited by
 `INDEX_MAX_KEYS` and the space for descriptors, statistics and configuration
 names on the metapage: 32 fields by default, 25 with 4 KiB blocks.
@@ -175,18 +177,29 @@ until merge or compaction.
 
 ### Ranking and standalone scoring
 
-Consider a single clause on the second field of the README's `articles`
-index: `title <@> bm25_query('articles_bm25', bm25_field(2, 'running'))`.
+`a <@> bm25_query('articles_bm25', ...)` scores the row `a`. PostgreSQL
+orders an index scan only by `indexed_expression <op> query`, so before
+planning, `src/planner/row_score.c` replaces the row with one of the index's
+keys on that row. In `ORDER BY` it uses the first key, which the rules
+below bind to every requested field. A single clause elsewhere uses the
+key it names. The row must belong to a table in the same query that the
+index covers, or to a partition or inheritance child of it; a child's
+columns are matched by name. Lowering also replaces the index name with the
+resolved index's qualified name, so the plan stays bound to that index even
+if a same-named index later shadows it; the plan depends on the index and
+its table.
 
-- In the query's `ORDER BY`, this ranks the row's `body` even when
-  PostgreSQL sorts a heap scan. A NULL body contributes zero.
-  If a projection or grouping hides the requested field, ranking fails
-  with `ranked BM25 fallback cannot bind the requested field`.
-- In a scalar expression, the same operator scores the supplied `title`
-  text using the body's configuration, statistics and weight. Aggregates
-  and window orderings use this rule too. Equal ranks don't imply equal
-  text, so a grouped window may also need its scalar inputs grouped.
-  A NULL operand gives NULL here, as it does with `to_bm25query()`.
+Outside `ORDER BY`, lowering needs one clause with a field name known at
+planning time. If the planner cannot lower the expression, the row operator
+raises an error when evaluated. `bm25_query()` validates the field names.
+The lowered score uses the key's index collation, so a `varchar`, domain
+or `COLLATE` key still matches its ordered index scan.
+
+Lowering uses a private binary-compatible relabel from `bm25rowquery`
+to `bm25query` to reuse the existing index operator and scorer. SQL does
+not expose that cast or accept a column operand for a `bm25rowquery`.
+In an ordered scan or ranked heap fallback, a NULL field contributes
+zero. In standalone single-field scoring, a NULL key gives NULL.
 
 The planner follows sort expressions through each query's target list.
 It can reuse the ordered scan's score for an identical projection in that
@@ -215,11 +228,13 @@ pure exclusions can force a separate sort, as can filters across fields.
 
 ### Index selection and permissions
 
-`bm25_query()` is `STABLE`. A generic plan can see a literal index name
-but can't see inside `$1::bm25query`. Pass search terms as parameters and
-keep the name in the constructor. The call resolves it again at execution
-in case a different index now shadows it. Stored values keep the original
-index identity. Runtime values use the default scan depth and backoff.
+`bm25_query()` is `STABLE`. A generic plan can bind a literal index name
+in the constructor even when the search text is parameterized. For an
+opaque `bm25rowquery` value in `ORDER BY`, it binds only when exactly one
+eligible BM25 index is visible on the row's relation or its ancestors.
+The scorer checks the value's actual index at execution. Stored values
+keep their index identity; runtime values use the default scan depth and
+backoff.
 
 The planner checks constant queries. For runtime values the scorer checks
 the first field and source relation on first use, even for a NULL ranking
@@ -231,9 +246,11 @@ cast. A constant untyped query on the bare column fails.
 
 Scoring checks `SELECT` on the columns each requested field reads,
 including expression inputs and zero-weight fields. It skips unrequested
-fields. Ordered scans use the scanned relation's permission checks, which
-may run as a view owner. Standalone scoring checks the current role and
-also requires access to a partial index's predicate columns.
+fields. A row operand is a whole-row reference, so PostgreSQL also requires
+`SELECT` on every column of its table. Ordered scans use the scanned
+relation's permission checks, which may run as a view owner. Standalone
+scoring checks the current role and also requires access to a partial
+index's predicate columns.
 
 ### Inheritance and partitions
 
@@ -277,14 +294,19 @@ own plan. The planner checks table function bodies with typed placeholders
 to avoid evaluating caller arguments. It skips inlining when signatures
 are ambiguous or a PostgreSQL 19 support callback could change the plan.
 
-### bm25query text format
+### Query text formats
 
-`pg_textsearch.query.v2:<index>:<literal payload>` preserves the original
-query text. `pg_textsearch.query.v3:<index>:{<position>:<weight>:<text>;...}`
-escapes `;` and `\` in clause text. The index is empty for an indexless
-value, a quoted schema-qualified name for an existing index, or `[oid=N]`
-for a dropped one. Only a colon outside identifier quotes separates the
-name from the payload. The named index must exist when the value is read.
+The `bm25query` format `pg_textsearch.query.v2:<index>:<literal payload>`
+preserves the original query text. The `bm25rowquery` format
+`pg_textsearch.query.v3:<index>:{<field>:<weight>:<text>;...}`
+writes each field as an SQL identifier, quoted when needed, and escapes `;`
+and `\` in it and in the clause text. Values are stored by field position,
+so the output shows a field's current name. A v3 value must name its index;
+a v2 value's index is empty for an indexless value. The index is a quoted
+schema-qualified name for an existing index, or `[oid=N]` for a dropped
+one, whose fields then print as `[field=N]`. Only a colon outside
+identifier quotes separates the name from the payload. The named index must
+exist when the value is read.
 
 The parser rejects malformed versioned input. Unmarked input still splits
 at the first colon and takes the payload literally, including braces and

@@ -5,11 +5,11 @@ SELECT :'label' || ' ' || (
         SELECT id, ROUND(score::numeric, 12) AS score,
                row_number() OVER (ORDER BY score, ctid) AS rank
         FROM (
-            SELECT id, ctid, title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', :weight), bm25_field(2, 'ERR-1042', 1.0)) AS score
+            SELECT id, ctid, multi_field_rank_docs <@> bm25_query('multi_field_rank_idx',
+                bm25_field('title', 'running', :weight), bm25_field('body', 'ERR-1042', 1.0)) AS score
             FROM multi_field_rank_docs
-            ORDER BY title <@> bm25_query('multi_field_rank_idx',
-                bm25_field(1, 'running', :weight), bm25_field(2, 'ERR-1042', 1.0))
+            ORDER BY multi_field_rank_docs <@> bm25_query('multi_field_rank_idx',
+                bm25_field('title', 'running', :weight), bm25_field('body', 'ERR-1042', 1.0))
             LIMIT 20
         ) ranked
     )

@@ -209,9 +209,7 @@ tp_boolean_ranked_path_is_complete(
 	if (list_length(orderby->args) != 2)
 		return false;
 
-	query_node = lsecond(orderby->args);
-	while (query_node != NULL && IsA(query_node, RelabelType))
-		query_node = (Node *)castNode(RelabelType, query_node)->arg;
+	query_node	= lsecond(orderby->args);
 	query_const = tp_scan_query_constant(query_node);
 	if (!query_const)
 		return false;

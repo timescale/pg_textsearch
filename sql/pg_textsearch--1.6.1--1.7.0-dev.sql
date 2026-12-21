@@ -34,27 +34,49 @@ ALTER OPERATOR FAMILY @extschema@.text_array_bm25_ops USING bm25
     ADD FUNCTION 10 (text[])
         @extschema@.tp_opclass_options(internal);
 
--- Weighted multi-field queries are new in this version.  The clause
--- constructors and bm25_query() are public, documented surface -- not
--- bm25_test_* scaffolds -- so they belong under the upgrade contract:
--- without them an upgraded installation has a bm25query type it cannot
--- build a weighted value for, and every weighted query fails with
--- "function bm25_query(...) does not exist".
---
--- These declarations are identical to the install script's, and must
--- stay that way, so a fresh and an upgraded installation expose one
--- surface.  Order matters: the whole script runs as one transaction,
--- and the composite type has to exist before a function can return it.
--- The upgrade test compares the installed catalogs and ranks with these
--- constructors after ALTER EXTENSION UPDATE.
+CREATE OR REPLACE FUNCTION @extschema@.bm25query_out(@extschema@.bm25query)
+RETURNS cstring
+AS 'MODULE_PATHNAME', 'tpquery_versioned_out'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+-- Weighted field queries score a table row, not a scalar value.
 CREATE TYPE @extschema@.bm25field AS (
-    position integer,
+    field text,
     query_text text,
     weight double precision
 );
 
+CREATE FUNCTION @extschema@.bm25rowquery_in(cstring)
+RETURNS @extschema@.bm25rowquery
+AS 'MODULE_PATHNAME', 'tpquery_row_in'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_out(@extschema@.bm25rowquery)
+RETURNS cstring
+AS 'MODULE_PATHNAME', 'tpquery_versioned_out'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_recv(internal)
+RETURNS @extschema@.bm25rowquery
+AS 'MODULE_PATHNAME', 'tpquery_row_recv'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_send(@extschema@.bm25rowquery)
+RETURNS bytea
+AS 'MODULE_PATHNAME', 'tpquery_send'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
+
+CREATE TYPE @extschema@.bm25rowquery (
+    INPUT = @extschema@.bm25rowquery_in,
+    OUTPUT = @extschema@.bm25rowquery_out,
+    RECEIVE = @extschema@.bm25rowquery_recv,
+    SEND = @extschema@.bm25rowquery_send,
+    STORAGE = extended,
+    ALIGNMENT = int4
+);
+
 CREATE FUNCTION @extschema@.bm25_field(
-    field_position integer,
+    field_name text,
     query_text text,
     weight anycompatible DEFAULT 1.0
 )
@@ -63,9 +85,15 @@ AS 'MODULE_PATHNAME', 'bm25_field'
 LANGUAGE C IMMUTABLE PARALLEL SAFE;
 
 CREATE FUNCTION @extschema@.bm25_query(index_name text, VARIADIC clauses @extschema@.bm25field[])
-RETURNS @extschema@.bm25query
+RETURNS @extschema@.bm25rowquery
 AS 'MODULE_PATHNAME', 'bm25_query'
 LANGUAGE C STABLE PARALLEL SAFE;
+
+CREATE FUNCTION @extschema@.bm25rowquery_eq(
+    @extschema@.bm25rowquery, @extschema@.bm25rowquery)
+RETURNS boolean
+AS 'MODULE_PATHNAME', 'tpquery_eq'
+LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE;
 
 -- Planner-only overloads that also carry the scored column, so a heap
 -- fallback validates a run-time query value's anchor like an index scan.
@@ -140,3 +168,27 @@ REVOKE EXECUTE ON FUNCTION
 REVOKE EXECUTE ON FUNCTION
     @extschema@.bm25_test_score_fields_bmw(text, text, integer, text)
     FROM PUBLIC;
+
+-- Score a table row through the fields of the named BM25 index:
+--   ORDER BY docs <@> bm25_query('docs_idx', bm25_field('body', 'terms'))
+-- The planner lowers this to a score on one of the index's keys; the
+-- function only reports a row score that escaped that lowering.
+CREATE FUNCTION @extschema@.bm25_record_bm25rowquery_score(
+    record, @extschema@.bm25rowquery)
+RETURNS float8
+AS 'MODULE_PATHNAME', 'bm25_record_bm25query_score'
+LANGUAGE C STABLE PARALLEL SAFE COST 1000;
+
+CREATE OPERATOR @extschema@.<@> (
+    LEFTARG = record,
+    RIGHTARG = @extschema@.bm25rowquery,
+    PROCEDURE = @extschema@.bm25_record_bm25rowquery_score
+);
+
+CREATE OPERATOR @extschema@.= (
+    LEFTARG = @extschema@.bm25rowquery,
+    RIGHTARG = @extschema@.bm25rowquery,
+    FUNCTION = @extschema@.bm25rowquery_eq,
+    COMMUTATOR = OPERATOR(@extschema@.=),
+    HASHES
+);

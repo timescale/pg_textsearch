@@ -306,18 +306,18 @@ DECLARE
     group_table oid;
 BEGIN
     PERFORM set_config('enable_seqscan', 'off', true);
-    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    SELECT id, title <@> to_bm25query('needle', 'ih_parent_idx')
     INTO index_id, index_score FROM ih_parent
-    ORDER BY title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    ORDER BY title <@> to_bm25query('needle', 'ih_parent_idx')
     LIMIT 1;
     SELECT title <@> 'needle' AS s INTO implicit_index_score FROM ih_parent
     ORDER BY s LIMIT 1;
     PERFORM set_config('enable_seqscan', 'on', true);
     PERFORM set_config('enable_indexscan', 'off', true);
     PERFORM set_config('enable_bitmapscan', 'off', true);
-    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    SELECT id, title <@> to_bm25query('needle', 'ih_parent_idx')
     INTO heap_id, heap_score FROM ih_parent
-    ORDER BY title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    ORDER BY title <@> to_bm25query('needle', 'ih_parent_idx')
     LIMIT 1;
     IF index_id IS DISTINCT FROM 2 OR heap_id IS DISTINCT FROM index_id OR
        heap_score IS DISTINCT FROM index_score THEN
@@ -331,103 +331,95 @@ BEGIN
         RAISE EXCEPTION 'implicit inheritance score mismatch: (%, %) vs %',
             heap_id, heap_score, implicit_index_score;
     END IF;
-    SELECT tableoid::regclass, title <@> bm25_query(
-        'ih_parent_idx', bm25_field(1, 'needle')) AS s
+    SELECT tableoid::regclass, title <@> to_bm25query(
+        'needle', 'ih_parent_idx') AS s
     INTO group_table, heap_score FROM ih_parent
     GROUP BY title, tableoid ORDER BY s LIMIT 1;
     IF group_table IS DISTINCT FROM 'ih_child'::regclass OR
        heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'grouped tableoid lost its physical score';
     END IF;
-    SELECT tableoid, title <@> bm25_query(
-        'ih_parent_idx', bm25_field(2, 'thread')) AS s
-    INTO group_table, heap_score FROM ih_parent
-    GROUP BY title, body, tableoid ORDER BY s LIMIT 1;
-    IF group_table IS DISTINCT FROM 'ih_child'::regclass OR
-       heap_score IS DISTINCT FROM index_score THEN
-        RAISE EXCEPTION 'grouped later field used parent statistics';
-    END IF;
-    SELECT title <@> bm25_query('ih_parent_idx', bm25_field(2, 'thread')) AS s
+    SELECT ih_child <@> bm25_query('ih_parent_idx', bm25_field('body', 'thread')) AS s
     INTO heap_score FROM ONLY ih_child ORDER BY s LIMIT 1;
     IF heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'direct child did not carry its later field';
     END IF;
-    SELECT id, title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    SELECT id, title <@> to_bm25query('needle', 'ih_parent_idx')
     INTO heap_id, heap_score FROM ih_parent GROUP BY 1, 2 ORDER BY 2 LIMIT 1;
     IF heap_id IS DISTINCT FROM index_id OR
        heap_score IS DISTINCT FROM index_score THEN
         RAISE EXCEPTION 'grouped inheritance score mismatch';
     END IF;
-    SELECT title <@> bm25_query('ih_parent_idx', bm25_field(1, 'needle'))
+    SELECT title <@> to_bm25query('needle', 'ih_parent_idx')
     INTO heap_score FROM ONLY ih_parent ORDER BY 1 LIMIT 1;
     IF heap_score IS DISTINCT FROM 0::float8 THEN
         RAISE EXCEPTION 'ONLY parent used child statistics';
     END IF;
 END $$;
 -- Grouping one score must not lend its row identity to a different score.
-SELECT title, title <@> bm25_query('ih_parent_idx',bm25_field(1,'other')) AS z,
-       title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) AS k
+SELECT title, title <@> to_bm25query('other','ih_parent_idx') AS z,
+       title <@> to_bm25query('needle','ih_parent_idx') AS k
 FROM ih_parent GROUP BY 1,2 ORDER BY k;
 -- Subtotals without a physical table cannot choose its statistics.
-SELECT title, title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) AS s
+SELECT title, title <@> to_bm25query('needle','ih_parent_idx') AS s
 FROM ih_parent GROUP BY GROUPING SETS ((title,tableoid),(title)) ORDER BY s;
 SELECT title FROM ih_parent GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
+HAVING title <@> to_bm25query('needle','ih_parent_idx')
        < -0.5 + count(*) * 0;
 -- A movable HAVING must not discard individual rows before grouping.
 INSERT INTO ih_parent VALUES (3,'needle','other'), (4,'needle','other');
 SELECT title, count(*) FROM ih_parent GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 SELECT title, count(*) FROM ih_parent GROUP BY title
-HAVING lower(title) <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))
+HAVING lower(title) <@> to_bm25query('needle','ih_parent_idx')
        < -0.4;
 SELECT title, count(*) FROM (SELECT title FROM ih_parent) s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 WITH s AS (SELECT title FROM ih_parent)
 SELECT title, count(*) FROM s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 -- Only the outer query knows that the source OID is grouped.
 WITH s AS (SELECT title, tableoid AS src FROM ih_parent)
 SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY title,src
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4
 \gset
 \echo Grouped source: :origin rows: :n
 -- Regrouping drops the inner source key; HAVING cannot halve the count.
 SELECT title, count(*) FROM (
     SELECT tableoid, title FROM ih_parent GROUP BY tableoid, title
 ) s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 -- Follow the grouped OID even when the scorer cannot see the scan.
 WITH v AS MATERIALIZED (
     SELECT lower(title) AS term, tableoid AS src FROM ih_parent
 ), s AS (SELECT term, src FROM v)
 SELECT src::regclass AS origin, count(*) AS n FROM s GROUP BY term,src
-HAVING term <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4
+HAVING term <@> to_bm25query('needle','ih_parent_idx') < -0.4
 \gset
 \echo Grouped projected source: :origin rows: :n
 -- A set operation's leftmost arm cannot speak for the other arm.
 \set ih_a 'SELECT title FROM ONLY ih_parent'
 \set ih_b 'SELECT title FROM ih_parent WHERE id=2'
 SELECT title, count(*) FROM (:ih_a UNION ALL :ih_b) s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 SELECT title, count(*) FROM (:ih_b UNION ALL :ih_a) s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 SELECT title, count(*) FROM (
     :ih_a UNION ALL SELECT title FROM ONLY ih_child
 ) s GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 -- A literal cannot agree on the child's statistics, in either arm.
 \set ih_c 'SELECT title FROM ONLY ih_child'
 SELECT title, count(*) FROM (:ih_c UNION ALL SELECT 'needle'::text) u
 GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 SELECT title, count(*) FROM (VALUES ('needle'::text) UNION ALL :ih_c) u(title)
 GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) < -0.4;
+HAVING title <@> to_bm25query('needle','ih_parent_idx') < -0.4;
 -- A materialized union must use the child's score, not the parent's.
 WITH u AS MATERIALIZED (:ih_c UNION ALL :ih_c)
 SELECT count(*) AS n FROM u GROUP BY title
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
+HAVING title <@> to_bm25query('needle','ih_parent_idx') > -0.4
 \gset
 \echo Matching rows from the same child: :n
 SET plan_cache_mode = force_generic_plan;
@@ -437,13 +429,13 @@ SELECT array_agg(n ORDER BY s) AS counts FROM (
     SELECT coalesce(title <@> $1,0) AS s, count(*) AS n
     FROM ih_parent GROUP BY s ORDER BY s
 ) g;
-EXECUTE ih_wrapped(bm25_query('ih_parent_idx',bm25_field(1,'needle'))) \gset
+EXECUTE ih_wrapped(to_bm25query('needle','ih_parent_idx')) \gset
 \echo Wrapped group counts: :counts
 EXECUTE ih_wrapped(to_bm25query('needle','ih_parent_idx')) \gset
 \echo Legacy wrapped group counts: :counts
 DEALLOCATE ih_wrapped;
 -- The wrapped occurrence does not supply the bare score's row identity.
-\set ih_score 'title <@> bm25_query(''ih_parent_idx'',bm25_field(1,''needle''))'
+\set ih_score 'title <@> to_bm25query(''needle'',''ih_parent_idx'')'
 SELECT coalesce(:ih_score,0) AS s, :ih_score AS z
 FROM ih_parent GROUP BY title,s ORDER BY z;
 -- Projection and HAVING must use the same child's statistics.
@@ -451,15 +443,15 @@ PREPARE ih_projected(bm25query) AS
 WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
 SELECT src::regclass AS origin, count(*) AS n, (title <@> $1 > -0.4) AS ok
 FROM v WHERE title='needle' GROUP BY title,src HAVING title <@> $1 > -0.4;
-EXECUTE ih_projected(bm25_query('ih_parent_idx',bm25_field(1,'needle')))
+EXECUTE ih_projected(to_bm25query('needle','ih_parent_idx'))
 \gset
 \echo Grouped score agrees with HAVING: :origin rows: :n match: :ok
 DEALLOCATE ih_projected;
 WITH v AS MATERIALIZED (SELECT title, tableoid AS src FROM ih_parent)
-SELECT src::regclass AS origin, title <@> bm25_query(
-    'ih_parent_idx',bm25_field(1,'needle')) AS s FROM v
+SELECT src::regclass AS origin, title <@> to_bm25query(
+    'needle','ih_parent_idx') AS s FROM v
 WHERE title='needle' GROUP BY title,src
-HAVING title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle')) > -0.4
+HAVING title <@> to_bm25query('needle','ih_parent_idx') > -0.4
 ORDER BY s \gset
 \echo Grouped ordered source: :origin score: :s
 -- A materialized row needs its source for both scalar and ordered scores.
@@ -615,15 +607,15 @@ SELECT coalesce(title,'needle') <@> to_bm25query(
     'needle','ih_child_idx') AS fallback_scalar
 FROM (VALUES (1)) a(k) LEFT JOIN v ON k=2 \gset
 WITH v AS MATERIALIZED (:ih_src)
-SELECT k, coalesce(title,'needle') <@> bm25_query(
-    'ih_child_idx',bm25_field(1,'needle')) AS fallback_rank
+SELECT k, coalesce(title,'needle') <@> to_bm25query(
+    'needle','ih_child_idx') AS fallback_rank
 FROM (VALUES (1),(2)) a(k) LEFT JOIN v ON k=1 AND title='other'
 ORDER BY fallback_rank,k LIMIT 1 \gset
 \echo Fallback text: :fallback_scalar winner: :k score: :fallback_rank
 -- The scorer must see supplied text even when the scan's OID is NULL.
 \set ih_join 'FROM (VALUES (0),(2)) a(k) LEFT JOIN ih_parent p ON p.id=k'
 \set ih_text 'coalesce(p.title,''other'')'
-\set ih_q 'bm25_query(''ih_parent_idx'',bm25_field(1,''other''))'
+\set ih_q 'to_bm25query(''other'',''ih_parent_idx'')'
 SELECT k AS literal, :ih_text <@> :ih_q AS s :ih_join
 ORDER BY s,k DESC LIMIT 1 \gset
 PREPARE ih_join_score(bm25query) AS
@@ -642,19 +634,19 @@ SELECT src, count(*) FROM v GROUP BY src, body HAVING body <@> $1 < 0;
 EXECUTE ih_later(to_bm25query('thread','ih_parent_idx'));
 DEALLOCATE ih_later;
 ALTER TABLE ih_parent ADD COLUMN note text DEFAULT 'needle';
--- Both null-extended anchors and other set arms still need validation.
+-- Scalar bm25query values score arbitrary text, including a projected column
+-- that is not one of the index's keys.
 PREPARE ih_missing(bm25query) AS
 WITH v AS MATERIALIZED (SELECT note,tableoid AS src FROM ih_parent)
 SELECT note <@> $1 FROM (VALUES (1)) a(k) LEFT JOIN v ON k=2;
-EXECUTE ih_missing(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+EXECUTE ih_missing(to_bm25query('needle','ih_parent_idx'));
 DEALLOCATE ih_missing;
 WITH v AS MATERIALIZED (
     SELECT title,tableoid AS src FROM ONLY ih_parent
     UNION ALL SELECT note,tableoid FROM ONLY ih_child
 )
 SELECT :ih_score AS s FROM v ORDER BY s;
--- A computed arm contributes no attnum. Validate the other arm against
--- its own table, where title is column 3 rather than column 2.
+-- Scalar scoring is independent of the source's physical attribute numbers.
 WITH v(title,src) AS MATERIALIZED (
     SELECT lower(title),tableoid FROM ONLY ih_parent
     UNION ALL SELECT title,tableoid FROM ONLY ih_child
@@ -668,15 +660,15 @@ WITH v(title,src) AS MATERIALIZED (
     UNION ALL SELECT note,tableoid FROM ONLY ih_parent
 )
 SELECT title <@> $1 FROM v;
-EXECUTE ih_mixed(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+EXECUTE ih_mixed(to_bm25query('needle','ih_parent_idx'));
 DEALLOCATE ih_mixed;
-PREPARE ih_note(bm25query) AS SELECT tableoid, count(*) FROM ih_parent
+PREPARE ih_note(bm25query) AS SELECT tableoid::regclass, count(*) FROM ih_parent
 GROUP BY tableoid, note HAVING note <@> $1 < 0;
-EXECUTE ih_note(bm25_query('ih_parent_idx',bm25_field(1,'needle')));
+EXECUTE ih_note(to_bm25query('needle','ih_parent_idx'));
 DEALLOCATE ih_note;
 RESET plan_cache_mode;
 SELECT count(*) AS n FROM ih_parent GROUP BY title
-HAVING min(title <@> bm25_query('ih_parent_idx',bm25_field(1,'needle'))) < 0
+HAVING min(title <@> to_bm25query('needle','ih_parent_idx')) < 0
 \gset
 \echo Rows in the matching aggregate group: :n
 DROP TABLE ih_parent, ih_other CASCADE;

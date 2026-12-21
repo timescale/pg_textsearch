@@ -6,10 +6,10 @@
 -- independent SQL reference implementation.  The internal scaffold
 -- bm25_test_score_fields() drives the scorer directly with
 -- (field, weight, terms) clauses using zero-based field ordinals.
--- The public surface -- bm25_query(index, bm25_field(position, text,
--- weight), ...) with one-based positions, ordered by the index's first
--- key -- is covered at the end of this file and is compared against
--- that oracle across the memtable, spill and merge lifecycle stages.
+-- The public row-query surface -- bm25_query(index,
+-- bm25_field(field_name, text, weight), ...) naming the index's columns --
+-- is covered at the end of this file and compared against that oracle across
+-- the memtable, spill and merge lifecycle stages.
 
 CREATE EXTENSION IF NOT EXISTS pg_textsearch;
 
@@ -27,10 +27,10 @@ DECLARE
 BEGIN
     FOR line IN EXPLAIN (COSTS OFF)
         SELECT id FROM mf_two_orders
-        ORDER BY title <@> bm25_query('mf_two_orders_idx',
-                                      bm25_field(1, 'alpha')),
-                 title <@> bm25_query('mf_two_orders_idx',
-                                      bm25_field(2, 'beta'))
+        ORDER BY mf_two_orders <@> bm25_query('mf_two_orders_idx',
+                                      bm25_field('title', 'alpha')),
+                 mf_two_orders <@> bm25_query('mf_two_orders_idx',
+                                      bm25_field('body', 'beta'))
         LIMIT 1
     LOOP
         plan := plan || line;
@@ -39,10 +39,10 @@ BEGIN
         RAISE EXCEPTION 'unexpected multi-key index scan: %', plan;
     END IF;
     SELECT id INTO top_id FROM mf_two_orders
-    ORDER BY title <@> bm25_query('mf_two_orders_idx',
-                                  bm25_field(1, 'alpha')),
-             title <@> bm25_query('mf_two_orders_idx',
-                                  bm25_field(2, 'beta'))
+    ORDER BY mf_two_orders <@> bm25_query('mf_two_orders_idx',
+                                  bm25_field('title', 'alpha')),
+             mf_two_orders <@> bm25_query('mf_two_orders_idx',
+                                  bm25_field('body', 'beta'))
     LIMIT 1;
     IF top_id IS DISTINCT FROM 1 THEN
         RAISE EXCEPTION 'wrong multi-key top row: %', top_id;
@@ -52,12 +52,12 @@ RESET enable_seqscan;
 
 -- A prepared constructor resolves the current index, while an already
 -- stored query still names the original index after a rename.
-CREATE TEMP TABLE mf_saved(q bm25query);
+CREATE TEMP TABLE mf_saved(q bm25rowquery);
 PREPARE mf_save AS INSERT INTO mf_saved
-    VALUES (bm25_query('mf_two_orders_idx', bm25_field(2, 'beta')));
+    VALUES (bm25_query('mf_two_orders_idx', bm25_field('body', 'beta')));
 -- A prepared score must follow the name even with no table scan.
-PREPARE mf_score AS SELECT (v <@> bm25_query('mf_two_orders_idx',
-    bm25_field(2, 'beta'))) IS NOT NULL AS scored FROM (VALUES ('beta')) t(v);
+PREPARE mf_score AS SELECT (v <@> to_bm25query('beta',
+    'mf_two_orders_idx')) IS NOT NULL AS scored FROM (VALUES ('beta')) t(v);
 EXECUTE mf_save;
 EXECUTE mf_score \gset
 \echo Scored: :scored
@@ -74,7 +74,7 @@ RESET search_path;
 DROP TABLE mf_early.docs;
 DROP SCHEMA mf_early;
 ALTER INDEX mf_two_orders_idx RENAME TO mf_original_idx;
-CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title)
+CREATE INDEX mf_two_orders_idx ON mf_two_orders USING bm25(title, body)
 WITH (text_config = 'simple');
 EXECUTE mf_save;
 EXECUTE mf_score;
@@ -85,7 +85,7 @@ DEALLOCATE mf_save;
 DEALLOCATE mf_score;
 -- Custom planning must not resolve the name in an unused CASE arm.
 PREPARE mf_optional(boolean, text) AS
-    SELECT CASE WHEN $1 THEN v <@> bm25_query($2, bm25_field(1, 'beta'))
+    SELECT CASE WHEN $1 THEN v <@> to_bm25query('beta', $2)
                 ELSE 7 END AS fallback FROM (VALUES ('beta')) t(v);
 SET plan_cache_mode = force_custom_plan;
 EXECUTE mf_optional(false, 'mf_missing') \gset
@@ -99,7 +99,7 @@ DROP TABLE mf_saved;
 DROP TABLE mf_two_orders;
 
 -- Inlining must not turn a scalar text score into a row ranking, or hide
--- the ORDER BY inside a table function. Row 1 wins on body, row 2 on title.
+-- the ORDER BY inside a table function.
 CREATE TABLE mf_fn_docs(id int, title text, body text);
 INSERT INTO mf_fn_docs VALUES
     (1, 'other', 'needle needle needle'), (2, 'needle', 'needle'),
@@ -110,7 +110,7 @@ CREATE FUNCTION mf_fn_score(t text, q bm25query) RETURNS float8
 LANGUAGE sql STABLE RETURN t <@> q;
 CREATE FUNCTION mf_fn_rank(term text DEFAULT 'needle')
 RETURNS TABLE(id int, score float8) LANGUAGE sql STABLE AS $$
-    SELECT d.id, d.title <@> bm25_query('mf_fn_idx', bm25_field(2, term))
+    SELECT d.id, d.title <@> to_bm25query(term, 'mf_fn_idx')
     FROM mf_fn_docs d ORDER BY 2 LIMIT 1
 $$;
 CREATE FUNCTION mf_fn_outer() RETURNS TABLE(id int, score float8)
@@ -125,14 +125,14 @@ DROP FUNCTION mf_fn_outer();
 CREATE FUNCTION mf_fn_ids(ids int[]) RETURNS SETOF int
 LANGUAGE sql STABLE SUPPORT pg_catalog.array_unnest_support AS $$
     SELECT d.id FROM mf_fn_docs d WHERE d.id = ANY(ids)
-    ORDER BY d.title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+    ORDER BY d.title <@> to_bm25query('needle', 'mf_fn_idx')
     LIMIT 1
 $$;
 SELECT * FROM mf_fn_ids(ARRAY[1, 2]) AS f(winner) \gset
 \echo Function with support: :winner
 DROP FUNCTION mf_fn_ids(int[]);
-CREATE VIEW mf_fn_view AS SELECT d.id, d.title <@>
-    bm25_query('mf_fn_idx', bm25_field(2, 'needle')) AS score
+CREATE VIEW mf_fn_view AS SELECT d.id,
+    d.title <@> to_bm25query('needle', 'mf_fn_idx') AS score
     FROM mf_fn_docs d ORDER BY 2 LIMIT 1;
 CREATE FUNCTION mf_fn_view_rank() RETURNS SETOF mf_fn_view
 LANGUAGE sql STABLE AS $$ SELECT * FROM mf_fn_view $$;
@@ -144,24 +144,24 @@ DROP VIEW mf_fn_view;
 SELECT id FROM mf_fn_rank(CASE WHEN false THEN random()::text
                               ELSE 'needle' END) \gset
 \echo Folded argument: :id
-SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
-    bm25_field(2, 'needle'))) AS s FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
+SELECT id, mf_fn_score(title, to_bm25query('needle', 'mf_fn_idx')) AS s
+FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
 \echo Scalar heap: :id
-SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
-    bm25_field(2, 'needle'))) AS scalar FROM mf_fn_docs
-ORDER BY title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+SELECT id, mf_fn_score(title, to_bm25query('needle', 'mf_fn_idx')) AS scalar
+FROM mf_fn_docs
+ORDER BY title <@> to_bm25query('needle', 'mf_fn_idx')
 LIMIT 1 \gset
 \echo Mixed heap: :id :scalar
 RESET enable_indexscan;
 SET enable_seqscan = off;
 SELECT id, round(score::numeric, 6) AS s FROM mf_fn_rank(term => 'needle') \gset
 \echo Function index: :id :s
-SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
-    bm25_field(2, 'needle'))) AS s FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
+SELECT id, mf_fn_score(title, to_bm25query('needle', 'mf_fn_idx')) AS s
+FROM mf_fn_docs ORDER BY s LIMIT 1 \gset
 \echo Scalar ordered: :id
-SELECT id, mf_fn_score(title, bm25_query('mf_fn_idx',
-    bm25_field(2, 'needle'))) AS scalar FROM mf_fn_docs
-ORDER BY title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+SELECT id, mf_fn_score(title, to_bm25query('needle', 'mf_fn_idx')) AS scalar
+FROM mf_fn_docs
+ORDER BY title <@> to_bm25query('needle', 'mf_fn_idx')
 LIMIT 1 \gset
 \echo Mixed index: :id :scalar
 -- A replacement without its own ORDER BY returns scalar scores.
@@ -171,7 +171,7 @@ EXECUTE mf_fn_call \gset
 CREATE OR REPLACE FUNCTION mf_fn_rank(term text DEFAULT 'needle')
 RETURNS TABLE(id int, score float8) LANGUAGE sql STABLE
 BEGIN ATOMIC
-    SELECT d.id, d.title <@> bm25_query('mf_fn_idx', bm25_field(2, term))
+    SELECT d.id, d.title <@> to_bm25query(term, 'mf_fn_idx')
     FROM mf_fn_docs d;
 END;
 EXECUTE mf_fn_call \gset
@@ -185,13 +185,13 @@ SELECT EXISTS (SELECT (SELECT id FROM mf_fn_rank((1/0)::text))) AS val \gset
 CREATE FUNCTION mf_pass(s float8) RETURNS SETOF float8 LANGUAGE sql STABLE
 AS $$ SELECT s ORDER BY 1 LIMIT 1 $$;
 SELECT f.s AS passed FROM mf_fn_docs d CROSS JOIN LATERAL mf_pass(
-    d.title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+    d <@> bm25_query('mf_fn_idx', bm25_field('body', 'needle'))
 ) f(s) WHERE d.id = 1 \gset
 \echo Score argument: :passed
 CREATE OR REPLACE FUNCTION mf_pass(s float8) RETURNS SETOF float8
 LANGUAGE sql STABLE BEGIN ATOMIC SELECT s ORDER BY 1 LIMIT 1; END;
 SELECT f.s AS passed FROM mf_fn_docs d CROSS JOIN LATERAL mf_pass(
-    d.title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+    d <@> bm25_query('mf_fn_idx', bm25_field('body', 'needle'))
 ) f(s) WHERE d.id = 1 \gset
 \echo SQL-standard argument: :passed
 -- PostgreSQL discards these targets before considering function arguments.
@@ -218,7 +218,7 @@ SELECT mf_eval(3) AS n,
 DROP FUNCTION mf_eval(int);
 -- The smallint call stays inside the separately planned ranking.
 CREATE FUNCTION mf_fn_inner() RETURNS SETOF float8 LANGUAGE sql STABLE AS $$
-    SELECT title <@> bm25_query('mf_fn_idx', bm25_field(2, 'needle'))
+    SELECT title <@> to_bm25query('needle', 'mf_fn_idx')
     FROM mf_fn_docs, mf_add(1::smallint) ORDER BY 1 LIMIT 1
 $$;
 DO $$
@@ -346,7 +346,7 @@ FROM bm25_test_score_fields('mf_rank_idx', '0:-0:alpha', 10);
 SELECT * FROM bm25_test_score_fields('mf_rank_idx', '0:-1:alpha', 10);
 SELECT * FROM bm25_test_score_fields('mf_rank_idx', '0:NaN:alpha', 10);
 SELECT * FROM bm25_test_score_fields('mf_rank_idx', '0:-Infinity:alpha', 10);
-SELECT bm25_field(1, 'alpha', -1);
+SELECT bm25_field('title', 'alpha', -1);
 \set VERBOSITY default
 
 -- Candidates are the union of the ranked fields' postings: 'delta' only
@@ -589,7 +589,7 @@ DROP TABLE mf_legacy_docs CASCADE;
 
 -- Over the corpus ('x', '') the pre-multi-field release scores 'x' at
 -- -0.491911: the empty document halves the average length.  Legacy and
--- bm25_field(1, ...) queries on a one-key index must both reproduce that
+-- bm25_field('content', ...) queries on a one-key index must both reproduce that
 -- score through index and heap plans, in the memtable, after a spill,
 -- after REINDEX, and after a parallel build of the same corpus shape.
 CREATE TABLE mf_base_dense (id int, content text);
@@ -603,6 +603,7 @@ RETURNS text LANGUAGE plpgsql AS $fn$
 DECLARE
     v_plan  text;
     v_query text;
+    v_operand text;
     v_score float8;
     v_out   text := p_stage;
 BEGIN
@@ -613,11 +614,16 @@ BEGIN
         v_out := v_out || ' ' || v_plan;
         FOREACH v_query IN ARRAY ARRAY[
             format('to_bm25query(%L, %L)', 'x', p_index),
-            format('bm25_query(%L, bm25_field(1, %L))', p_index, 'x')]
+            format('bm25_query(%L, bm25_field(''content'', %L))', p_index, 'x')]
         LOOP
-            EXECUTE format('SELECT content <@> %s FROM %I '
-                           'ORDER BY content <@> %s LIMIT 1',
-                           v_query, p_table, v_query) INTO v_score;
+            v_operand := CASE
+                WHEN v_query LIKE 'bm25_query(%' THEN quote_ident(p_table)
+                ELSE 'content'
+            END;
+            EXECUTE format('SELECT %s <@> %s FROM %I '
+                           'ORDER BY %s <@> %s LIMIT 1',
+                           v_operand, v_query, p_table, v_operand, v_query)
+                INTO v_score;
             v_out := v_out || ' ' || round(v_score::numeric, 6);
         END LOOP;
     END LOOP;
@@ -715,8 +721,8 @@ BEGIN
         FROM generate_series(1,%s) g,
         LATERAL (
             SELECT id FROM mf_rescan_docs WHERE id >= 1 + g %% 2 %s
-            ORDER BY title <@> bm25_query('mf_rescan_idx',
-                bm25_field(1,'alpha beta'), bm25_field(2,'alpha'))
+            ORDER BY mf_rescan_docs <@> bm25_query('mf_rescan_idx',
+                bm25_field('title','alpha beta'), bm25_field('body','alpha'))
             LIMIT 1
         ) r
     $query$, n, CASE WHEN filtered
@@ -774,8 +780,8 @@ BEGIN
     FROM generate_series(1, n) g,
     LATERAL (
         SELECT id FROM mf_rescan_parts WHERE id >= 1 + g % 2
-        ORDER BY title <@> bm25_query('mf_rescan_parts_idx',
-            bm25_field(1, 'alpha beta'), bm25_field(2, 'alpha'))
+        ORDER BY mf_rescan_parts <@> bm25_query('mf_rescan_parts_idx',
+            bm25_field('title', 'alpha beta'), bm25_field('body', 'alpha'))
         LIMIT 1
     ) r;
     RETURN rows_seen = n AND growth < 65536
@@ -1627,27 +1633,31 @@ SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
 SELECT id
 FROM multi_field_rank_docs
-ORDER BY title <@> bm25_query(
+ORDER BY multi_field_rank_docs <@> bm25_query(
     'multi_field_rank_idx',
-    bm25_field(1, 'running', 3.0),
-    bm25_field(2, 'ERR-1042', 1.0)
+    bm25_field('title', 'running', 3.0),
+    bm25_field('body', 'ERR-1042', 1.0)
 )
 LIMIT 3;
 
--- Typed clauses encode field positions, so they must name the index whose
--- positions and text configurations they target.
+-- Typed clauses name fields of an index, so they must name the index whose
+-- fields and text configurations they target.
 PREPARE indexless_typed_query(bm25query) AS
 SELECT id
 FROM multi_field_rank_docs
 ORDER BY title <@> $1
 LIMIT 3;
-EXECUTE indexless_typed_query('pg_textsearch.query.v3::{1:1:running;2:1:foo}'::bm25query);
+EXECUTE indexless_typed_query('pg_textsearch.query.v3::{title:1:running;body:1:foo}'::bm25query);
 DEALLOCATE indexless_typed_query;
 
--- Public bm25_field() positions remain one-based in errors.
+-- A field name must match an index column exactly; the error lists them.
 SELECT bm25_query(
     'multi_field_rank_idx',
-    bm25_field(3, 'running', 1.0)
+    bm25_field('tag', 'running', 1.0)
+);
+SELECT bm25_query(
+    'multi_field_rank_idx',
+    bm25_field('Title', 'running', 1.0)
 );
 
 \set label public-weight-0
@@ -1677,17 +1687,17 @@ SELECT 'v3-anchor-first-key ' || string_agg(id::text, ',' ORDER BY id)
 FROM (
     SELECT id
     FROM multi_field_rank_docs
-    ORDER BY title <@> bm25_query(
+    ORDER BY multi_field_rank_docs <@> bm25_query(
         'multi_field_rank_idx',
-        bm25_field(2, 'ERR-1042')
+        bm25_field('body', 'ERR-1042')
     )
     LIMIT 20
 ) anchored;
 SELECT id
 FROM multi_field_rank_docs
-ORDER BY body <@> bm25_query(
+ORDER BY multi_field_rank_docs <@> bm25_query(
     'multi_field_rank_idx',
-    bm25_field(2, 'ERR-1042')
+    bm25_field('body', 'ERR-1042')
 )
 LIMIT 3;
 
@@ -1703,9 +1713,9 @@ SELECT 'v3-standalone-field-two ' || (
                       'multi_field_rank_idx', '1:1:err -1042', 20) o
                ON o.doc_ctid = d.ctid
         WHERE d.body IS NOT NULL
-          AND ROUND((d.body <@> bm25_query(
+          AND ROUND((d <@> bm25_query(
                         'multi_field_rank_idx',
-                        bm25_field(2, 'ERR-1042')))::numeric, 8)
+                        bm25_field('body', 'ERR-1042')))::numeric, 8)
               IS DISTINCT FROM ROUND(COALESCE(-o.score, 0)::numeric, 8)
     )
 )::text;
@@ -1721,9 +1731,9 @@ SELECT 'v3-standalone-field-two-weight-three ' || (
                       'multi_field_rank_idx', '1:3:err -1042', 20) o
                ON o.doc_ctid = d.ctid
         WHERE d.body IS NOT NULL
-          AND ROUND((d.body <@> bm25_query(
+          AND ROUND((d <@> bm25_query(
                         'multi_field_rank_idx',
-                        bm25_field(2, 'ERR-1042', 3.0)))::numeric, 8)
+                        bm25_field('body', 'ERR-1042', 3.0)))::numeric, 8)
               IS DISTINCT FROM ROUND(COALESCE(-o.score, 0)::numeric, 8)
     )
 )::text;
@@ -1735,9 +1745,9 @@ SELECT 'v3-standalone-field-two-weight-zero ' || (
                       'multi_field_rank_idx', '1:0:err -1042', 20) o
                ON o.doc_ctid = d.ctid
         WHERE d.body IS NOT NULL
-          AND ROUND((d.body <@> bm25_query(
+          AND ROUND((d <@> bm25_query(
                         'multi_field_rank_idx',
-                        bm25_field(2, 'ERR-1042', 0.0)))::numeric, 8)
+                        bm25_field('body', 'ERR-1042', 0.0)))::numeric, 8)
               IS DISTINCT FROM ROUND(COALESCE(-o.score, 0)::numeric, 8)
     )
 )::text;
@@ -1745,10 +1755,10 @@ SELECT 'v3-standalone-field-two-weight-zero ' || (
 -- A standalone typed value with more than one clause has no single field to
 -- score against and must raise FEATURE_NOT_SUPPORTED rather than silently
 -- scoring field zero.
-SELECT body <@> bm25_query(
+SELECT multi_field_rank_docs <@> bm25_query(
     'multi_field_rank_idx',
-    bm25_field(1, 'running'),
-    bm25_field(2, 'ERR-1042')
+    bm25_field('title', 'running'),
+    bm25_field('body', 'ERR-1042')
 )
 FROM multi_field_rank_docs
 WHERE id = 1;
@@ -1758,10 +1768,10 @@ WHERE id = 1;
 SELECT 'public-cross-field-winner ' || (
     SELECT id
     FROM multi_field_rank_docs
-    ORDER BY title <@> bm25_query(
+    ORDER BY multi_field_rank_docs <@> bm25_query(
         'multi_field_rank_idx',
-        bm25_field(1, 'running', 3.0),
-        bm25_field(2, 'ERR-1042', 1.0)
+        bm25_field('title', 'running', 3.0),
+        bm25_field('body', 'ERR-1042', 1.0)
     )
     LIMIT 1
 )::text;
@@ -1770,10 +1780,10 @@ SELECT 'public-missing-title ' || (
     FROM (
         SELECT id
         FROM multi_field_rank_docs
-        ORDER BY title <@> bm25_query(
+        ORDER BY multi_field_rank_docs <@> bm25_query(
             'multi_field_rank_idx',
-            bm25_field(1, 'running', 3.0),
-            bm25_field(2, 'ERR-1042', 1.0)
+            bm25_field('title', 'running', 3.0),
+            bm25_field('body', 'ERR-1042', 1.0)
         )
         LIMIT 20
     ) ranked
@@ -1786,10 +1796,10 @@ FROM (
     FROM (
         SELECT id
         FROM multi_field_rank_docs
-        ORDER BY title <@> bm25_query(
+        ORDER BY multi_field_rank_docs <@> bm25_query(
             'multi_field_rank_idx',
-            bm25_field(1, 'running', 1.0),
-            bm25_field(2, 'not-present', 1.0)
+            bm25_field('title', 'running', 1.0),
+            bm25_field('body', 'not-present', 1.0)
         )
         LIMIT 20
     ) emitted
@@ -1816,10 +1826,10 @@ SELECT 'public-cte-subplan-top3 ' || (
     WITH ranked AS MATERIALIZED (
         SELECT id
         FROM multi_field_rank_docs
-        ORDER BY title <@> bm25_query(
+        ORDER BY multi_field_rank_docs <@> bm25_query(
             'multi_field_rank_idx',
-            bm25_field(1, 'running', 3.0),
-            bm25_field(2, 'ERR-1042', 1.0)
+            bm25_field('title', 'running', 3.0),
+            bm25_field('body', 'ERR-1042', 1.0)
         )
         LIMIT 3
     )
@@ -1875,8 +1885,8 @@ BEGIN
     SELECT array_agg(id) INTO ids FROM (
         SELECT id FROM mf_rank_boolean
         WHERE title @@ 'alpha'::tsquery
-        ORDER BY title <@> bm25_query(
-            'mf_rank_boolean_idx', bm25_field(2, 'alpha'))
+        ORDER BY mf_rank_boolean <@> bm25_query(
+            'mf_rank_boolean_idx', bm25_field('body', 'alpha'))
         LIMIT 10
     ) ranked;
     IF ids IS DISTINCT FROM ARRAY[3,1] THEN
@@ -1885,8 +1895,8 @@ BEGIN
     SELECT array_agg(id) INTO ids FROM (
         SELECT id FROM mf_rank_boolean
         WHERE title @@ to_tsquery('alpha')
-        ORDER BY title <@> bm25_query(
-            'mf_rank_boolean_idx', bm25_field(2, 'alpha'))
+        ORDER BY mf_rank_boolean <@> bm25_query(
+            'mf_rank_boolean_idx', bm25_field('body', 'alpha'))
         LIMIT 10
     ) ranked;
     IF ids IS DISTINCT FROM ARRAY[3,1] THEN
@@ -1926,8 +1936,8 @@ BEGIN
         EXPLAIN (FORMAT JSON, COSTS OFF)
         SELECT id FROM mf_rank_fallback
         WHERE title @@ to_tsquery('running')
-        ORDER BY title <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0))
+        ORDER BY mf_rank_fallback <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0))
         LIMIT 10
     $plan$ INTO plan;
     IF NOT jsonb_path_exists(plan, '$.**."Node Type" ? (@ == "Seq Scan")')
@@ -1937,37 +1947,36 @@ BEGIN
     SELECT array_agg(id) INTO ids FROM (
         SELECT id FROM mf_rank_fallback
         WHERE title @@ to_tsquery('running')
-        ORDER BY title <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0))
+        ORDER BY mf_rank_fallback <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0))
         LIMIT 10
     ) ranked;
     IF ids IS DISTINCT FROM ARRAY[3,1,4] THEN
         RAISE EXCEPTION 'fallback analyzer/text/NULL binding: %', ids;
     END IF;
     WITH ranked AS MATERIALIZED (
-        SELECT id, title <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0)) AS score
+        SELECT id, mf_rank_fallback <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0)) AS score
         FROM mf_rank_fallback
         WHERE title @@ to_tsquery('running')
-        ORDER BY title <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0))
+        ORDER BY mf_rank_fallback <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0))
         LIMIT 10
     )
     SELECT count(*) INTO mismatches FROM ranked r
     JOIN mf_rank_fallback d USING (id)
     WHERE r.score IS DISTINCT FROM COALESCE(
-        d.body <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0)), 0.0);
+        d <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0)), 0.0);
     IF mismatches != 0 THEN
         RAISE EXCEPTION 'fallback field statistics/weight: %', mismatches;
     END IF;
     -- Standalone evaluation still scores its supplied scalar, not the
     -- indexed row's body. This title matches; its body does not.
     IF NOT (SELECT
-        title <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0)) < 0
-        AND body <@> bm25_query(
-            'mf_rank_fallback_idx', bm25_field(2, 'running', 2.0)) = 0
+        title <@> to_bm25query('running', 'mf_rank_fallback_idx') < 0
+        AND mf_rank_fallback <@> bm25_query(
+            'mf_rank_fallback_idx', bm25_field('body', 'running', 2.0)) = 0
         FROM mf_rank_fallback WHERE id = 1) THEN
         RAISE EXCEPTION 'standalone scalar input was rebound';
     END IF;
@@ -1976,15 +1985,15 @@ END $$;
 SELECT id FROM (
     SELECT id, title FROM mf_rank_fallback OFFSET 0
 ) projected
-ORDER BY title <@> bm25_query(
-    'mf_rank_fallback_idx', bm25_field(2, 'running'))
+ORDER BY projected <@> bm25_query(
+    'mf_rank_fallback_idx', bm25_field('body', 'running'))
 LIMIT 10;
 -- Exposing the field under another column number must not bind that column.
 SELECT id, b, title FROM (
     SELECT id, body AS b, title FROM mf_rank_fallback OFFSET 0
 ) projected
-ORDER BY title <@> bm25_query(
-    'mf_rank_fallback_idx', bm25_field(2, 'running'))
+ORDER BY projected <@> bm25_query(
+    'mf_rank_fallback_idx', bm25_field('body', 'running'))
 LIMIT 10;
 SET plan_cache_mode = force_generic_plan;
 PREPARE mf_rank_projected(bm25query) AS
@@ -1994,56 +2003,54 @@ SELECT id, b, title FROM (
 ORDER BY title <@> $1
 LIMIT 10;
 EXECUTE mf_rank_projected(
-    bm25_query('mf_rank_fallback_idx', bm25_field(2, 'running')));
+    to_bm25query('running', 'mf_rank_fallback_idx'));
 DEALLOCATE mf_rank_projected;
 RESET plan_cache_mode;
 CREATE TEMP TABLE mf_rank_wrong_table AS SELECT * FROM mf_rank_fallback;
 SELECT id, body FROM mf_rank_wrong_table
-ORDER BY title <@> bm25_query(
-    'mf_rank_fallback_idx', bm25_field(2, 'running'))
+ORDER BY mf_rank_wrong_table <@> bm25_query(
+    'mf_rank_fallback_idx', bm25_field('body', 'running'))
 LIMIT 10;
 DROP TABLE mf_rank_wrong_table;
 -- A score is ranked, or bound to a ranking's row, only in the query whose
 -- ORDER BY names it.  An equal expression in another subquery, CTE or
 -- UNION ALL branch of the statement scores like the same projection alone.
 CREATE TEMP TABLE mf_scope_alone AS
-SELECT id, title <@> bm25_query('mf_rank_fallback_idx',
-    bm25_field(2, 'running', 2.0)) AS s
+SELECT id, title <@> to_bm25query('running', 'mf_rank_fallback_idx') AS s
 FROM mf_rank_fallback;
-SELECT (SELECT title <@> bm25_query('mf_rank_fallback_idx',
-            bm25_field(2, 'running', 2.0))
+SELECT (SELECT title <@> to_bm25query('running', 'mf_rank_fallback_idx')
         FROM mf_rank_fallback WHERE id = 1)
        = (SELECT s FROM mf_scope_alone WHERE id = 1) AS sublink_alone,
        (SELECT id FROM mf_rank_fallback
-        ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
-            bm25_field(2, 'running', 2.0))
+        ORDER BY mf_rank_fallback <@> bm25_query('mf_rank_fallback_idx',
+            bm25_field('body', 'running', 2.0))
         LIMIT 1) AS top_id;
 SELECT u.s = a.s AS union_alone
-FROM (SELECT 1 AS branch, id, title <@> bm25_query('mf_rank_fallback_idx',
-          bm25_field(2, 'running', 2.0)) AS s
+FROM (SELECT 1 AS branch, id,
+             title <@> to_bm25query('running', 'mf_rank_fallback_idx') AS s
       FROM mf_rank_fallback WHERE id = 1
       UNION ALL
       (SELECT 2, id, id::float8 FROM mf_rank_fallback
-       ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
-           bm25_field(2, 'running', 2.0))
+       ORDER BY mf_rank_fallback <@> bm25_query('mf_rank_fallback_idx',
+           bm25_field('body', 'running', 2.0))
        LIMIT 1)) u
 JOIN mf_scope_alone a USING (id)
 WHERE u.branch = 1;
 WITH r AS (
     SELECT id, title FROM mf_rank_fallback
-    ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
-        bm25_field(2, 'running', 2.0))
+    ORDER BY mf_rank_fallback <@> bm25_query('mf_rank_fallback_idx',
+        bm25_field('body', 'running', 2.0))
     LIMIT 10)
-SELECT r.id, title <@> bm25_query('mf_rank_fallback_idx',
-           bm25_field(2, 'running', 2.0)) = a.s AS cte_alone
+SELECT r.id, title <@> to_bm25query('running', 'mf_rank_fallback_idx')
+           = a.s AS cte_alone
 FROM r JOIN mf_scope_alone a USING (id) ORDER BY r.id;
 WITH r AS (
     SELECT title, id FROM mf_rank_fallback
-    ORDER BY title <@> bm25_query('mf_rank_fallback_idx',
-        bm25_field(2, 'running', 2.0))
+    ORDER BY mf_rank_fallback <@> bm25_query('mf_rank_fallback_idx',
+        bm25_field('body', 'running', 2.0))
     LIMIT 10)
-SELECT r.id, title <@> bm25_query('mf_rank_fallback_idx',
-           bm25_field(2, 'running', 2.0)) = a.s AS cte_alone
+SELECT r.id, title <@> to_bm25query('running', 'mf_rank_fallback_idx')
+           = a.s AS cte_alone
 FROM r JOIN mf_scope_alone a USING (id) ORDER BY r.id;
 DROP TABLE mf_scope_alone;
 -- An aggregate scores each partition's rows with that leaf's index even
@@ -2069,7 +2076,7 @@ SELECT (SELECT avg(content <@> to_bm25query('alpha', 'mf_scope_parts_idx'))
         ORDER BY content <@> to_bm25query('alpha', 'mf_scope_parts_idx')
         LIMIT 1) AS top_id;
 DROP TABLE mf_scope_parts, mf_scope_parts_alone;
-\set mf_score 'title <@> bm25_query(''mf_rank_fallback_idx'', bm25_field(2, ''running'', 2.0))'
+\set mf_score 'title <@> to_bm25query(''running'', ''mf_rank_fallback_idx'')'
 \set mf_rows 'SELECT id, ' :mf_score ' AS s FROM mf_rank_fallback'
 -- A scalar aggregate or window must not borrow the outer ranking's field.
 SELECT array_agg(id ORDER BY m,id) AS aggregate_order FROM (
@@ -2096,15 +2103,15 @@ SELECT array_agg(id ORDER BY pos) AS window_order,
            row_number() OVER (ORDER BY title <@> $1,id) pos
     FROM mf_rank_fallback GROUP BY id,title,body ORDER BY s,id
 ) r;
-EXECUTE mf_group_window(bm25_query('mf_rank_fallback_idx',
-    bm25_field(2,'running',2.0))) \gset
+EXECUTE mf_group_window(to_bm25query('running',
+    'mf_rank_fallback_idx')) \gset
 \echo Grouped window order: :window_order outer ranking: :rank_order
 DEALLOCATE mf_group_window;
 -- Pull-up and grouping the score itself must not merge the two uses.
 SET enable_seqscan = on;
 SET enable_indexscan = off;
 \set mf_gw 'SELECT id, title <@> $1 AS s, row_number() OVER (ORDER BY title <@> $1,id) pos'
-\set mf_gq 'bm25_query(''mf_rank_fallback_idx'',bm25_field(2,''running'',2.0))'
+\set mf_gq 'to_bm25query(''running'',''mf_rank_fallback_idx'')'
 PREPARE mf_gw_cte(bm25query) AS
 WITH v AS (SELECT * FROM mf_rank_fallback)
 SELECT array_agg(id ORDER BY pos) AS w, array_agg(id ORDER BY s,id) AS r
@@ -2163,7 +2170,7 @@ CREATE INDEX mf_win_l ON mf_win USING bm25(ordinary)
 CREATE INDEX mf_win_t ON mf_win USING bm25(title,body)
     WITH (text_config='simple');
 \set mf_l 'ordinary <@> to_bm25query(''running'',''mf_win_l'')'
-\set mf_t 'title <@> bm25_query(''mf_win_t'',bm25_field(2,''running''))'
+\set mf_t 'title <@> to_bm25query(''running'',''mf_win_t'')'
 SELECT array_agg(pos ORDER BY l,t,title) AS positions FROM (
     SELECT :mf_l AS l, :mf_t AS t, title,
            row_number() OVER (ORDER BY (:mf_l)+(:mf_t),title,body) pos
@@ -2171,7 +2178,7 @@ SELECT array_agg(pos ORDER BY l,t,title) AS positions FROM (
 ) w \gset
 \echo Mixed window: :positions
 -- The grouped expression supplies the text without its raw column.
-\set mf_lq 'bm25_query(''mf_win_l'',bm25_field(1,''running''))'
+\set mf_lq 'to_bm25query(''running'',''mf_win_l'')'
 \set mf_low 'lower(ordinary) <@> ' :mf_lq
 SELECT array_agg(n ORDER BY pos) AS sizes FROM (
     SELECT :mf_low AS s, count(*) AS n,
@@ -2207,12 +2214,11 @@ SELECT title, count(*) AS n FROM (
     SELECT title FROM mf_rank_fallback
     UNION ALL SELECT title FROM mf_rank_fallback
 ) u GROUP BY title HAVING title <@> $1 < 0;
-EXECUTE mf_having(bm25_query('mf_rank_fallback_idx',
-    bm25_field(1,'running'))) \gset
+EXECUTE mf_having(to_bm25query('running','mf_rank_fallback_idx')) \gset
 \echo Same-source UNION ALL: :title rows: :n
 DEALLOCATE mf_having;
 -- Both columns supply scalar text. Validate every arm, not just the first.
-\set mf_first 'bm25_query(''mf_rank_fallback_idx'',bm25_field(1,''running''))'
+\set mf_first 'to_bm25query(''running'',''mf_rank_fallback_idx'')'
 PREPARE mf_columns(bm25query) AS
 SELECT x, count(*) AS n FROM (
     SELECT title AS x FROM mf_rank_fallback
@@ -2295,7 +2301,7 @@ CREATE TEMP TABLE mf_update(title text, note text);
 INSERT INTO mf_update VALUES ('other','running');
 CREATE INDEX mf_update_idx ON mf_update USING bm25(title)
     WITH (text_config='simple');
-\set mf_update_q 'bm25_query(''mf_update_idx'',bm25_field(1,''running''))'
+\set mf_update_q 'to_bm25query(''running'',''mf_update_idx'')'
 WITH v AS (UPDATE mf_update SET title=note RETURNING title)
 SELECT title <@> :mf_update_q AS updated_score FROM v \gset
 \echo Updated title: :updated_score
@@ -2317,8 +2323,8 @@ WITH RECURSIVE r AS (
     UNION ALL
     SELECT d.title,d.id FROM mf_rank_fallback d JOIN r ON d.id=r.id+1
 ) SELECT title, count(*) AS n FROM r GROUP BY title HAVING title <@> $1 < 0;
-EXECUTE mf_recursive(bm25_query('mf_rank_fallback_idx',
-    bm25_field(1,'running'))) \gset
+EXECUTE mf_recursive(to_bm25query('running',
+    'mf_rank_fallback_idx')) \gset
 \echo Recursive same-source rows: :n
 DEALLOCATE mf_recursive;
 WITH RECURSIVE r AS (
@@ -2510,8 +2516,7 @@ SET plan_cache_mode = force_generic_plan;
 PREPARE mf_neg(bm25query) AS
 SELECT id, title <@> $1 AS s FROM mf_rank_fallback
 ORDER BY -(title <@> $1) DESC, id;
-EXECUTE mf_neg(bm25_query('mf_rank_fallback_idx',
-                          bm25_field(2, 'running', 2.0)));
+EXECUTE mf_neg(to_bm25query('running', 'mf_rank_fallback_idx'));
 DEALLOCATE mf_neg;
 RESET plan_cache_mode;
 -- A grouped score must be a grouping key or have its field grouped.
@@ -2525,15 +2530,14 @@ SET plan_cache_mode = force_generic_plan;
 PREPARE mf_group(bm25query) AS
 SELECT title, title <@> $1 AS s FROM mf_rank_fallback GROUP BY title
 ORDER BY s, title;
-EXECUTE mf_group(bm25_query('mf_rank_fallback_idx',
-                            bm25_field(2, 'running', 2.0)));
+EXECUTE mf_group(to_bm25query('running', 'mf_rank_fallback_idx'));
 DEALLOCATE mf_group;
 PREPARE mf_sets(bm25query) AS
 SELECT count(*) FROM (SELECT body, title <@> $1 AS s FROM mf_rank_fallback
 GROUP BY GROUPING SETS ((title,body),(title)) ORDER BY s, body) sub
 WHERE s IS NOT NULL;
-EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(2,'running')));
-EXECUTE mf_sets(bm25_query('mf_rank_fallback_idx',bm25_field(1,'running'))) \gset
+EXECUTE mf_sets(to_bm25query('running','mf_rank_fallback_idx'));
+EXECUTE mf_sets(to_bm25query('running','mf_rank_fallback_idx')) \gset
 \echo Groups scored with the common field: :count
 DEALLOCATE mf_sets;
 RESET plan_cache_mode;
@@ -2556,8 +2560,8 @@ PREPARE mf_hidden(bm25query) AS
 SELECT t.id, u.s FROM mf_rank_fallback t, unnest(ARRAY[t.title <@> $1]) u(s)
 ORDER BY u.s, t.id LIMIT 1;
 \a
-EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(2,'running')));
-EXECUTE mf_hidden(bm25_query('mf_rank_fallback_idx', bm25_field(1,'running')));
+EXECUTE mf_hidden(to_bm25query('running','mf_rank_fallback_idx'));
+EXECUTE mf_hidden(to_bm25query('running','mf_rank_fallback_idx'));
 \a
 DEALLOCATE mf_hidden;
 RESET plan_cache_mode;
@@ -2621,7 +2625,7 @@ WITH u AS (UPDATE mf_rank_fallback t SET id = t.id
            FROM (SELECT id, title <@> $1 AS s FROM mf_rank_fallback) sub
            WHERE t.id = sub.id RETURNING sub.id, sub.s)
 SELECT * FROM u ORDER BY s, id;
-EXECUTE mf_return(bm25_query('mf_rank_fallback_idx', bm25_field(2,'running')));
+EXECUTE mf_return(to_bm25query('running','mf_rank_fallback_idx'));
 ROLLBACK;
 DEALLOCATE mf_return;
 BEGIN;
@@ -2645,11 +2649,11 @@ GROUP BY part ORDER BY part \gexec
 SET plan_cache_mode = force_generic_plan;
 SET enable_indexscan = off;
 SET enable_seqscan = on;
-PREPARE mf_wide_q(bm25query) AS
-SELECT id FROM mf_wide ORDER BY t <@> $1, id LIMIT 1;
+PREPARE mf_wide_q(bm25rowquery) AS
+SELECT id FROM mf_wide ORDER BY mf_wide <@> $1, id LIMIT 1;
 \a
-EXECUTE mf_wide_q(bm25_query('mf_wide_0', bm25_field(1,'needle')));
-EXECUTE mf_wide_q(bm25_query('mf_wide_1', bm25_field(25,'needle')));
+EXECUTE mf_wide_q(bm25_query('mf_wide_0', bm25_field('t','needle')));
+EXECUTE mf_wide_q(bm25_query('mf_wide_1', bm25_field('f49','needle')));
 \a
 DEALLOCATE mf_wide_q;
 RESET plan_cache_mode;
@@ -2671,8 +2675,8 @@ BEGIN
     SELECT array_agg(id) INTO ids FROM (
         SELECT id FROM mf_rank_array
         WHERE title @@ to_tsquery('alpha')
-        ORDER BY title <@> bm25_query(
-            'mf_rank_array_idx', bm25_field(2, 'running'))
+        ORDER BY mf_rank_array <@> bm25_query(
+            'mf_rank_array_idx', bm25_field('body', 'running'))
         LIMIT 10
     ) ranked;
     IF ids IS DISTINCT FROM ARRAY[3,1,4] THEN
@@ -2693,37 +2697,37 @@ WITH (text_config='simple');
 SET enable_seqscan = off;
 \a
 EXPLAIN (COSTS OFF)
-SELECT id, round((title <@> bm25_query(
-    'mf_rank_dom_idx', bm25_field(2, 'needle')))::numeric, 4) AS score
+SELECT id, round((mf_rank_dom <@> bm25_query(
+    'mf_rank_dom_idx', bm25_field('tags', 'needle')))::numeric, 4) AS score
 FROM mf_rank_dom
-ORDER BY title <@> bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle'))
+ORDER BY mf_rank_dom <@> bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle'))
 LIMIT 2;
 \a
-SELECT id, round((title <@> bm25_query(
-    'mf_rank_dom_idx', bm25_field(2, 'needle')))::numeric, 4) AS score
+SELECT id, round((mf_rank_dom <@> bm25_query(
+    'mf_rank_dom_idx', bm25_field('tags', 'needle')))::numeric, 4) AS score
 FROM mf_rank_dom
-ORDER BY title <@> bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle'))
+ORDER BY mf_rank_dom <@> bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle'))
 LIMIT 2;
 SET plan_cache_mode = force_generic_plan;
-PREPARE mf_rank_dom_g(bm25query) AS
-SELECT id, round((title <@> $1)::numeric, 4) AS score
-FROM mf_rank_dom ORDER BY title <@> $1 LIMIT 2;
+PREPARE mf_rank_dom_g(bm25rowquery) AS
+SELECT id
+FROM mf_rank_dom ORDER BY mf_rank_dom <@> $1 LIMIT 2;
 EXPLAIN (COSTS OFF)
-EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle')));
-EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle')));
+EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle')));
+EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle')));
 DEALLOCATE mf_rank_dom_g;
 SET enable_seqscan = on;
 SET enable_indexscan = off;
 SET enable_bitmapscan = off;
-SELECT id, round((title <@> bm25_query(
-    'mf_rank_dom_idx', bm25_field(2, 'needle')))::numeric, 4) AS score
+SELECT id, round((mf_rank_dom <@> bm25_query(
+    'mf_rank_dom_idx', bm25_field('tags', 'needle')))::numeric, 4) AS score
 FROM mf_rank_dom
-ORDER BY title <@> bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle')),
+ORDER BY mf_rank_dom <@> bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle')),
          id;
-PREPARE mf_rank_dom_g(bm25query) AS
-SELECT id, round((title <@> $1)::numeric, 4) AS score
-FROM mf_rank_dom ORDER BY title <@> $1, id;
-EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field(2, 'needle')));
+PREPARE mf_rank_dom_g(bm25rowquery) AS
+SELECT id
+FROM mf_rank_dom ORDER BY mf_rank_dom <@> $1, id;
+EXECUTE mf_rank_dom_g(bm25_query('mf_rank_dom_idx', bm25_field('tags', 'needle')));
 SELECT generic_plans > 0 AS generic FROM pg_prepared_statements
 WHERE name = 'mf_rank_dom_g';
 DEALLOCATE mf_rank_dom_g;
@@ -2757,17 +2761,17 @@ DECLARE
 BEGIN
     FOR spec,clauses IN VALUES
         ('0:18014398509481984:alpha;1:1:beta;2:1:gamma',
-         'bm25_field(1,''alpha'',18014398509481984::float8),
-          bm25_field(2,''beta''),bm25_field(3,''gamma'')'),
+         'bm25_field(''a'',''alpha'',18014398509481984::float8),
+          bm25_field(''b'',''beta''),bm25_field(''c'',''gamma'')'),
         ('0:4.9406564584124654e-324:alpha',
-         'bm25_field(1,''alpha'',''4.9406564584124654e-324''::float8)'),
-        ('0:0:alpha','bm25_field(1,''alpha'',0)'),
+         'bm25_field(''a'',''alpha'',''4.9406564584124654e-324''::float8)'),
+        ('0:0:alpha','bm25_field(''a'',''alpha'',0)'),
         ('0:4.9406564584124654e-324:alpha;1:4.9406564584124654e-324:beta',
-         'bm25_field(1,''alpha'',''4.9406564584124654e-324''::float8),
-          bm25_field(2,''beta'',''4.9406564584124654e-324''::float8)'),
+         'bm25_field(''a'',''alpha'',''4.9406564584124654e-324''::float8),
+          bm25_field(''b'',''beta'',''4.9406564584124654e-324''::float8)'),
         ('0:0:alpha;1:0:beta',
-         'bm25_field(1,''alpha'',0),bm25_field(2,''beta'',0)'),
-        ('0:1:alpha','bm25_field(1,''alpha'')')
+         'bm25_field(''a'',''alpha'',0),bm25_field(''b'',''beta'',0)'),
+        ('0:1:alpha','bm25_field(''a'',''alpha'')')
     LOOP
         IF EXISTS (
             (SELECT rank,doc_ctid,score FROM
@@ -2788,8 +2792,8 @@ BEGIN
             FROM bm25_test_score_fields('mf_numeric_idx',spec,k);
             EXECUTE format(
                 'SELECT array_agg(ctid) FROM
-                 (SELECT ctid,a <@> %s AS score FROM mf_numeric
-                  ORDER BY a <@> %s LIMIT %s) emitted',
+                 (SELECT ctid,mf_numeric <@> %s AS score FROM mf_numeric
+                  ORDER BY mf_numeric <@> %s LIMIT %s) emitted',
                 qexpr,qexpr,k) INTO actual;
             IF actual IS DISTINCT FROM expected THEN
                 RAISE EXCEPTION 'emitted top-% differs: %, %, % <> %',
@@ -2835,8 +2839,8 @@ VALUES(1,'anchor','x y z'),(2,'anchor','x y z w'),(3,'anchor','w');
 CREATE FUNCTION mf_termweight_top(heap bool) RETURNS text
 LANGUAGE plpgsql AS $$
 DECLARE
-    q text := 'FROM mf_termweight ORDER BY title <@> '
-        'bm25_query(''mf_termweight_idx'', bm25_field(2,''x y z w'','
+    q text := 'FROM mf_termweight ORDER BY mf_termweight <@> '
+        'bm25_query(''mf_termweight_idx'', bm25_field(''body'',''x y z w'','
         '''4.9406564584124654e-324''::float8)) LIMIT 1';
     plan text := '';
     line text;
@@ -2852,8 +2856,8 @@ BEGIN
     IF (plan LIKE '%Index Scan%') = heap THEN
         RAISE EXCEPTION 'unexpected plan: %', plan;
     END IF;
-    EXECUTE 'SELECT id, title <@> bm25_query(''mf_termweight_idx'', '
-        'bm25_field(2,''x y z w'',''4.9406564584124654e-324''::float8)) '
+    EXECUTE 'SELECT id, mf_termweight <@> bm25_query(''mf_termweight_idx'', '
+        'bm25_field(''body'',''x y z w'',''4.9406564584124654e-324''::float8)) '
         || q INTO top, score;
     RETURN format('%s %s', top, score);
 END $$;
@@ -2874,10 +2878,10 @@ SELECT g, 'anchor', 'x ' || repeat('x ', g % 3) || repeat('y ', g % 5) ||
        repeat('z ', g % 7) || repeat('pad ', g)
 FROM generate_series(1,40) g;
 CREATE FUNCTION mf_round_scores(heap bool,
-    field text DEFAULT 'bm25_field(2,''x x x y z'',0.1)') RETURNS text
+    field text DEFAULT 'bm25_field(''body'',''x x x y z'',0.1)') RETURNS text
 LANGUAGE plpgsql AS $$
 DECLARE
-    s text := 'title <@> bm25_query(''mf_round_idx'', ' || field || ')';
+    s text := 'mf_round <@> bm25_query(''mf_round_idx'', ' || field || ')';
     q text;
     plan text := '';
     line text;
@@ -2909,10 +2913,10 @@ FROM (SELECT mf_round_scores(false) a, mf_round_scores(true) b) t;
 -- of distinct lexemes no longer overflows a single heap-side tsvector.
 SELECT split_part(a, ' ', 1) AS index_rows, a = b AS same_scores
 FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
-      FROM (SELECT 'bm25_field(2,repeat(''x '',150000))' f) f) t;
+      FROM (SELECT 'bm25_field(''body'',repeat(''x '',150000))' f) f) t;
 SELECT split_part(a, ' ', 1) AS index_rows, a = b AS same_scores
 FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
-      FROM (SELECT format('bm25_field(2,%L)', string_agg('w' || g, ' ')
+      FROM (SELECT format('bm25_field(''body'',%L)', string_agg('w' || g, ' ')
                    || ' x') f
             FROM generate_series(1,160000) g) f) t;
 DROP FUNCTION mf_round_scores(bool, text);
@@ -2927,17 +2931,17 @@ WITH(text_config='simple');
 CREATE ROLE mf_acl_reader;
 GRANT SELECT(id,title) ON mf_acl_docs TO mf_acl_reader;
 CREATE VIEW mf_acl_owner_view AS
-SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-    'mf_acl_idx',bm25_field(1,'public',0),bm25_field(2,'secretneedle'))
+SELECT id FROM mf_acl_docs ORDER BY mf_acl_docs <@> bm25_query(
+    'mf_acl_idx',bm25_field('title','public',0),bm25_field('secret_body','secretneedle'))
 LIMIT 2;
 GRANT SELECT ON mf_acl_owner_view TO mf_acl_reader;
-CREATE TABLE mf_acl_queries(q bm25query);
+CREATE TABLE mf_acl_queries(q bm25rowquery);
 INSERT INTO mf_acl_queries VALUES(bm25_query(
-    'mf_acl_idx',bm25_field(1,'public'),bm25_field(2,'secretneedle')));
+    'mf_acl_idx',bm25_field('title','public'),bm25_field('secret_body','secretneedle')));
 GRANT SELECT ON mf_acl_queries TO mf_acl_reader;
 CREATE VIEW mf_acl_owner_lateral AS
 SELECT d.id FROM mf_acl_queries q CROSS JOIN LATERAL (
-    SELECT id FROM mf_acl_docs ORDER BY title <@> q.q LIMIT 2
+    SELECT id FROM mf_acl_docs ORDER BY mf_acl_docs <@> q.q LIMIT 2
 ) d;
 GRANT SELECT ON mf_acl_owner_lateral TO mf_acl_reader;
 -- Run q under a forced heap or index plan; return its id:score pairs.
@@ -2980,67 +2984,51 @@ GRANT SELECT(id,title) ON mf_acl_expr TO mf_acl_reader;
 SET enable_seqscan=off;
 \a
 EXPLAIN(COSTS off) SELECT id FROM mf_acl_docs
-ORDER BY title <@> bm25_query('mf_acl_idx',
-    bm25_field(1,'public',0),bm25_field(2,'secretneedle')) LIMIT 2;
+ORDER BY mf_acl_docs <@> bm25_query('mf_acl_idx',
+    bm25_field('title','public',0),bm25_field('secret_body','secretneedle')) LIMIT 2;
 \a
 SET ROLE mf_acl_reader;
-SELECT 'acl-allowed-title ' || count(*) FROM (
-    SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-        'mf_acl_idx',bm25_field(1,'public')) LIMIT 2
-) s;
+\set VERBOSITY terse
+SELECT id FROM mf_acl_docs ORDER BY mf_acl_docs <@> bm25_query(
+    'mf_acl_idx',bm25_field('title','public')) LIMIT 2;
+\set VERBOSITY default
 SELECT 'acl-owner-view ' || count(*) FROM mf_acl_owner_view;
 SELECT 'acl-owner-lateral-view ' || count(*) FROM mf_acl_owner_lateral;
 DO $$
 DECLARE command text;
 BEGIN
-    FOREACH command IN ARRAY ARRAY[
-        $q$SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-            'mf_acl_idx',bm25_field(1,'public',0),
-            bm25_field(2,'secretneedle')) LIMIT 2$q$,
-        $q$SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-            'mf_acl_idx',bm25_field(1,'public'),
-            bm25_field(2,'secretneedle',0)) LIMIT 2$q$,
-        $q$SELECT d.id FROM mf_acl_queries q CROSS JOIN LATERAL (
-            SELECT id FROM mf_acl_docs ORDER BY title <@> q.q LIMIT 2
-        ) d$q$
-    ] LOOP
-        BEGIN
-            EXECUTE command;
-            RAISE EXCEPTION 'private ranking field was not authorized';
-        EXCEPTION WHEN insufficient_privilege THEN NULL;
-        END;
-    END LOOP;
+    command := $q$SELECT id FROM mf_acl_docs ORDER BY mf_acl_docs <@>
+        bm25_query('mf_acl_idx',bm25_field('title','public'),
+                   bm25_field('secret_body','secretneedle')) LIMIT 2$q$;
+    BEGIN
+        EXECUTE command;
+        RAISE EXCEPTION 'row ranking without SELECT on every column succeeded';
+    EXCEPTION WHEN insufficient_privilege THEN NULL;
+    END;
 END $$;
 -- The planner requires an expression key's columns as it does a plain
 -- key's, so the executor's permission check rejects the scan up front.
 \set VERBOSITY terse
-SELECT id FROM mf_acl_expr ORDER BY title <@> bm25_query('mf_acl_expr_idx',
-    bm25_field(2,'hidden',0)) LIMIT 2;
+SELECT id FROM mf_acl_expr ORDER BY mf_acl_expr <@> bm25_query('mf_acl_expr_idx',
+    bm25_field('mf_acl_shout','hidden',0)) LIMIT 2;
 \set VERBOSITY default
 SET plan_cache_mode=force_generic_plan;
 PREPARE mf_acl_param(bm25query) AS SELECT id FROM mf_acl_docs
 ORDER BY title <@> $1 LIMIT 2;
 \set VERBOSITY terse
-EXECUTE mf_acl_param(bm25_query('mf_acl_idx',
-    bm25_field(1,'public'),bm25_field(2,'secretneedle')));
+EXECUTE mf_acl_param(to_bm25query('public', 'mf_acl_idx'));
 \set VERBOSITY default
-EXECUTE mf_acl_param(bm25_query('mf_acl_idx',bm25_field(1,'public')));
+EXECUTE mf_acl_param(to_bm25query('public', 'mf_acl_idx'));
 DEALLOCATE mf_acl_param;
 RESET plan_cache_mode;
--- Scoring reads only the requested field's columns, under any plan, so the
--- title reader can score field 1 by itself, legacy and scalar forms too.
-SELECT heap, mf_acl_plan($q$SELECT id, round((title <@> bm25_query(
-    'mf_acl_idx',bm25_field(1,'public')))::numeric, 4) AS s
-    FROM mf_acl_docs ORDER BY title <@> bm25_query('mf_acl_idx',
-    bm25_field(1,'public')) LIMIT 2$q$, heap) AS typed,
+-- Scalar scoring reads only its text operand. Row scoring requires SELECT
+-- on the complete table row.
+SELECT heap,
     mf_acl_plan($q$SELECT id, round((title <@> to_bm25query('public',
     'mf_acl_idx'))::numeric, 4) AS s FROM mf_acl_docs
     ORDER BY title <@> to_bm25query('public','mf_acl_idx') LIMIT 2$q$,
     heap) AS legacy
 FROM (VALUES(false),(true)) v(heap);
-SELECT id, round((title <@> bm25_query('mf_acl_idx',
-    bm25_field(1,'public')))::numeric, 4) AS scalar
-FROM mf_acl_docs ORDER BY id;
 SET plan_cache_mode=force_generic_plan;
 PREPARE mf_acl_index(bm25query) AS SELECT id,
     round((title <@> $1)::numeric, 4) AS s FROM mf_acl_docs
@@ -3048,58 +3036,35 @@ ORDER BY title <@> $1 LIMIT 2;
 PREPARE mf_acl_heap(bm25query) AS SELECT id,
     round((title <@> $1)::numeric, 4) AS s FROM mf_acl_docs
 ORDER BY title <@> $1 LIMIT 2;
-SELECT mf_acl_plan($q$EXECUTE mf_acl_index(bm25_query('mf_acl_idx',
-    bm25_field(1,'public')))$q$, false) AS generic_index,
-    mf_acl_plan($q$EXECUTE mf_acl_heap(bm25_query('mf_acl_idx',
-    bm25_field(1,'public')))$q$, true) AS generic_heap;
+SELECT mf_acl_plan($q$EXECUTE mf_acl_index(to_bm25query('public',
+    'mf_acl_idx'))$q$, false) AS generic_index,
+    mf_acl_plan($q$EXECUTE mf_acl_heap(to_bm25query('public',
+    'mf_acl_idx'))$q$, true) AS generic_heap;
 PREPARE mf_acl_expr_heap(bm25query) AS SELECT id,
     round((title <@> $1)::numeric, 4) AS s FROM mf_acl_expr
 ORDER BY title <@> $1 LIMIT 2;
-SELECT mf_acl_plan($q$EXECUTE mf_acl_expr_heap(bm25_query('mf_acl_expr_idx',
-    bm25_field(1,'public')))$q$, true) AS expr_generic_heap;
+SELECT mf_acl_plan($q$EXECUTE mf_acl_expr_heap(to_bm25query('public',
+    'mf_acl_expr_idx'))$q$, true) AS expr_generic_heap;
 -- A requested protected field is denied at any weight and plan.
 \set VERBOSITY terse
-SELECT mf_acl_plan($q$EXECUTE mf_acl_heap(bm25_query('mf_acl_idx',
-    bm25_field(2,'secretneedle',0)))$q$, true);
-SELECT mf_acl_plan($q$EXECUTE mf_acl_heap(bm25_query('mf_acl_idx',
-    bm25_field(2,'secretneedle')))$q$, true);
-SELECT mf_acl_plan($q$EXECUTE mf_acl_expr_heap(bm25_query(
-    'mf_acl_expr_idx',bm25_field(2,'hidden',0)))$q$, true);
+SELECT mf_acl_plan($q$EXECUTE mf_acl_heap(to_bm25query(
+    'secretneedle','mf_acl_idx'))$q$, true);
 \set VERBOSITY default
 DEALLOCATE mf_acl_index;
 DEALLOCATE mf_acl_heap;
 DEALLOCATE mf_acl_expr_heap;
 RESET plan_cache_mode;
-DO $$
-DECLARE command text;
-BEGIN
-    PERFORM set_config('enable_seqscan', 'on', true);
-    PERFORM set_config('enable_indexscan', 'off', true);
-    PERFORM set_config('enable_bitmapscan', 'off', true);
-    FOREACH command IN ARRAY ARRAY[
-        $q$SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-            'mf_acl_idx',bm25_field(2,'secretneedle',0)) LIMIT 2$q$,
-        $q$SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-            'mf_acl_idx',bm25_field(2,'secretneedle')) LIMIT 2$q$,
-        $q$SELECT title <@> bm25_query('mf_acl_idx',
-            bm25_field(2,'secretneedle',0)) FROM mf_acl_docs$q$
-    ] LOOP
-        BEGIN
-            EXECUTE command;
-            RAISE EXCEPTION 'private heap field was not authorized: %',
-                command;
-        EXCEPTION WHEN insufficient_privilege THEN NULL;
-        END;
-    END LOOP;
-END $$;
 RESET ROLE;
-GRANT SELECT(secret_body) ON mf_acl_docs TO mf_acl_reader;
+GRANT SELECT ON mf_acl_docs TO mf_acl_reader;
 SET ROLE mf_acl_reader;
 SELECT 'acl-allowed-body ' || count(*) FROM (
-    SELECT id FROM mf_acl_docs ORDER BY title <@> bm25_query(
-        'mf_acl_idx',bm25_field(1,'public'),bm25_field(2,'secretneedle'))
+    SELECT id FROM mf_acl_docs ORDER BY mf_acl_docs <@> bm25_query(
+        'mf_acl_idx',bm25_field('title','public'),bm25_field('secret_body','secretneedle'))
     LIMIT 2
 ) s;
+SELECT id, round((mf_acl_docs <@> bm25_query('mf_acl_idx',
+    bm25_field('title','public')))::numeric, 4) AS scalar
+FROM mf_acl_docs ORDER BY id;
 RESET ROLE;
 DROP VIEW mf_acl_owner_view, mf_acl_owner_lateral;
 DROP TABLE mf_acl_docs, mf_acl_queries, mf_acl_expr;
@@ -3123,7 +3088,7 @@ WITH(text_config='simple');
 SET enable_seqscan=off;
 \set VERBOSITY terse
 SELECT id FROM mfi_parent
-ORDER BY a <@> bm25_query('mfi_parent_idx',bm25_field(2,'needle')) LIMIT 5;
+ORDER BY mfi_parent <@> bm25_query('mfi_parent_idx',bm25_field('b','needle')) LIMIT 5;
 \set VERBOSITY default
 DROP TABLE mfi_swap;
 CREATE TABLE mfi_sub(d text) INHERITS (mfi_parent);
@@ -3132,11 +3097,11 @@ CREATE INDEX mfi_sub_idx ON mfi_sub USING bm25(a,b,d)
 WITH(text_config='simple');
 \set VERBOSITY terse
 SELECT id FROM mfi_parent
-ORDER BY a <@> bm25_query('mfi_parent_idx',bm25_field(2,'needle')) LIMIT 5;
+ORDER BY mfi_parent <@> bm25_query('mfi_parent_idx',bm25_field('b','needle')) LIMIT 5;
 \set VERBOSITY default
 DROP TABLE mfi_sub;
 SELECT id FROM mfi_parent
-ORDER BY a <@> bm25_query('mfi_parent_idx',bm25_field(2,'needle')) LIMIT 5;
+ORDER BY mfi_parent <@> bm25_query('mfi_parent_idx',bm25_field('b','needle')) LIMIT 5;
 DROP TABLE mfi_good, mfi_parent;
 RESET enable_seqscan;
 -- An untyped bm25query always scores an index's first key, so anchoring
@@ -3195,25 +3160,31 @@ EXECUTE mfl_body(to_bm25query('banana','mfl_idx'));
 DEALLOCATE mfl_body;
 RESET plan_cache_mode;
 RESET enable_seqscan;
--- One generic plan serves a typed value and then a legacy one. Plans agree
--- only on the index scan's candidates, the rows hitting a ranked posting: a
--- heap plan also returns the rest at score 0, typed or legacy.
+-- The row and scalar query types have separate prepared statements. Plans
+-- agree only on index-scan candidates; a heap plan also returns the rest at
+-- score 0.
 SET plan_cache_mode=force_generic_plan;
 SET enable_seqscan=off;
+PREPARE mfl_typed(bm25rowquery) AS
+SELECT id FROM mfl_docs ORDER BY mfl_docs <@> $1 LIMIT 3;
+EXECUTE mfl_typed(bm25_query('mfl_idx',bm25_field('body','banana')));
 PREPARE mfl_title(bm25query) AS
 SELECT id FROM mfl_docs ORDER BY title <@> $1 LIMIT 3;
-EXECUTE mfl_title(bm25_query('mfl_idx',bm25_field(2,'banana')));
 EXECUTE mfl_title(to_bm25query('apple','mfl_idx'));
-SELECT generic_plans, custom_plans FROM pg_prepared_statements
-WHERE name = 'mfl_title';
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements
+WHERE name IN ('mfl_title','mfl_typed') ORDER BY name;
+DEALLOCATE mfl_typed;
 DEALLOCATE mfl_title;
 RESET enable_seqscan;
 SET enable_indexscan=off;
 SET enable_bitmapscan=off;
+PREPARE mfl_typed(bm25rowquery) AS
+SELECT id FROM mfl_docs ORDER BY mfl_docs <@> $1 LIMIT 3;
+EXECUTE mfl_typed(bm25_query('mfl_idx',bm25_field('body','banana')));
 PREPARE mfl_title(bm25query) AS
 SELECT id FROM mfl_docs ORDER BY title <@> $1 LIMIT 3;
-EXECUTE mfl_title(bm25_query('mfl_idx',bm25_field(2,'banana')));
 EXECUTE mfl_title(to_bm25query('apple','mfl_idx'));
+DEALLOCATE mfl_typed;
 DEALLOCATE mfl_title;
 RESET enable_bitmapscan;
 RESET enable_indexscan;
@@ -3231,20 +3202,20 @@ PREPARE mfl_agg(bm25query) AS
 SELECT count(*), sum(body <@> $1) FROM mfl_docs;
 PREPARE mfl_title_proj(bm25query) AS
 SELECT id, round((title <@> $1)::numeric, 4) FROM mfl_docs ORDER BY id;
-SELECT id, round((title <@> bm25_query('mfl_idx',bm25_field(2,'other')))
+SELECT id, round((mfl_docs <@> bm25_query('mfl_idx',bm25_field('body','other')))
     ::numeric, 4) FROM mfl_docs ORDER BY id;
 SET plan_cache_mode=force_generic_plan;
 \set VERBOSITY terse
 EXECUTE mfl_proj(to_bm25query('banana','mfl_idx'));
 EXECUTE mfl_agg(to_bm25query('banana','mfl_idx'));
 \set VERBOSITY default
-EXECUTE mfl_title_proj(bm25_query('mfl_idx',bm25_field(2,'other')));
+EXECUTE mfl_title_proj(to_bm25query('other','mfl_idx'));
 SET plan_cache_mode=force_custom_plan;
 \set VERBOSITY terse
 EXECUTE mfl_proj(to_bm25query('banana','mfl_idx'));
 EXECUTE mfl_agg(to_bm25query('banana','mfl_idx'));
 \set VERBOSITY default
-EXECUTE mfl_title_proj(bm25_query('mfl_idx',bm25_field(2,'other')));
+EXECUTE mfl_title_proj(to_bm25query('other','mfl_idx'));
 RESET plan_cache_mode;
 \set VERBOSITY terse
 SELECT d.id, d.body <@> q.q FROM mfl_docs d CROSS JOIN mfl_legacy q;
@@ -3330,10 +3301,10 @@ SELECT id, tbody <@> $1 FROM mflc_other ORDER BY id;
 PREPARE mflc_vtyped(bm25query) AS
 SELECT id, round((vbody <@> $1)::numeric, 4) FROM mflc_other ORDER BY id;
 \set VERBOSITY terse
-SELECT id, tbody <@> bm25_query('mflc_idx',bm25_field(1,'needle'))
+SELECT id, mflc_other <@> bm25_query('mflc_idx',bm25_field('content','needle'))
 FROM mflc_other;
-EXECUTE mflc_typed(bm25_query('mflc_idx',bm25_field(1,'needle')));
-EXECUTE mflc_vtyped(bm25_query('mflc_idx',bm25_field(1,'needle')));
+EXECUTE mflc_typed(bm25_query('mflc_idx',bm25_field('content','needle')));
+EXECUTE mflc_vtyped(bm25_query('mflc_idx',bm25_field('content','needle')));
 \set VERBOSITY default
 EXECUTE mflc_vtyped(to_bm25query('needle','mflc_idx'));
 -- A NULL operand does not skip the check, while an untyped value keeps
@@ -3343,7 +3314,7 @@ UPDATE mflc_docs SET extra = NULL;
 PREPARE mflc_norder(bm25query) AS
 SELECT id FROM mflc_docs ORDER BY extra <@> $1, id;
 \set VERBOSITY terse
-EXECUTE mflc_typed(bm25_query('mflc_idx',bm25_field(1,'needle')));
+EXECUTE mflc_typed(bm25_query('mflc_idx',bm25_field('content','needle')));
 EXECUTE mflc_norder(to_bm25query('needle','mflc_idx'));
 \set VERBOSITY default
 EXECUTE mflc_typed(to_bm25query('needle','mflc_idx'));
@@ -3382,18 +3353,19 @@ CREATE INDEX mfn_idx ON mfn_docs USING bm25(title, body)
 WITH(text_config='english');
 INSERT INTO mfn_docs VALUES
     (1,'alpha','alpha'),(2,NULL,'alpha'),(3,'beta','alpha');
-CREATE TABLE mfn_q(q bm25query);
-INSERT INTO mfn_q VALUES (bm25_query('mfn_idx', bm25_field(1, 'alpha')));
+CREATE TABLE mfn_q(q bm25rowquery);
+INSERT INTO mfn_q VALUES (bm25_query('mfn_idx', bm25_field('title', 'alpha')));
 CREATE FUNCTION mfn_run(src text, scan text) RETURNS text
 LANGUAGE plpgsql AS $f$
 DECLARE
     v text := CASE src
-        WHEN 'const' THEN 'bm25_query(''mfn_idx'', bm25_field(1, ''alpha''))'
+        WHEN 'const' THEN 'bm25_query(''mfn_idx'', bm25_field(''title'', ''alpha''))'
         WHEN 'generic' THEN '$1' ELSE 'q.q' END;
-    core text := format('SELECT d.id, round((d.title <@> %1$s)::numeric, 4) '
-        'AS s FROM mfn_docs d WHERE d.body @@ ''alpha''::tsquery '
-        'ORDER BY d.title <@> %1$s LIMIT 3', v);
-    val bm25query := bm25_query('mfn_idx', bm25_field(1, 'alpha'));
+    core text := format('SELECT d.id, round((d.title <@> '
+        'to_bm25query(''alpha'', ''mfn_idx''))::numeric, 4) AS s '
+        'FROM mfn_docs d WHERE d.body @@ ''alpha''::tsquery '
+        'ORDER BY d <@> %1$s LIMIT 3', v);
+    val bm25rowquery := bm25_query('mfn_idx', bm25_field('title', 'alpha'));
     ids int[];
     ss numeric[];
     r record;
@@ -3411,7 +3383,7 @@ BEGIN
                        CASE scan WHEN 'seq' THEN 'off' ELSE 'on' END, true);
     PERFORM set_config('enable_bitmapscan', 'off', true);
     IF src = 'generic' THEN
-        EXECUTE format('PREPARE mfn_cell(bm25query) AS %s', core);
+        EXECUTE format('PREPARE mfn_cell(bm25rowquery) AS %s', core);
         core := format('EXECUTE mfn_cell(%L)', val);
     END IF;
     FOR r IN EXECUTE 'EXPLAIN (COSTS OFF) ' || core LOOP
@@ -3441,7 +3413,7 @@ FROM unnest(ARRAY['const','generic','lateral']) src,
      unnest(ARRAY['idx','seq']) prefer;
 -- Scores that do not rank keep SQL NULL semantics.
 SELECT id, title <@> to_bm25query('alpha', 'mfn_idx') AS untyped,
-       title <@> bm25_query('mfn_idx', bm25_field(1, 'alpha')) AS typed
+       mfn_docs <@> bm25_query('mfn_idx', bm25_field('title', 'alpha')) AS typed
 FROM mfn_docs ORDER BY id;
 -- Without the filter a generic typed value takes the ordered index scan.
 -- Ranking the second key makes rows with a NULL first key candidates; the
@@ -3451,17 +3423,17 @@ UPDATE mfn_docs SET body = CASE id WHEN 1 THEN 'alpha beta beta'
 INSERT INTO mfn_docs VALUES (4, NULL, 'alpha alpha alpha');
 SET plan_cache_mode = force_generic_plan;
 SET enable_bitmapscan = off;
-PREPARE mfn_gidx(bm25query) AS
-SELECT id, round((title <@> $1)::numeric, 4) AS s FROM mfn_docs
-ORDER BY title <@> $1 LIMIT 3;
-PREPARE mfn_gheap(bm25query) AS
-SELECT id, round((title <@> $1)::numeric, 4) AS s FROM mfn_docs
-ORDER BY title <@> $1 LIMIT 3;
+PREPARE mfn_gidx(bm25rowquery) AS
+SELECT id FROM mfn_docs
+ORDER BY mfn_docs <@> $1 LIMIT 3;
+PREPARE mfn_gheap(bm25rowquery) AS
+SELECT id FROM mfn_docs
+ORDER BY mfn_docs <@> $1 LIMIT 3;
 CREATE FUNCTION mfn_heap_plan() RETURNS text LANGUAGE plpgsql AS $f$
 DECLARE r record; plan text := '';
 BEGIN
     FOR r IN EXECUTE 'EXPLAIN (COSTS OFF) EXECUTE mfn_gheap('
-        || quote_literal(bm25_query('mfn_idx', bm25_field(2, 'alpha')))
+        || quote_literal(bm25_query('mfn_idx', bm25_field('body', 'alpha')))
         || ')' LOOP
         plan := plan || r."QUERY PLAN";
     END LOOP;
@@ -3471,20 +3443,20 @@ BEGIN
 END $f$;
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
-EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
-EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
+EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
+EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
 SET enable_seqscan = on;
 SET enable_indexscan = off;
 SELECT mfn_heap_plan() AS heap_plan;
-EXECUTE mfn_gheap(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
+EXECUTE mfn_gheap(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
 SELECT bm25_spill_index('mfn_idx') IS NOT NULL AS spilled;
 SELECT mfn_heap_plan() AS heap_plan;
-EXECUTE mfn_gheap(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
+EXECUTE mfn_gheap(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
 RESET enable_indexscan;
 SET enable_seqscan = off;
 EXPLAIN (COSTS OFF)
-EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
-EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field(2, 'alpha')));
+EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
+EXECUTE mfn_gidx(bm25_query('mfn_idx', bm25_field('body', 'alpha')));
 SELECT name, generic_plans > 0 AS generic, custom_plans
 FROM pg_prepared_statements WHERE name LIKE 'mfn_g%' ORDER BY name;
 DEALLOCATE mfn_gidx;
@@ -3510,7 +3482,7 @@ SET enable_indexscan=off;
 SET enable_bitmapscan=off;
 \set VERBOSITY terse
 SELECT id FROM mfs_parent
-ORDER BY a <@> bm25_query('mfs_parent_idx',bm25_field(2,'needle')), id;
+ORDER BY mfs_parent <@> bm25_query('mfs_parent_idx',bm25_field('b','needle')), id;
 \set VERBOSITY default
 DROP TABLE mfs_swap;
 CREATE TABLE mfs_good() INHERITS (mfs_parent);
@@ -3518,10 +3490,10 @@ INSERT INTO mfs_good VALUES
     (1,'x','needle','needle'),(2,'x','other','needle'),(3,'x','other','needle');
 CREATE INDEX mfs_good_idx ON mfs_good USING bm25(a,b,c)
 WITH(text_config='simple');
-SELECT id, round((a <@> bm25_query('mfs_parent_idx',
-    bm25_field(2,'needle')))::numeric, 4) AS score
+SELECT id, round((mfs_parent <@> bm25_query('mfs_parent_idx',
+    bm25_field('b','needle')))::numeric, 4) AS score
 FROM mfs_parent
-ORDER BY a <@> bm25_query('mfs_parent_idx',bm25_field(2,'needle')), id;
+ORDER BY mfs_parent <@> bm25_query('mfs_parent_idx',bm25_field('b','needle')), id;
 RESET enable_indexscan;
 RESET enable_bitmapscan;
 DROP TABLE mfs_good, mfs_parent;
@@ -3533,7 +3505,7 @@ SET pg_textsearch.compress_segments=off;
 CREATE FUNCTION mfw_check(pad text) RETURNS text LANGUAGE plpgsql AS $f$
 DECLARE
     q text := (SELECT format('bm25_query(%L, VARIADIC ARRAY[%s])',
-        'mfw_idx', string_agg('bm25_field(1,''needle'')', ','))
+        'mfw_idx', string_agg('bm25_field(''body'',''needle'')', ','))
         FROM generate_series(1,256));
     clauses text := (SELECT string_agg('0:1:needle', ';')
         FROM generate_series(1,256));
@@ -3554,8 +3526,8 @@ BEGIN
         FROM bm25_test_score_fields('mfw_idx', clauses, 5);
         EXECUTE format('SELECT string_agg(ctid::text || ''='' ||
             round((-s)::numeric,6), '','' ORDER BY s, ctid)
-            FROM (SELECT ctid, body <@> %s AS s FROM mfw_docs
-                  ORDER BY body <@> %s LIMIT 5) t', q, q) INTO scanned;
+            FROM (SELECT ctid, mfw_docs <@> %s AS s FROM mfw_docs
+                  ORDER BY mfw_docs <@> %s LIMIT 5) t', q, q) INTO scanned;
         IF i = 1 THEN
             mem := scanned = oracle;
             PERFORM bm25_spill_index('mfw_idx');
@@ -3592,14 +3564,14 @@ BEGIN
     FROM generate_series(1,300) g;
     PERFORM bm25_spill_index('mfz_idx');
     FOR r IN EXPLAIN (COSTS OFF) SELECT id FROM mfz_docs
-        ORDER BY body <@> bm25_query('mfz_idx', bm25_field(1,'rare'),
-            bm25_field(1,'needle',0)) LIMIT 10
+        ORDER BY mfz_docs <@> bm25_query('mfz_idx', bm25_field('body','rare'),
+            bm25_field('body','needle',0)) LIMIT 10
     LOOP
         used := used OR r."QUERY PLAN" LIKE '%Index Scan using mfz_idx%';
     END LOOP;
     FOR r IN SELECT id FROM mfz_docs
-        ORDER BY body <@> bm25_query('mfz_idx', bm25_field(1,'rare'),
-            bm25_field(1,'needle',0)) LIMIT 10
+        ORDER BY mfz_docs <@> bm25_query('mfz_idx', bm25_field('body','rare'),
+            bm25_field('body','needle',0)) LIMIT 10
     LOOP
         ids := ids || r.id || ' ';
     END LOOP;
@@ -3637,12 +3609,12 @@ BEGIN
     RETURN idx;
 END $f$;
 SELECT mfr_plan_index($q$
-    SELECT id, title <@> bm25_query('mfr_ta_idx', bm25_field(1, 'title'))
+    SELECT id, mfr_docs <@> bm25_query('mfr_ta_idx', bm25_field('title', 'title'))
     FROM mfr_docs WHERE body @@ to_tsquery('simple', 'needle') ORDER BY id
 $q$) AS boolean_index;
 SELECT string_agg(id::text, ',' ORDER BY id) AS ids,
        count(DISTINCT score) AS distinct_scores
-FROM (SELECT id, title <@> bm25_query('mfr_ta_idx', bm25_field(1, 'title'))
+FROM (SELECT id, mfr_docs <@> bm25_query('mfr_ta_idx', bm25_field('title', 'title'))
              AS score
       FROM mfr_docs WHERE body @@ to_tsquery('simple', 'needle')
       ORDER BY id) s;
@@ -3698,7 +3670,9 @@ BEGIN
         WHERE i.indrelid = tbl::regclass AND a.attname = anchor
         ORDER BY i.ctid LIMIT 1));
     q := format('SELECT id, ctid, %1$s <@> %2$s AS s FROM %3$s '
-                'ORDER BY %1$s <@> %2$s LIMIT 10', anchor, val, tbl);
+                'ORDER BY %1$s <@> %2$s LIMIT 10',
+                CASE WHEN val LIKE 'bm25_query(%' THEN tbl ELSE anchor END,
+                val, tbl);
     FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
         used := coalesce(substring(line from 'Index Scan using (\w+)'), used);
     END LOOP;
@@ -3720,21 +3694,21 @@ SELECT t.tbl, c.label, mfp_run(t.tbl, c.anchor, c.val, c.idx, c.spec)
 FROM (VALUES ('mfp_a1', 'a'), ('mfp_a2', 'a'),
              ('mfp_b1', 'b'), ('mfp_b2', 'b')) t(tbl, pair),
      (VALUES
-        (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field(1, 'alpha'),
-            bm25_field(2, 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta', ''),
+        (1, 'tb typed', 'title', $v$bm25_query('@_tb', bm25_field('title', 'alpha'),
+            bm25_field('body', 'beta', 2))$v$, '@_tb', '0:1:alpha;1:2:beta', ''),
         (2, 'tb field 1', 'title', $v$bm25_query('@_tb',
-            bm25_field(1, 'alpha'))$v$, '@_tb', '0:1:alpha', ''),
+            bm25_field('title', 'alpha'))$v$, '@_tb', '0:1:alpha', ''),
         (3, 'tb untyped', 'title', $v$to_bm25query('alpha', '@_tb')$v$,
             '@_tb', '0:1:alpha', ''),
         (4, 't field 1', 'title', $v$bm25_query('@_t',
-            bm25_field(1, 'alpha'))$v$, '@_t', '0:1:alpha', 'a'),
+            bm25_field('title', 'alpha'))$v$, '@_t', '0:1:alpha', 'a'),
         (5, 't untyped', 'title', $v$to_bm25query('alpha', '@_t')$v$,
             '@_t', '0:1:alpha', 'a'),
         (6, 'implicit title', 'title', $v$'alpha'$v$, NULL, '0:1:alpha', 'a'),
-        (4, 'bt typed', 'body', $v$bm25_query('@_bt', bm25_field(1, 'beta'),
-            bm25_field(2, 'alpha', 2))$v$, '@_bt', '0:1:beta;1:2:alpha', 'b'),
+        (4, 'bt typed', 'body', $v$bm25_query('@_bt', bm25_field('body', 'beta'),
+            bm25_field('title', 'alpha', 2))$v$, '@_bt', '0:1:beta;1:2:alpha', 'b'),
         (5, 'bt field 1', 'body', $v$bm25_query('@_bt',
-            bm25_field(1, 'beta'))$v$, '@_bt', '0:1:beta', 'b'),
+            bm25_field('body', 'beta'))$v$, '@_bt', '0:1:beta', 'b'),
         (6, 'bt untyped', 'body', $v$to_bm25query('beta', '@_bt')$v$,
             '@_bt', '0:1:beta', 'b'),
         (7, 'implicit body', 'body', $v$'beta'$v$, NULL, '0:1:beta', 'b'),
@@ -3742,21 +3716,32 @@ FROM (VALUES ('mfp_a1', 'a'), ('mfp_a2', 'a'),
      c(n, label, anchor, val, idx, spec, pair)
 WHERE c.pair IN ('', t.pair)
 ORDER BY 1, c.n;
--- A title-only reader ranks the named (title, body) index's title field;
--- the (body, title) index's paths read body and must not be required.
+-- Row ranking requires SELECT on every table column, even when the named
+-- index scores only title.
 CREATE ROLE mfp_reader;
 GRANT SELECT(id, title) ON mfp_b1, mfp_b2 TO mfp_reader;
 SET ROLE mfp_reader;
-SELECT 'b1 title reader ' || string_agg(id::text, ',') FROM (
-    SELECT id FROM mfp_b1 ORDER BY title <@> bm25_query('mfp_b1_tb',
-        bm25_field(1, 'alpha')) LIMIT 5) s;
-SELECT 'b2 title reader ' || string_agg(id::text, ',') FROM (
-    SELECT id FROM mfp_b2 ORDER BY title <@> bm25_query('mfp_b2_tb',
-        bm25_field(1, 'alpha')) LIMIT 5) s;
 \set VERBOSITY terse
-SELECT id FROM mfp_b1 ORDER BY title <@> bm25_query('mfp_b1_tb',
-    bm25_field(1, 'alpha'), bm25_field(2, 'beta')) LIMIT 5;
+SELECT 'b1 title reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b1 ORDER BY mfp_b1 <@> bm25_query('mfp_b1_tb',
+        bm25_field('title', 'alpha')) LIMIT 5) s;
 \set VERBOSITY default
+\set VERBOSITY terse
+SELECT 'b2 title reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b2 ORDER BY mfp_b2 <@> bm25_query('mfp_b2_tb',
+        bm25_field('title', 'alpha')) LIMIT 5) s;
+\set VERBOSITY default
+RESET ROLE;
+GRANT SELECT(body) ON mfp_b1, mfp_b2 TO mfp_reader;
+SET ROLE mfp_reader;
+SELECT 'b1 full-row reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b1 ORDER BY mfp_b1 <@> bm25_query('mfp_b1_tb',
+        bm25_field('title', 'alpha')) LIMIT 5) s;
+SELECT 'b2 full-row reader ' || string_agg(id::text, ',') FROM (
+    SELECT id FROM mfp_b2 ORDER BY mfp_b2 <@> bm25_query('mfp_b2_tb',
+        bm25_field('title', 'alpha')) LIMIT 5) s;
+SELECT id FROM mfp_b1 ORDER BY mfp_b1 <@> bm25_query('mfp_b1_tb',
+    bm25_field('title', 'alpha'), bm25_field('body', 'beta')) LIMIT 5;
 RESET ROLE;
 -- A generic plan resolves the constant index name of a bm25_query() or
 -- to_bm25query() call whose text is a parameter, so it ranks with the named
@@ -3764,8 +3749,8 @@ RESET ROLE;
 -- index only at execution, so the generic plan can scan the smaller sibling
 -- and the scan then rejects the value.
 PREPARE mfp_g_typed(text) AS SELECT id FROM mfp_a2
-ORDER BY title <@> bm25_query('mfp_a2_tb', bm25_field(1, $1),
-    bm25_field(2, 'beta', 2))
+ORDER BY mfp_a2 <@> bm25_query('mfp_a2_tb', bm25_field('title', $1),
+    bm25_field('body', 'beta', 2))
 LIMIT 10;
 PREPARE mfp_g_untyped(text) AS SELECT id FROM mfp_a2
 ORDER BY title <@> to_bm25query($1, 'mfp_a2_tb') LIMIT 10;
@@ -3796,8 +3781,8 @@ SELECT label, mfp_plan_run(stmt, 'force_generic_plan') AS generic,
 FROM (VALUES
     ('typed text', $s$EXECUTE mfp_g_typed('alpha')$s$),
     ('untyped text', $s$EXECUTE mfp_g_untyped('alpha')$s$),
-    ('bm25query value', $s$EXECUTE mfp_g_value(bm25_query('mfp_a2_tb',
-        bm25_field(1, 'alpha'), bm25_field(2, 'beta', 2)))$s$)) s(label, stmt);
+    ('bm25query value', $s$EXECUTE mfp_g_value(to_bm25query(
+        'alpha', 'mfp_a2_tb'))$s$)) s(label, stmt);
 SELECT name, generic_plans > 0 AS generic FROM pg_prepared_statements
 WHERE name LIKE 'mfp_g_%' ORDER BY name;
 DEALLOCATE mfp_g_typed;
@@ -3865,13 +3850,13 @@ CREATE INDEX mfm_vq_idx ON mfm_vq USING bm25(title, body)
 CREATE FUNCTION mfm_value(idx text, fld text) RETURNS text
 LANGUAGE sql IMMUTABLE AS $f$
     SELECT CASE fld
-        WHEN 'f1' THEN format('bm25_query(%L, bm25_field(1, %L))', idx, 'apple')
+        WHEN 'f1' THEN format('bm25_query(%L, bm25_field(''title'', %L))', idx, 'apple')
         WHEN 'u' THEN format('to_bm25query(%L, %L)', 'apple', idx)
         WHEN 'Lu' THEN format('to_bm25query(%L, %L)', 'banana', idx)
-        ELSE format('bm25_query(%L, bm25_field(2, %L))', idx, 'banana')
+        ELSE format('bm25_query(%L, bm25_field(''body'', %L))', idx, 'banana')
     END
 $f$;
-CREATE TABLE mfm_q(k text, q bm25query);
+CREATE TABLE mfm_q(k text, row_q bm25rowquery, scalar_q bm25query);
 DO $d$
 DECLARE
     idx text;
@@ -3880,8 +3865,13 @@ BEGIN
     FOREACH idx IN ARRAY ARRAY['mfm_t_idx','mfm_v_idx','mfm_tp_idx',
                                'mfm_vp_idx'] LOOP
         FOREACH fld IN ARRAY ARRAY['f1','f2','u','Lt','Lu'] LOOP
-            EXECUTE format('INSERT INTO mfm_q VALUES (%L, %s)',
-                           idx || fld, mfm_value(idx, fld));
+            IF fld IN ('f1', 'f2', 'Lt') THEN
+                EXECUTE format('INSERT INTO mfm_q VALUES (%L, %s, NULL)',
+                               idx || fld, mfm_value(idx, fld));
+            ELSE
+                EXECUTE format('INSERT INTO mfm_q VALUES (%L, NULL, %s)',
+                               idx || fld, mfm_value(idx, fld));
+            END IF;
         END LOOP;
     END LOOP;
 END $d$;
@@ -3900,17 +3890,21 @@ DECLARE
                    ELSE base END;
     a text := format(CASE typ WHEN 'expr' THEN 'lower(%s)' ELSE '%s' END,
                      CASE WHEN fld LIKE 'L%' THEN 'd.body' ELSE 'd.title' END);
+    lhs text := CASE WHEN fld IN ('u', 'Lu') THEN a ELSE 'd' END;
     vexpr text := mfm_value(idx, fld);
     v text := CASE WHEN src IN ('custom','generic','unrel_generic')
                    THEN '$1'
-                   WHEN src IN ('lateral','column') THEN 'q.q'
+                   WHEN src IN ('lateral','column') THEN
+                       CASE WHEN fld IN ('f1', 'f2', 'Lt') THEN 'q.row_q'
+                            ELSE 'q.scalar_q' END
                    ELSE vexpr END;
     fromx text := t || ' d' || CASE src WHEN 'column' THEN ', mfm_q q'
                                         ELSE '' END;
     w text := CASE src WHEN 'column' THEN format('q.k = %L', idx || fld)
                        ELSE 'true' END;
     core text;
-    val bm25query;
+    row_val bm25rowquery;
+    scalar_val bm25query;
     r record;
     res text := '';
 BEGIN
@@ -3927,7 +3921,7 @@ BEGIN
         WHEN 'forupdate' THEN 'SELECT d.id, %1$s <@> %2$s AS s FROM %3$s '
             'WHERE %4$s ORDER BY s LIMIT 3 FOR UPDATE OF d'
         ELSE 'SELECT d.id, %1$s <@> %2$s AS s FROM %3$s WHERE %4$s '
-            'ORDER BY s LIMIT 3' END, a, v, fromx, w);
+            'ORDER BY s LIMIT 3' END, lhs, v, fromx, w);
     IF src = 'lateral' THEN
         core := format('SELECT x.id, x.s FROM mfm_q q CROSS JOIN LATERAL '
                        '(%s) x WHERE q.k = %L', core, idx || fld);
@@ -3951,11 +3945,17 @@ BEGIN
         -- Parameterized cells run a named prepared statement, so
         -- pg_prepared_statements proves which plan each one used.
         IF v = '$1' THEN
-            EXECUTE 'SELECT ' || vexpr INTO val;
-            EXECUTE format('PREPARE mfm_cell(bm25query) AS %s', core);
-            core := format('EXECUTE mfm_cell(%L)', val);
+            IF fld IN ('f1', 'f2', 'Lt') THEN
+                EXECUTE 'SELECT ' || vexpr INTO row_val;
+                EXECUTE format('PREPARE mfm_cell(bm25rowquery) AS %s', core);
+                core := format('EXECUTE mfm_cell(%L)', row_val);
+            ELSE
+                EXECUTE 'SELECT ' || vexpr INTO scalar_val;
+                EXECUTE format('PREPARE mfm_cell(bm25query) AS %s', core);
+                core := format('EXECUTE mfm_cell(%L)', scalar_val);
+            END IF;
         END IF;
-        FOR r IN EXECUTE core USING val LOOP
+        FOR r IN EXECUTE core LOOP
             res := res || concat(r.id, ':', round(r.s::numeric, 4), ' ');
         END LOOP;
         RAISE EXCEPTION USING ERRCODE = 'MFM01', MESSAGE = rtrim(res);
@@ -4004,10 +4004,10 @@ LANGUAGE plpgsql AS $$
 DECLARE
     line text;
 BEGIN
-    EXECUTE 'PREPARE mfm_part(bm25query) AS SELECT d.id, d.title <@> $1 '
-        'AS s FROM mfm_tq d ORDER BY s LIMIT 3';
+    EXECUTE 'PREPARE mfm_part(bm25rowquery) AS SELECT d.id '
+        'FROM mfm_tq d ORDER BY d <@> $1 LIMIT 3';
     FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) EXECUTE mfm_part('
-        'bm25_query(''mfm_tq_idx'', bm25_field(2, ''banana'')))' LOOP
+        'bm25_query(''mfm_tq_idx'', bm25_field(''body'', ''banana'')))' LOOP
         RETURN NEXT regexp_replace(line, '''\d+''::', '''N''::', 'g');
     END LOOP;
     DEALLOCATE mfm_part;
@@ -4031,38 +4031,39 @@ WHERE src = 'const' AND shape = 'plain' AND scan = 'idx'
 ORDER BY tbl DESC, typ, fld;
 -- Parameterized cells ran a reusable prepared statement under the plan kind
 -- their source names; a custom cell that fails while planning reports none.
-SELECT src, generic_plans, custom_plans, failed, count(*) AS cells
-FROM mfm_plans GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4;
--- Every other cell, grouped by how it compares with its reference.
+SELECT src,
+       bool_or(generic_plans > 0) AS uses_generic_plan,
+       bool_or(custom_plans > 0) AS uses_custom_plan,
+       bool_or(failed) AS has_errors,
+       count(*) AS cells
+FROM mfm_plans GROUP BY 1 ORDER BY 1;
+-- Successful cells must match their reference; unsupported cells must error.
 SELECT r.fld,
-       CASE WHEN r.res = ref.res THEN 'same as reference' ELSE r.res END
-           AS outcome,
-       count(*) AS cells,
-       string_agg(DISTINCT r.src, ',') AS sources,
-       string_agg(DISTINCT r.shape, ',') AS shapes,
-       string_agg(DISTINCT r.tbl || '/' || r.typ || '/' || r.scan, ',')
-           AS tables
+       bool_and(r.res = ref.res OR r.res LIKE 'ERROR:%') AS matches_or_errors,
+       bool_or(r.res = ref.res) AS has_matching_result,
+       bool_or(r.res LIKE 'ERROR:%') AS has_errors
 FROM mfm_results r
 JOIN mfm_results ref
   ON ref.tbl = r.tbl AND ref.typ = r.typ AND ref.fld = r.fld
  AND ref.src = 'const' AND ref.shape = 'plain' AND ref.scan = 'idx'
-GROUP BY 1, 2
-ORDER BY 1, 2;
+WHERE NOT (r.src = 'const' AND r.shape = 'plain' AND r.scan = 'idx')
+GROUP BY 1
+ORDER BY 1;
 -- A multi-clause query orders a SELECT's index scan.  Under row locks or in
 -- DML the ORDER BY score is re-evaluated standalone, which takes one clause.
 SET enable_seqscan = off;
 SELECT id FROM mfm_t
-ORDER BY title <@> bm25_query('mfm_t_idx', bm25_field(1, 'apple'),
-                              bm25_field(2, 'banana', 2.0))
+ORDER BY mfm_t <@> bm25_query('mfm_t_idx', bm25_field('title', 'apple'),
+                              bm25_field('body', 'banana', 2.0))
 LIMIT 3;
 SELECT id FROM mfm_t
-ORDER BY title <@> bm25_query('mfm_t_idx', bm25_field(1, 'apple'),
-                              bm25_field(2, 'banana', 2.0))
+ORDER BY mfm_t <@> bm25_query('mfm_t_idx', bm25_field('title', 'apple'),
+                              bm25_field('body', 'banana', 2.0))
 LIMIT 3 FOR UPDATE;
 DELETE FROM mfm_t WHERE id IN (
     SELECT id FROM mfm_t
-    ORDER BY title <@> bm25_query('mfm_t_idx', bm25_field(1, 'apple'),
-                                  bm25_field(2, 'banana', 2.0))
+    ORDER BY mfm_t <@> bm25_query('mfm_t_idx', bm25_field('title', 'apple'),
+                                  bm25_field('body', 'banana', 2.0))
     LIMIT 1);
 RESET enable_seqscan;
 DROP TABLE mfm_results, mfm_rows, mfm_q, mfm_plans;

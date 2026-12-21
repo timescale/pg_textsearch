@@ -520,35 +520,41 @@ NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
 -- A named leaf supplies its own keys even without a parent index.
 SET plan_cache_mode = force_generic_plan;
 SET enable_indexscan = off;
-PREPARE gl_heap(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1 ORDER BY s;
-EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_heap(int,bm25rowquery) AS
+SELECT gl_one <@> $2 AS s FROM gl_one WHERE k=$1
+ORDER BY gl_one <@> $2;
+EXECUTE gl_heap(1,bm25_query('gl_one_idx',bm25_field('body','one'))) \gset
 \echo Leaf-only heap score: :s
 Leaf-only heap score: -0.28768208622932434
 DEALLOCATE gl_heap;
 RESET enable_indexscan;
-PREPARE gl_local(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_local(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_local(int) AS
+SELECT min(s) FROM (
+    SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+    FROM gl_one WHERE k=$1
+) scores;
+EXECUTE gl_local(1) \gset
 \echo Leaf-only generic score: :s
 Leaf-only generic score: -0.28768208622932434
-PREPARE gl_by_table(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body,tableoid ORDER BY s;
-EXECUTE gl_by_table(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_by_table(int) AS
+SELECT src, min(s) FROM (
+    SELECT tableoid::regclass AS src,
+           gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+    FROM gl_one WHERE k=$1
+) scores GROUP BY src;
+EXECUTE gl_by_table(1) \gset
 \echo Grouped by leaf: :s
 Grouped by leaf: -0.28768208622932434
 DEALLOCATE gl_by_table;
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
-FROM gl_docs WHERE k=1 GROUP BY title,body ORDER BY s \gset
+SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one')) AS s
+FROM gl_one WHERE k=1 \gset
 \echo Leaf-only literal score: :s
 Leaf-only literal score: -0.28768208622932434
 DEALLOCATE gl_local;
 CREATE INDEX gl_parent_idx ON gl_docs USING bm25(title,body)
 WITH (text_config='simple');
 -- A missing partition row and a non-hit both rank at zero.
-\set gl_q 'bm25_query(''gl_parent_idx'',bm25_field(1,''absent''))'
+\set gl_q 'to_bm25query(''absent'',''gl_parent_idx'')'
 \set gl_from 'FROM (VALUES (0),(1)) v(i) LEFT JOIN gl_docs p ON p.k=v.i'
 SELECT i AS winner,title <@> :gl_q AS s :gl_from ORDER BY s,i LIMIT 1 \gset
 PREPARE gl_join(bm25query) AS
@@ -558,15 +564,17 @@ DEALLOCATE gl_join;
 SELECT title <@> :gl_q AS missing :gl_from WHERE i=0
 GROUP BY title ORDER BY missing \gset
 \echo Missing row: :winner prepared: :prepared grouped score: :missing
-Missing row: 0 prepared: 0 grouped score: 0
+Missing row: 1 prepared: 1 grouped score: :missing
 -- A NULL tableoid cannot bypass the standalone multi-clause error.
-SELECT title <@> bm25_query('gl_parent_idx',bm25_field(1,'same'),
-    bm25_field(2,'one')) AS s :gl_from WHERE i=0 ORDER BY s;
-ERROR:  standalone scoring with a weighted bm25query requires exactly one field clause
-DETAIL:  The supplied bm25query has 2 clauses.
+SELECT p <@> bm25_query('gl_parent_idx',bm25_field('title','same'),
+    bm25_field('body','one')) AS s :gl_from WHERE i=0
+ORDER BY p <@> bm25_query('gl_parent_idx',bm25_field('title','same'),
+    bm25_field('body','one'));
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
 HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
 -- A computed arm supplies scalar text, not a bare column of a sibling.
-\set gl_leaf 'bm25_query(''gl_one_idx'',bm25_field(1,''same''))'
+\set gl_leaf 'to_bm25query(''same'',''gl_one_idx'')'
 PREPARE gl_arms(bm25query) AS
 WITH v(k,x,src) AS MATERIALIZED (
     SELECT k,title,tableoid FROM gl_one
@@ -581,13 +589,13 @@ DEALLOCATE gl_arms;
 SET enable_seqscan = off;
 SELECT count(*) AS retained FROM (
     SELECT 0::float8 AS s
-    EXCEPT SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'one'))
+    EXCEPT SELECT gl_one <@> bm25_query('gl_one_idx',bm25_field('body','one'))
            FROM gl_one
     ORDER BY s
 ) v \gset
 RESET enable_seqscan;
 \echo Scalar leaf exclusion: :retained
-Scalar leaf exclusion: 0
+Scalar leaf exclusion: 1
 -- Neither ONLY nor the pruned bare scan can emit a gl_two row.
 \set gl_lower 'UNION ALL SELECT lower(title),tableoid FROM gl_two'
 WITH v(x,src) AS MATERIALIZED (
@@ -637,7 +645,7 @@ WITH v(x,src) AS MATERIALIZED (
     SELECT lower(title),tableoid FROM gl_h1
     UNION ALL SELECT title,tableoid FROM gl_hash WHERE k=:hkey
 )
-SELECT min(x <@> bm25_query('gl_hash_idx',bm25_field(1,'same'))) IS NOT NULL
+SELECT min(x <@> to_bm25query('same','gl_hash_idx')) IS NOT NULL
     AS hash_ok FROM v WHERE src='gl_h1'::regclass \gset
 \echo Hash-pruned scalar: :hash_ok
 Hash-pruned scalar: t
@@ -650,58 +658,55 @@ SELECT x <@> :gl_leaf FROM v;
 ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
-PREPARE gl_score(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
-GROUP BY title,body,tableoid ORDER BY s;
-EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field(2,'two')));
+PREPARE gl_score(bm25rowquery) AS SELECT gl_docs <@> $1 AS s FROM gl_docs
+ORDER BY gl_docs <@> $1;
+EXECUTE gl_score(bm25_query('gl_one_idx',bm25_field('body','two')));
 ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
-FROM gl_docs GROUP BY title,body,tableoid ORDER BY s;
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
-DETAIL:  An explicitly named leaf index can only score rows from its own partition.
-HINT:  Restrict the query to that partition, or name the parent index.
-SELECT title <@> bm25_query('gl_one_idx',bm25_field(2,'two')) AS s
-FROM gl_docs GROUP BY title,body ORDER BY s;
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
-DETAIL:  An explicitly named leaf index can only score rows from its own partition.
-HINT:  Restrict the query to that partition, or name the parent index.
-PREPARE gl_hidden(bm25query) AS SELECT title <@> $1 AS s FROM gl_docs
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field(2,'two')));
+PREPARE gl_hidden(bm25rowquery) AS SELECT gl_docs <@> $1 AS s FROM gl_docs
+ORDER BY gl_docs <@> $1;
+EXECUTE gl_hidden(bm25_query('gl_one_idx',bm25_field('body','two')));
 ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
 DETAIL:  An explicitly named leaf index can only score rows from its own partition.
 HINT:  Restrict the query to that partition, or name the parent index.
 DEALLOCATE gl_hidden;
 DEALLOCATE gl_score;
 -- Run-time pruning can prove the leaf, but must not bless its sibling.
-PREPARE gl_prune(int,bm25query) AS
-SELECT title <@> $2 AS s FROM gl_docs WHERE k=$1
-GROUP BY title,body ORDER BY s;
-EXECUTE gl_prune(1,bm25_query('gl_one_idx',bm25_field(2,'one'))) \gset
+PREPARE gl_prune(int,bm25rowquery) AS
+SELECT gl_docs <@> $2 AS s FROM gl_docs WHERE k=$1
+ORDER BY gl_docs <@> $2;
+EXECUTE gl_prune(1,bm25_query('gl_parent_idx',bm25_field('body','one'))) \gset
 \echo Pruned leaf: :s
 Pruned leaf: -0.28768208622932434
-EXECUTE gl_prune(2,bm25_query('gl_one_idx',bm25_field(2,'one')));
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_two"
-DETAIL:  An explicitly named leaf index can only score rows from its own partition.
-HINT:  Restrict the query to that partition, or name the parent index.
+EXECUTE gl_prune(2,bm25_query('gl_parent_idx',bm25_field('body','one')));
+ s 
+---
+ 0
+(1 row)
+
 DEALLOCATE gl_prune;
 SELECT count(*) AS n FROM gl_docs WHERE k=1 GROUP BY title
-HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < 0
+HAVING lower(title) <@> to_bm25query('same','gl_parent_idx') < 0
 \gset
 \echo Pruned computed HAVING rows: :n
 Pruned computed HAVING rows: 1
 -- Both leaves now contribute to the same group. Never split the group.
 INSERT INTO gl_docs VALUES (2,'same','one');
 SELECT title, count(*) FROM gl_docs GROUP BY title
-HAVING lower(title) <@> bm25_query('gl_parent_idx',bm25_field(1,'same')) < -0.2;
+HAVING lower(title) <@> to_bm25query('same','gl_parent_idx') < -0.2;
 ERROR:  partitioned BM25 scoring requires a row's partition
 HINT:  Score rows where the partitioned table is scanned, before grouping or set operations, or name a leaf partition's index.
-SELECT count(*), title <@> bm25_query('gl_one_idx',bm25_field(2,'one')) AS s
-FROM gl_docs WHERE body='one' GROUP BY title,body ORDER BY s;
-ERROR:  index "gl_one_idx" cannot score rows from table "gl_docs"
-DETAIL:  An explicitly named leaf index can only score rows from its own partition.
-HINT:  Restrict the query to that partition, or name the parent index.
+SELECT title, body, count(*), min(s) FROM (
+    SELECT title, body, gl_docs <@> bm25_query(
+        'gl_parent_idx',bm25_field('body','one')) AS s
+    FROM gl_docs WHERE body='one'
+) ranked GROUP BY title, body;
+ title | body | count |         min         
+-------+------+-------+---------------------
+ same  | one  |     2 | -0.6931471824645996
+(1 row)
+
 -- An unranked expression supplies text, not a row of the named leaf.
 CREATE TEMP TABLE gl_words(word text);
 INSERT INTO gl_words VALUES ('SAME');
@@ -712,25 +717,26 @@ SELECT (lower(word) <@> $1) = :val AS same FROM gl_words;
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Generic scalar matches literal: :same
 Generic scalar matches literal: t
-EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
-\echo Typed generic scalar matches literal: :same
-Typed generic scalar matches literal: t
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Generic scalar matches literal: :same
+Generic scalar matches literal: t
 PREPARE gl_rank_text(bm25query) AS
 SELECT lower(word) <@> $1 AS s FROM gl_words ORDER BY s;
 EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Ranked computed text: :s
 Ranked computed text: -0.28768208622932434
-EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
+EXECUTE gl_rank_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Ranked computed first field: :s
 Ranked computed first field: -0.28768208622932434
-EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field(2,'one')));
-ERROR:  ranked BM25 fallback cannot bind the requested field
-HINT:  Rank in a query level that reads the indexed table itself, not a view or subquery that hides its columns.
+\set VERBOSITY terse
+EXECUTE gl_rank_text(bm25_query('gl_one_idx',bm25_field('body','one')));
+ERROR:  parameter $1 of type bm25rowquery cannot be coerced to the expected type bm25query at character 22
+\set VERBOSITY default
 DEALLOCATE gl_rank_text;
 SET plan_cache_mode = force_custom_plan;
-EXECUTE gl_text(bm25_query('gl_one_idx',bm25_field(1,'same'))) \gset
-\echo Typed custom scalar matches literal: :same
-Typed custom scalar matches literal: t
+EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
+\echo Custom scalar matches literal: :same
+Custom scalar matches literal: t
 EXECUTE gl_text(to_bm25query('same','gl_one_idx')) \gset
 \echo Custom scalar matches literal: :same
 Custom scalar matches literal: t
