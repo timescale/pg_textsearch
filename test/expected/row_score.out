@@ -148,7 +148,7 @@ ORDER BY a <@> bm25_query('rs_articles_bm25', bm25_field('body', 'ERR-1042')), i
 (5 rows)
 
 -- The same score in a predicate stays standalone: NULL, not ranked zero.
-CREATE TABLE rs_null (id int, title text, body text);
+CREATE TABLE rs_null (id int PRIMARY KEY, title text, body text);
 INSERT INTO rs_null VALUES (1, NULL, 'running');
 CREATE INDEX rs_null_idx ON rs_null USING bm25 (title, body)
     WITH (text_config = 'english');
@@ -175,6 +175,28 @@ UPDATE rs_null AS a SET id = id RETURNING a <@> :'clauses'::bm25rowquery;
 ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
 DETAIL:  The supplied bm25rowquery has 2 clauses.
 HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+-- Check the score only when the conflict or MERGE action actually runs.
+INSERT INTO rs_null AS a VALUES (2, NULL, 'new')
+ON CONFLICT (id) DO UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+INSERT INTO rs_null AS a VALUES (1, NULL, 'changed')
+ON CONFLICT (id) DO UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
+HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+INSERT INTO rs_null AS a VALUES (1, NULL, 'changed')
+ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body
+WHERE (a <@> :'clauses'::bm25rowquery) IS NULL;
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
+HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+MERGE INTO rs_null a USING (VALUES (1)) s(id) ON a.id = s.id
+WHEN MATCHED THEN UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
+HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+SELECT string_agg(body, ',' ORDER BY id) AS bodies FROM rs_null \gset
+\echo Unchanged bodies: :bodies
+Unchanged bodies: running,new
 DROP TABLE rs_null;
 RESET enable_indexscan;
 SET enable_seqscan = off;

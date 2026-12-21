@@ -4437,8 +4437,23 @@ bind_partition_score_mutator(Node *node, void *arg)
 		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
 		 (ranked && score_needs_field_input(op, context->oids))))
 		bound_field = bind_ranked_field_input(op, query, context);
-	if (context->plan != NULL)
-		bind_empty_first_field(op, query, ranked);
+	if (context->plan && ranked)
+		bind_empty_first_field(op, query, true);
+	else if (
+			context->query && !ranked &&
+			is_bm25_score_opexpr(node, context->oids))
+	{
+		/*
+		 * Guard standalone literals before core splits off ON CONFLICT,
+		 * MERGE and RETURNING. The row-to-scalar relabel is still present.
+		 */
+		Const *value = (Const *)strip_relabels(lsecond(op->args));
+
+		if (IsA(value, Const) && !value->constisnull &&
+			value->consttype == context->oids->rowquery_type_oid)
+			bind_empty_first_field(
+					op, (TpQuery *)PG_DETOAST_DATUM(value->constvalue), false);
+	}
 	/* Core may sort a set input to compare it, even when the user's
 	 * ordering does not rank that input. Keep scalar keys off index paths. */
 	if (!table_expr && !group_anchor && !context->row_level &&
@@ -4670,9 +4685,7 @@ reject_returning_field_mutator(Node *node, void *arg)
 		  score_needs_field_input((OpExpr *)node, oids))))
 		tp_report_cannot_bind_error();
 	node = expression_tree_mutator(node, reject_returning_field_mutator, oids);
-	if (query != NULL)
-		bind_empty_first_field((OpExpr *)node, query, false);
-	else if (IsA(node, FuncExpr))
+	if (IsA(node, FuncExpr))
 	{
 		FuncExpr *func = (FuncExpr *)node;
 

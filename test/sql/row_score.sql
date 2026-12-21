@@ -96,7 +96,7 @@ FROM rs_articles AS a
 ORDER BY a <@> bm25_query('rs_articles_bm25', bm25_field('body', 'ERR-1042')), id;
 
 -- The same score in a predicate stays standalone: NULL, not ranked zero.
-CREATE TABLE rs_null (id int, title text, body text);
+CREATE TABLE rs_null (id int PRIMARY KEY, title text, body text);
 INSERT INTO rs_null VALUES (1, NULL, 'running');
 CREATE INDEX rs_null_idx ON rs_null USING bm25 (title, body)
     WITH (text_config = 'english');
@@ -113,6 +113,18 @@ SELECT bm25_query('rs_null_idx', bm25_field('body', 'run'),
 SELECT a.id FROM rs_null a ORDER BY a <@> :'clauses'::bm25rowquery;
 SELECT a <@> :'clauses'::bm25rowquery FROM rs_null a;
 UPDATE rs_null AS a SET id = id RETURNING a <@> :'clauses'::bm25rowquery;
+-- Check the score only when the conflict or MERGE action actually runs.
+INSERT INTO rs_null AS a VALUES (2, NULL, 'new')
+ON CONFLICT (id) DO UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+INSERT INTO rs_null AS a VALUES (1, NULL, 'changed')
+ON CONFLICT (id) DO UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+INSERT INTO rs_null AS a VALUES (1, NULL, 'changed')
+ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body
+WHERE (a <@> :'clauses'::bm25rowquery) IS NULL;
+MERGE INTO rs_null a USING (VALUES (1)) s(id) ON a.id = s.id
+WHEN MATCHED THEN UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+SELECT string_agg(body, ',' ORDER BY id) AS bodies FROM rs_null \gset
+\echo Unchanged bodies: :bodies
 DROP TABLE rs_null;
 RESET enable_indexscan;
 SET enable_seqscan = off;
