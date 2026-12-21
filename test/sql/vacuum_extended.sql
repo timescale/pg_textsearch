@@ -481,5 +481,144 @@ FROM parsed;
 RESET pg_textsearch.segments_per_level;
 DROP TABLE merge_drop_dead;
 
+-- =============================================================================
+-- Test 12: VACUUM shrinks multi-field statistics when it drops a segment
+-- =============================================================================
+--
+-- tp_apply_vacuum_shrinkage() used to adjust only the scalar metapage
+-- totals.  When VACUUM dropped an all-dead segment from a multi-field
+-- index, metap->field_stats[] kept counting that segment's documents and
+-- tokens forever, so the per-field avgdl every later query derives from
+-- field_stats[0] drifted upward with each drop.
+--
+-- Segment A mixes both-field, title-only, body-only and all-NULL
+-- documents and keeps survivors, so VACUUM only flips its alive bits and
+-- must not change any counter.  Segment B is deleted in full, so VACUUM
+-- drops it and both the scalar totals and every field statistic must
+-- shrink by exactly that segment's contribution.
+
+SET pg_textsearch.segments_per_level = 64;
+
+-- Unaligned, tuples-only output keeps the per-field rows compact, as in
+-- the other multi-field regressions.
+\a
+\t
+
+CREATE TABLE vacuum_multi (
+    id integer PRIMARY KEY,
+    title text,
+    body text
+);
+
+CREATE INDEX vacuum_multi_idx ON vacuum_multi USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body  text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'simple', compaction = 'off');
+
+-- Segment A: survivors plus one document VACUUM only marks dead.
+INSERT INTO vacuum_multi VALUES
+    (1, 'alpha one', 'beta one'),
+    (2, 'alpha two', NULL),
+    (3, NULL, 'beta three'),
+    (4, NULL, NULL);
+SELECT bm25_spill_index('vacuum_multi_idx') > 0 AS vacuum_multi_l0_a;
+
+-- Segment B: every document here is deleted below.
+INSERT INTO vacuum_multi VALUES
+    (5, 'alpha five', 'beta five'),
+    (6, 'alpha six extra', 'beta six extra');
+SELECT bm25_spill_index('vacuum_multi_idx') > 0 AS vacuum_multi_l0_b;
+
+-- Baseline: field 0 counts ids 1, 2, 5, 6 (2 + 2 + 2 + 3 tokens) and
+-- field 1 counts ids 1, 3, 5, 6 (2 + 2 + 2 + 3 tokens).  The all-NULL
+-- document 4 is one indexed document with no populated field.
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_multi_idx')
+ORDER BY field_id;
+
+DELETE FROM vacuum_multi WHERE id IN (2, 5, 6);
+VACUUM vacuum_multi;
+
+-- Segment A survives with a bitset flip (no header shrinkage), segment B
+-- is dropped whole, so each field loses exactly ids 5 and 6: 2 documents
+-- and 5 tokens.  Without the per-field shrinkage both rows stay at 4:9.
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_multi_idx')
+ORDER BY field_id;
+
+-- The scalar totals must tell the same story: segment A's 4 documents
+-- and its 8 tokens summed across both fields.
+SELECT bm25_summarize_index('vacuum_multi_idx') ~ E'total_docs: 4\n'
+   AND bm25_summarize_index('vacuum_multi_idx') ~ E'total_len: 8\n'
+    AS vacuum_multi_scalar_totals;
+
+-- Field-zero ranking still resolves the surviving 'alpha' title.
+SELECT COALESCE(array_agg(id ORDER BY id), ARRAY[]::integer[])
+           AS vacuum_multi_field_zero_ranked
+FROM (
+    SELECT id FROM vacuum_multi
+    ORDER BY title <@> to_bm25query('alpha', 'vacuum_multi_idx')
+    LIMIT 1
+) AS ranked;
+
+\a
+\t
+
+RESET pg_textsearch.segments_per_level;
+DROP TABLE vacuum_multi;
+
+-- =============================================================================
+-- Test 13: dropping a segment keeps legacy-dense field zero on the totals
+-- =============================================================================
+--
+-- A legacy (v9) metapage has no per-field array; tp_metapage_upgrade_to_current()
+-- synthesizes one dense field whose counters mirror total_docs / total_len and
+-- therefore count stopword-only documents that no sparse per-field counter ever
+-- sees.  VACUUM must preserve that mirror when it drops a segment, exactly as
+-- compaction does.
+
+SET pg_textsearch.segments_per_level = 64;
+
+\a
+\t
+
+CREATE TABLE vacuum_dense (id integer PRIMARY KEY, content text);
+CREATE INDEX vacuum_dense_idx ON vacuum_dense USING bm25 (
+    content text_bm25_ops (text_config = 'english')
+) WITH (text_config = 'english', compaction = 'off');
+
+SELECT bm25_test_force_legacy_dense_v9('vacuum_dense_idx');
+
+-- Each segment holds one stopword-only document and one two-token
+-- document, so the dense counters are 2 documents / 2 tokens apiece.
+INSERT INTO vacuum_dense VALUES (1, 'the'), (2, 'alpha beta');
+SELECT bm25_spill_index('vacuum_dense_idx') > 0 AS vacuum_dense_l0_a;
+
+INSERT INTO vacuum_dense VALUES (3, 'the'), (4, 'gamma delta');
+SELECT bm25_spill_index('vacuum_dense_idx') > 0 AS vacuum_dense_l0_b;
+
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_dense_idx')
+ORDER BY field_id;
+
+DELETE FROM vacuum_dense WHERE id IN (3, 4);
+VACUUM vacuum_dense;
+
+-- The second segment is gone, so the dense field-zero counters must follow
+-- the scalar totals down to the surviving segment's 2 documents / 2 tokens.
+SELECT field_id || ':' || populated_docs || ':' || total_tokens
+FROM bm25_test_metapage_fields('vacuum_dense_idx')
+ORDER BY field_id;
+
+SELECT bm25_summarize_index('vacuum_dense_idx') ~ E'total_docs: 2\n'
+   AND bm25_summarize_index('vacuum_dense_idx') ~ E'total_len: 2\n'
+    AS vacuum_dense_scalar_totals;
+
+\a
+\t
+
+RESET pg_textsearch.segments_per_level;
+DROP TABLE vacuum_dense;
+
 -- Clean up
 DROP EXTENSION pg_textsearch CASCADE;

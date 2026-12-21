@@ -15,6 +15,7 @@ typedef struct TpScoringSnapshot
 	TpSegmentGraphSnapshot *graph;
 	int32					total_docs;
 	float4					avg_doc_len;
+	float4					field_avg_doc_lens[INDEX_MAX_KEYS];
 	bool					recovery;
 } TpScoringSnapshot;
 

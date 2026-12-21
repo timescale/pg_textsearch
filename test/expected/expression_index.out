@@ -119,11 +119,11 @@ FROM expr_jsonb
 ORDER BY (data->>'content') <@>
          to_bm25query('database', 'expr_jsonb_idx')
 LIMIT 5;
-                                       QUERY PLAN                                        
------------------------------------------------------------------------------------------
+                                                      QUERY PLAN                                                       
+-----------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using expr_jsonb_idx on expr_jsonb
-         Order By: ((data ->> 'content'::text) <@> 'expr_jsonb_idx:database'::bm25query)
+         Order By: ((data ->> 'content'::text) <@> 'pg_textsearch.query.v2:public.expr_jsonb_idx:database'::bm25query)
 (3 rows)
 
 -- ============================================================
@@ -380,8 +380,62 @@ ERROR:  left operand of <@> must reference a table column
 HINT:  Use column_name <@> 'query text', not a constant.
 \set ON_ERROR_STOP on
 -- ============================================================
+-- Multi-field expression build
+-- ============================================================
+CREATE TABLE expr_multi_build (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT
+);
+INSERT INTO expr_multi_build (title, body) VALUES
+    ('Running', 'running'),
+    ('', 'second expression only'),
+    ('the and', NULL),
+    (NULL, NULL);
+CREATE INDEX expr_multi_build_idx ON expr_multi_build
+    USING bm25 (
+        ((coalesce(title, ''))) text_bm25_ops (text_config='english'),
+        ((coalesce(body, '')))  text_bm25_ops (text_config='simple')
+    ) WITH (text_config='english', compaction='off');
+NOTICE:  BM25 index build started for relation expr_multi_build_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.25
+\a
+\t
+SELECT bm25_dump_index('expr_multi_build_idx') ~ E'total_docs: 4\\y'
+       AS expr_build_one_doc_per_row;
+t
+SELECT * FROM bm25_test_metapage_fields('expr_multi_build_idx');
+10|2|f|0|text|english|1|1
+10|2|f|1|text|simple|2|4
+SELECT bm25_dump_index('expr_multi_build_idx') LIKE
+       '%field=0 ''run%' AS expr_field_zero_stems;
+t
+SELECT bm25_dump_index('expr_multi_build_idx') LIKE
+       '%field=1 ''running%' AS expr_field_one_keeps_running;
+t
+CREATE INDEX expr_multi_dup_idx ON expr_multi_build
+    USING bm25 (
+        ((coalesce(title, ''))) text_bm25_ops (text_config='english'),
+        ((coalesce(title, ''))) text_bm25_ops (text_config='simple')
+    ) WITH (text_config='english', compaction='off');
+NOTICE:  BM25 index build started for relation expr_multi_dup_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 4 documents, avg_length=1.00
+SELECT bm25_dump_index('expr_multi_dup_idx') LIKE
+       '%field=0 ''run%' AS duplicate_expression_field_zero;
+t
+SELECT bm25_dump_index('expr_multi_dup_idx') LIKE
+       '%field=1 ''running%' AS duplicate_expression_field_one;
+t
+\a
+\t
+-- ============================================================
 -- Cleanup
 -- ============================================================
+DROP TABLE expr_multi_build CASCADE;
 DROP TABLE expr_jsonb CASCADE;
 DROP TABLE expr_concat CASCADE;
 DROP TABLE expr_lower CASCADE;

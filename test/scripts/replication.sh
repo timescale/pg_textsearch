@@ -34,7 +34,9 @@ STANDBY_DIR="${SCRIPT_DIR}/../tmp_repl_standby"
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 # ---------------------------------------------------------------
 # Test 1: Build index on primary, then create standby, query it

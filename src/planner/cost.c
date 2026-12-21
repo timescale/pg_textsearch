@@ -64,6 +64,49 @@ tp_boolean_get_constant_query(IndexPath *path, TSQuery *query)
 	return true;
 }
 
+/*
+ * A Boolean `key @@ tsquery` scan is answered from the postings of that
+ * one index key, which were analyzed with that key's own text_config.
+ * The executor enforces the same rule, so this planner gate must use
+ * the per-field descriptor too; otherwise a key whose analyzer differs
+ * from the session default would be planned as an index scan and then
+ * rejected at execution time instead of falling back to a seq scan.
+ */
+static bool
+tp_boolean_field_config_matches(
+		IndexPath *path, Relation index, TpIndexMetaPage metap)
+{
+	ListCell *lc;
+	Oid		  current = getTSCurrentConfig(true);
+
+	if (!OidIsValid(current))
+		return false;
+
+	foreach (lc, path->indexclauses)
+	{
+		int indexcol = lfirst_node(IndexClause, lc)->indexcol;
+
+		if (indexcol < 0 || indexcol >= (int)metap->field_count ||
+			tp_resolve_index_text_config(index, metap, indexcol, true) !=
+					current)
+			return false;
+	}
+
+	return true;
+}
+
+bool
+tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
+{
+	Relation		index_rel = index_open(indexoid, AccessShareLock);
+	TpIndexMetaPage metap	  = tp_get_metapage(index_rel);
+	bool matches = tp_boolean_field_config_matches(path, index_rel, metap);
+
+	pfree(metap);
+	index_close(index_rel, AccessShareLock);
+	return matches;
+}
+
 static bool
 tp_boolean_query_requires_full_scan(TSQuery query)
 {
@@ -166,18 +209,35 @@ tp_boolean_ranked_path_is_complete(
 	if (list_length(orderby->args) != 2)
 		return false;
 
-	query_node = lsecond(orderby->args);
-	while (query_node != NULL && IsA(query_node, RelabelType))
-		query_node = (Node *)castNode(RelabelType, query_node)->arg;
-	if (query_node == NULL || !IsA(query_node, Const))
+	query_node	= lsecond(orderby->args);
+	query_const = tp_scan_query_constant(query_node);
+	if (!query_const)
 		return false;
-	query_const = castNode(Const, query_node);
 	op_input_types(orderby->opno, &left_type, &right_type);
 	if (query_const->constisnull || query_const->consttype != right_type ||
 		right_type == TEXTOID)
 		return false;
 
-	ranking_query	 = (TpQuery *)PG_DETOAST_DATUM(query_const->constvalue);
+	ranking_query = (TpQuery *)PG_DETOAST_DATUM(query_const->constvalue);
+	if (tpquery_is_multifield(ranking_query))
+	{
+		QueryItem *items = GETQUERY(query);
+
+		complete = query->size > 0 &&
+				   !tp_boolean_query_requires_full_scan(query);
+		for (int i = 0; i < query->size && complete; i++)
+		{
+			if (items[i].type == QI_OPR &&
+				items[i].qoperator.oper == OP_PHRASE)
+				complete = false;
+		}
+		if ((Pointer)ranking_query != DatumGetPointer(query_const->constvalue))
+			pfree(ranking_query);
+		return complete;
+	}
+	/* The unweighted ranked Boolean driver still evaluates field zero. */
+	if (linitial_node(IndexClause, path->indexclauses)->indexcol != 0)
+		return false;
 	ranking_text	 = get_tpquery_text(ranking_query);
 	ranking_text_arg = cstring_to_text(ranking_text);
 	ranking_terms	 = DatumGetTSVector(DirectFunctionCall2Coll(
@@ -278,8 +338,9 @@ tp_costestimate(
 	bool			boolean_full_scan = false;
 	TSQuery			boolean_query	  = NULL;
 
-	/* Multiple Boolean scan keys are not supported. */
+	/* A scan can rank by only one query and one Boolean key. */
 	if ((!has_orderby && !has_boolean) ||
+		list_length(path->indexorderbys) > 1 ||
 		(has_boolean && list_length(path->indexclauses) != 1) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
@@ -344,27 +405,22 @@ tp_costestimate(
 		if (index_rel)
 		{
 			metap = tp_get_metapage(index_rel);
-			if (has_boolean)
+			if (has_boolean &&
+				(!tp_boolean_field_config_matches(path, index_rel, metap) ||
+				 (has_orderby &&
+				  !tp_boolean_ranked_path_is_complete(
+						  path, boolean_query, getTSCurrentConfig(true)))))
 			{
-				Oid config_oid =
-						tp_resolve_index_text_config(index_rel, metap, true);
-
-				if (!OidIsValid(config_oid) ||
-					config_oid != getTSCurrentConfig(true) ||
-					(has_orderby && !tp_boolean_ranked_path_is_complete(
-											path, boolean_query, config_oid)))
-				{
-					pfree(metap);
-					index_close(index_rel, AccessShareLock);
-					tp_disable_index_path(
-							path,
-							indexStartupCost,
-							indexTotalCost,
-							indexSelectivity,
-							indexCorrelation,
-							indexPages);
-					return;
-				}
+				pfree(metap);
+				index_close(index_rel, AccessShareLock);
+				tp_disable_index_path(
+						path,
+						indexStartupCost,
+						indexTotalCost,
+						indexSelectivity,
+						indexCorrelation,
+						indexPages);
+				return;
 			}
 
 			if (metap && metap->total_docs > 0)

@@ -29,7 +29,9 @@ STANDBY_DIR="${SCRIPT_DIR}/../tmp_reclaim_repl_standby"
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 # Wait until the primary sees the standby's feedback xmin (proves
 # hot_standby_feedback is propagating and will hold back the horizon).

@@ -24,6 +24,7 @@ typedef struct TpMergeSource
 	TpSegmentReader *reader;		 /* Segment reader */
 	uint32			 current_idx;	 /* Current term index in dictionary */
 	uint32			 num_terms;		 /* Total terms in this segment */
+	TpFieldId		 field_id;		 /* Field ID of current_term */
 	char			*current_term;	 /* Current term text (palloc'd) */
 	TpDictEntry		 current_entry;	 /* dictionary entry */
 	bool			 exhausted;		 /* True if no more terms */
@@ -48,6 +49,7 @@ typedef struct TpMergedTerm
 {
 	char			 *term;				/* Term text */
 	uint32			  term_len;			/* Term length */
+	TpFieldId		  field_id;			/* Field ID this term belongs to */
 	TpTermSegmentRef *segment_refs;		/* Which segments have this term */
 	uint32			  num_segment_refs; /* Number of segment refs */
 	uint32			  segment_refs_capacity; /* Allocated capacity */

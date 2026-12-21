@@ -487,6 +487,21 @@ tp_chain_walker_next(TpChainWalker *w, TpChainWalkerRecord *out)
 		page = BufferGetPage(w->cur_buf);
 		rec	 = (TpMemtableRecord *)((char *)page + w->cur_off);
 
+		if ((rec->flags & ~(TP_MEMTABLE_RECORD_FLAG_FRAGMENT |
+							TP_MEMTABLE_RECORD_FLAG_FIELDS)) != 0)
+		{
+			uint16 flags = rec->flags;
+
+			release_cur_page(w);
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("pg_textsearch memtable record at block %u, "
+							"offset %u has unknown flags 0x%04x",
+							w->cur_blkno,
+							w->cur_off,
+							flags)));
+		}
+
 		if ((rec->flags & TP_MEMTABLE_RECORD_FLAG_FRAGMENT) != 0)
 		{
 			BlockNumber			  post_cont;
@@ -519,9 +534,11 @@ tp_chain_walker_next(TpChainWalker *w, TpChainWalkerRecord *out)
 			 * `full` buffer would silently propagate into the
 			 * caller's downstream decoder.
 			 */
-			tpvector_validate_v2_buffer(full, rec->vector_len);
+			if ((rec->flags & TP_MEMTABLE_RECORD_FLAG_FIELDS) == 0)
+				tpvector_validate_v2_buffer(full, rec->vector_len);
 
 			out->ctid		  = rec->ctid;
+			out->flags		  = rec->flags;
 			out->doc_length	  = rec->doc_length;
 			out->vector_bytes = full;
 			out->vector_len	  = rec->vector_len;
@@ -559,6 +576,7 @@ tp_chain_walker_next(TpChainWalker *w, TpChainWalkerRecord *out)
 		}
 
 		out->ctid		  = rec->ctid;
+		out->flags		  = rec->flags;
 		out->doc_length	  = rec->doc_length;
 		out->vector_bytes = rec->vector_bytes;
 		out->vector_len	  = rec->vector_len;

@@ -76,12 +76,12 @@ RESET enable_bitmapscan;
 SET enable_seqscan = off;
 -- Two segments.
 EXPLAIN (COSTS OFF) EXECUTE merge_hot_root_ordered;
-                               QUERY PLAN                               
-------------------------------------------------------------------------
+                                              QUERY PLAN                                              
+------------------------------------------------------------------------------------------------------
  Aggregate
    ->  Limit
          ->  Index Scan using merge_hot_root_idx on merge_hot_root
-               Order By: (body <@> 'merge_hot_root_idx:x y'::bm25query)
+               Order By: (body <@> 'pg_textsearch.query.v2:public.merge_hot_root_idx:x y'::bm25query)
 (4 rows)
 
 EXECUTE merge_hot_root_ordered;
