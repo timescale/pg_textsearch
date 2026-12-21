@@ -25,7 +25,9 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TEST_PORT=55442
+# Overridable: the default collides with a developer cluster often
+# left running on the same port.
+TEST_PORT="${TEST_PORT:-55442}"
 TEST_DB=segment_wal_recovery_test
 DATA_DIR="${SCRIPT_DIR}/../tmp_segment_wal_test"
 LOGFILE="${DATA_DIR}/postgres.log"
@@ -71,7 +73,10 @@ cleanup() {
     exit $exit_code
 }
 
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+trap 'trap - INT TERM; exit 130' INT
+trap 'trap - INT TERM; exit 143' TERM
 
 run_sql() {
     "${PGBINDIR}/psql" -h "${DATA_DIR}" -p "${TEST_PORT}" \

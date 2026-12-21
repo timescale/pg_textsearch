@@ -429,7 +429,7 @@ DEALLOCATE ranked_runtime_index_scan;
 RESET plan_cache_mode;
 DROP TABLE ranked_runtime_index_docs;
 
-INSERT INTO ranked_disjoint_docs VALUES (5, 'beta delta'), (6, '');
+INSERT INTO ranked_disjoint_docs VALUES (5, 'beta delta'), (6, ''), (9, NULL);
 CREATE FUNCTION pg_temp.ranked_zero_matches()
 RETURNS integer[] LANGUAGE sql AS $$
     SELECT array_agg(id ORDER BY id) FROM (
@@ -455,6 +455,34 @@ INSERT INTO ranked_disjoint_docs VALUES (7, ''), (8, '');
 SELECT pg_temp.ranked_zero_matches() AS empty_corpus_matches;
 SELECT bm25_spill_index('ranked_disjoint_idx') > 0 AS empty_corpus_spilled;
 SELECT pg_temp.ranked_zero_matches() AS empty_segment_matches;
+
+CREATE TABLE ranked_field_docs (id int, title text, body text);
+CREATE INDEX ranked_field_idx ON ranked_field_docs USING bm25(title, body)
+WITH (text_config = 'simple');
+INSERT INTO ranked_field_docs VALUES
+    (1, 'rank alpha', 'beta'), (2, 'rank alpha beta', ''),
+    (3, 'rank', 'alpha beta'), (4, 'alpha', 'beta');
+SELECT bm25_spill_index('ranked_field_idx') > 0 AS fields_spilled;
+SELECT pg_temp.ranked_boolean_plan($q$
+    SELECT id FROM ranked_field_docs
+    WHERE title @@ 'alpha'::tsquery AND title @@ '!beta'::tsquery
+    ORDER BY title <@> to_bm25query('rank', 'ranked_field_idx') LIMIT 10
+$q$) AS same_field_ordered_scan;
+SELECT array_agg(id) AS same_field_ranked_ids FROM (
+    SELECT id FROM ranked_field_docs
+    WHERE title @@ 'alpha'::tsquery AND title @@ '!beta'::tsquery
+    ORDER BY title <@> to_bm25query('rank', 'ranked_field_idx') LIMIT 10
+) s;
+SELECT array_agg(id ORDER BY id) AS cross_field_ids
+FROM ranked_field_docs
+WHERE title @@ 'alpha'::tsquery AND body @@ 'beta'::tsquery;
+SELECT array_agg(id) AS row_ranked_ids FROM (
+    SELECT id FROM ranked_field_docs d WHERE body @@ 'beta'::tsquery
+    ORDER BY d <@> bm25_query('ranked_field_idx', bm25_field('title', 'rank'))
+    LIMIT 10
+) s;
+DROP TABLE ranked_field_docs;
+
 \pset format aligned
 DROP TABLE ranked_disjoint_docs;
 DROP EXTENSION pg_textsearch;

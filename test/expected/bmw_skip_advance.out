@@ -204,12 +204,12 @@ SELECT id FROM bmw_shallow_ties
 WHERE content @@ 'alpha & keep'::tsquery
 ORDER BY content <@> to_bm25query('alpha beta', 'bmw_shallow_ties_idx')
 LIMIT 1;
-                                  QUERY PLAN                                  
-------------------------------------------------------------------------------
+                                                 QUERY PLAN                                                 
+------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using bmw_shallow_ties_idx on bmw_shallow_ties
          Index Cond: (content @@ '''alpha'' & ''keep'''::tsquery)
-         Order By: (content <@> 'bmw_shallow_ties_idx:alpha beta'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.bmw_shallow_ties_idx:alpha beta'::bm25query)
 (4 rows)
 
 SELECT id FROM bmw_shallow_ties

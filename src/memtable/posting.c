@@ -196,19 +196,21 @@ tp_add_document_to_posting_list(
 }
 
 /*
- * Hash function for document length entries (CTID-based)
+ * Hash function for document length entries ((CTID, field)-based)
  */
 static dshash_hash
 tp_doclength_hash_function(const void *key, size_t keysize, void *arg)
 {
-	const ItemPointer ctid = (const ItemPointer)key;
+	const TpDocLengthKey *doc_key = (const TpDocLengthKey *)key;
+	dshash_hash			  hash;
 
-	Assert(keysize == sizeof(ItemPointerData));
+	Assert(keysize == sizeof(TpDocLengthKey));
 	(void)keysize;
 	(void)arg;
 
-	/* Hash both block number and offset */
-	return hash_bytes((const unsigned char *)ctid, sizeof(ItemPointerData));
+	hash = hash_bytes(
+			(const unsigned char *)&doc_key->ctid, sizeof(ItemPointerData));
+	return hash_combine(hash, (uint32)doc_key->field_id);
 }
 
 /*
@@ -218,14 +220,17 @@ static int
 tp_doclength_compare_function(
 		const void *a, const void *b, size_t keysize, void *arg)
 {
-	const ItemPointer ctid_a = (const ItemPointer)a;
-	const ItemPointer ctid_b = (const ItemPointer)b;
+	const TpDocLengthKey *key_a = (const TpDocLengthKey *)a;
+	const TpDocLengthKey *key_b = (const TpDocLengthKey *)b;
 
-	Assert(keysize == sizeof(ItemPointerData));
+	Assert(keysize == sizeof(TpDocLengthKey));
 	(void)keysize;
 	(void)arg;
 
-	return ItemPointerCompare(ctid_a, ctid_b);
+	if (key_a->field_id != key_b->field_id)
+		return key_a->field_id < key_b->field_id ? -1 : 1;
+	return ItemPointerCompare(
+			(ItemPointer)&key_a->ctid, (ItemPointer)&key_b->ctid);
 }
 
 /*
@@ -235,11 +240,11 @@ static void
 tp_doclength_copy_function(
 		void *dest, const void *src, size_t keysize, void *arg)
 {
-	Assert(keysize == sizeof(ItemPointerData));
+	Assert(keysize == sizeof(TpDocLengthKey));
 	(void)keysize;
 	(void)arg;
 
-	*((ItemPointer)dest) = *((const ItemPointer)src);
+	*((TpDocLengthKey *)dest) = *((const TpDocLengthKey *)src);
 }
 
 /*
@@ -250,7 +255,7 @@ tp_doclength_table_create(dsa_area *area)
 {
 	dshash_parameters params;
 
-	params.key_size			= sizeof(ItemPointerData);
+	params.key_size			= sizeof(TpDocLengthKey);
 	params.entry_size		= sizeof(TpDocLengthEntry);
 	params.hash_function	= tp_doclength_hash_function;
 	params.compare_function = tp_doclength_compare_function;
@@ -268,7 +273,7 @@ tp_doclength_table_attach(dsa_area *area, dshash_table_handle handle)
 {
 	dshash_parameters params;
 
-	params.key_size			= sizeof(ItemPointerData);
+	params.key_size			= sizeof(TpDocLengthKey);
 	params.entry_size		= sizeof(TpDocLengthEntry);
 	params.hash_function	= tp_doclength_hash_function;
 	params.compare_function = tp_doclength_compare_function;
@@ -292,11 +297,15 @@ tp_doclength_table_attach(dsa_area *area, dshash_table_handle handle)
  */
 bool
 tp_store_document_length(
-		TpLocalIndexState *local_state, ItemPointer ctid, int32 doc_length)
+		TpLocalIndexState *local_state,
+		ItemPointer		   ctid,
+		TpFieldId		   field_id,
+		int32			   doc_length)
 {
 	TpMemtable		 *memtable;
 	dshash_table	 *doclength_table;
 	TpDocLengthEntry *entry;
+	TpDocLengthKey	  key;
 	bool			  found;
 
 	Assert(local_state != NULL);
@@ -319,11 +328,12 @@ tp_store_document_length(
 				local_state->dsa, memtable->doc_lengths_handle);
 	}
 
+	key	  = (TpDocLengthKey){.ctid = *ctid, .field_id = field_id};
 	entry = (TpDocLengthEntry *)
-			dshash_find_or_insert(doclength_table, ctid, &found);
+			dshash_find_or_insert(doclength_table, &key, &found);
 	if (!found)
 	{
-		entry->ctid		  = *ctid;
+		entry->key		  = key;
 		entry->doc_length = doc_length;
 	}
 
@@ -340,14 +350,16 @@ tp_store_document_length(
  */
 int32
 tp_get_document_length_attached(
-		dshash_table *doclength_table, ItemPointer ctid)
+		dshash_table *doclength_table, TpFieldId field_id, ItemPointer ctid)
 {
 	TpDocLengthEntry *entry;
+	TpDocLengthKey	  key;
 
 	Assert(doclength_table != NULL);
 	Assert(ctid != NULL);
 
-	entry = (TpDocLengthEntry *)dshash_find(doclength_table, ctid, false);
+	key	  = (TpDocLengthKey){.ctid = *ctid, .field_id = field_id};
+	entry = (TpDocLengthEntry *)dshash_find(doclength_table, &key, false);
 	if (entry)
 	{
 		int32 doc_length = entry->doc_length;

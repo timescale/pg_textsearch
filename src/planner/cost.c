@@ -28,6 +28,7 @@
 #include "index/resolve.h"
 #include "planner/cost.h"
 #include "planner/hooks.h"
+#include "types/query.h"
 
 static bool
 tp_boolean_get_constant_query(IndexClause *index_clause, TSQuery *query)
@@ -57,6 +58,49 @@ tp_boolean_get_constant_query(IndexClause *index_clause, TSQuery *query)
 
 	*query = DatumGetTSQuery(query_const->constvalue);
 	return true;
+}
+
+/*
+ * A Boolean `key @@ tsquery` scan is answered from the postings of that
+ * one index key, which were analyzed with that key's own text_config.
+ * The executor enforces the same rule, so this planner gate must use
+ * the per-field descriptor too; otherwise a key whose analyzer differs
+ * from the session default would be planned as an index scan and then
+ * rejected at execution time instead of falling back to a seq scan.
+ */
+static bool
+tp_boolean_field_config_matches(
+		IndexPath *path, Relation index, TpIndexMetaPage metap)
+{
+	ListCell *lc;
+	Oid		  current = getTSCurrentConfig(true);
+
+	if (!OidIsValid(current))
+		return false;
+
+	foreach (lc, path->indexclauses)
+	{
+		int indexcol = lfirst_node(IndexClause, lc)->indexcol;
+
+		if (indexcol < 0 || indexcol >= (int)metap->field_count ||
+			tp_resolve_index_text_config(index, metap, indexcol, true) !=
+					current)
+			return false;
+	}
+
+	return true;
+}
+
+bool
+tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
+{
+	Relation		index_rel = index_open(indexoid, AccessShareLock);
+	TpIndexMetaPage metap	  = tp_get_metapage(index_rel);
+	bool matches = tp_boolean_field_config_matches(path, index_rel, metap);
+
+	pfree(metap);
+	index_close(index_rel, AccessShareLock);
+	return matches;
 }
 
 static bool
@@ -107,6 +151,51 @@ tp_boolean_requires_exact_operand(QueryItem *item)
 	default:
 		return false;
 	}
+}
+
+static bool
+tp_uses_row_ranking(IndexPath *path, bool *constant)
+{
+	OpExpr	*orderby;
+	Node	*right;
+	Const	*value;
+	TpQuery *query;
+	bool	 result;
+
+	if (list_length(path->indexorderbys) != 1 ||
+		!IsA(linitial(path->indexorderbys), OpExpr))
+		return false;
+	orderby = linitial_node(OpExpr, path->indexorderbys);
+	if (list_length(orderby->args) != 2)
+		return false;
+
+	right	  = lsecond(orderby->args);
+	value	  = tp_scan_query_constant(right);
+	*constant = value != NULL;
+	if (value == NULL)
+		return IsA(right, RelabelType) &&
+			   exprType((Node *)castNode(RelabelType, right)->arg) !=
+					   exprType(right);
+	if (value->constisnull || value->consttype == TEXTOID)
+		return false;
+	query  = (TpQuery *)PG_DETOAST_DATUM(value->constvalue);
+	result = tpquery_is_multifield(query);
+	if ((Pointer)query != DatumGetPointer(value->constvalue))
+		pfree(query);
+	return result;
+}
+
+static bool
+tp_row_ranking_accepts_filter(TSQuery query)
+{
+	QueryItem *items = GETQUERY(query);
+
+	if (query->size == 0 || tp_boolean_query_requires_full_scan(query))
+		return false;
+	for (int i = 0; i < query->size; i++)
+		if (items[i].type == QI_OPR && items[i].qoperator.oper == OP_PHRASE)
+			return false;
+	return true;
 }
 
 static bool
@@ -242,9 +331,9 @@ tp_has_alternative_ranking_index(IndexPath *path)
 
 		if (candidate == index || candidate->relam != index->relam ||
 			!candidate->amcanorderbyop ||
-			candidate->nkeycolumns != index->nkeycolumns ||
 			candidate->indexkeys[0] != index->indexkeys[0] ||
-			!equal(candidate->indexprs, index->indexprs) ||
+			!equal(linitial_node(TargetEntry, candidate->indextlist)->expr,
+				   linitial_node(TargetEntry, index->indextlist)->expr) ||
 			(candidate->indpred != NIL && !candidate->predOK))
 			continue;
 
@@ -302,7 +391,8 @@ tp_costestimate(
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
 		(has_orderby && list_length(path->indexorderbys) != 1) ||
 		(has_orderby && tp_query_has_multiple_ranked_sort_keys(root, path)) ||
-		(has_orderby && tp_query_has_runtime_ranked_sort(root, path) &&
+		(has_boolean && has_orderby &&
+		 tp_query_has_runtime_ranked_sort(root, path) &&
 		 tp_has_alternative_ranking_index(path)) ||
 		(has_orderby && tp_indexpath_requires_other_index(path)))
 	{
@@ -319,17 +409,41 @@ tp_costestimate(
 	if (has_boolean)
 	{
 		ListCell *lc;
-		int		  exact_operands = 0;
-		bool	  runtime_key	 = false;
-		bool	  inexact		 = false;
-		bool	  exact_filter	 = false;
+		int		  exact_operands   = 0;
+		bool	  runtime_key	   = false;
+		bool	  inexact		   = false;
+		bool	  exact_filter	   = false;
+		bool	  constant_ranking = false;
+		bool	  row_ranking	   = has_orderby &&
+						   tp_uses_row_ranking(path, &constant_ranking);
+		int field = linitial_node(IndexClause, path->indexclauses)->indexcol;
 
 		foreach (lc, path->indexclauses)
 		{
-			TSQuery boolean_query = NULL;
+			IndexClause *clause		   = lfirst_node(IndexClause, lc);
+			TSQuery		 boolean_query = NULL;
 
-			if (!tp_boolean_get_constant_query(
-						lfirst_node(IndexClause, lc), &boolean_query))
+			/*
+			 * The scalar driver can AND keys only within its ranking field.
+			 * Keep the row scorer's existing single, exact filter contract.
+			 */
+			if (clause->indexcol != field ||
+				(has_orderby && !row_ranking && field != 0) ||
+				(row_ranking &&
+				 (!constant_ranking || list_length(path->indexclauses) != 1 ||
+				  !tp_boolean_get_constant_query(clause, &boolean_query) ||
+				  !tp_row_ranking_accepts_filter(boolean_query))))
+			{
+				tp_disable_index_path(
+						path,
+						indexStartupCost,
+						indexTotalCost,
+						indexSelectivity,
+						indexCorrelation,
+						indexPages);
+				return;
+			}
+			if (!tp_boolean_get_constant_query(clause, &boolean_query))
 			{
 				/*
 				 * Unordered scans reject runtime keys over the operand cap.
@@ -408,25 +522,19 @@ tp_costestimate(
 		if (index_rel)
 		{
 			metap = tp_get_metapage(index_rel);
-			if (has_boolean)
+			if (has_boolean &&
+				!tp_boolean_field_config_matches(path, index_rel, metap))
 			{
-				Oid config_oid =
-						tp_resolve_index_text_config(index_rel, metap, true);
-
-				if (!OidIsValid(config_oid) ||
-					config_oid != getTSCurrentConfig(true))
-				{
-					pfree(metap);
-					index_close(index_rel, AccessShareLock);
-					tp_disable_index_path(
-							path,
-							indexStartupCost,
-							indexTotalCost,
-							indexSelectivity,
-							indexCorrelation,
-							indexPages);
-					return;
-				}
+				pfree(metap);
+				index_close(index_rel, AccessShareLock);
+				tp_disable_index_path(
+						path,
+						indexStartupCost,
+						indexTotalCost,
+						indexSelectivity,
+						indexCorrelation,
+						indexPages);
+				return;
 			}
 
 			if (metap && metap->total_docs > 0)

@@ -21,6 +21,8 @@
 #include <storage/sharedfileset.h>
 #include <utils/relcache.h>
 
+#include "index/fields.h"
+
 /*
  * Maximum parallel workers for index build.
  * Should not exceed max_parallel_maintenance_workers.
@@ -55,14 +57,14 @@ typedef struct TpParallelWorkerResult
 typedef struct TpParallelBuildShared
 {
 	/* Immutable configuration (set before workers launch) */
-	Oid	   heaprelid;		  /* Heap relation OID */
-	Oid	   indexrelid;		  /* Index relation OID */
-	Oid	   text_config_oid;	  /* Text search config OID */
-	double k1;				  /* BM25 k1 parameter */
-	double b;				  /* BM25 b parameter */
-	bool   is_text_array;	  /* Indexed column is text[] */
-	int32  nworkers;		  /* Workers requested */
-	int32  nworkers_launched; /* Actual workers launched */
+	Oid				  heaprelid;   /* Heap relation OID */
+	Oid				  indexrelid;  /* Index relation OID */
+	double			  k1;		   /* BM25 k1 parameter */
+	double			  b;		   /* BM25 b parameter */
+	uint16			  field_count; /* Number of indexed fields */
+	TpFieldDescriptor field_descriptors[INDEX_MAX_KEYS]; /* Per-field config */
+	int32			  nworkers;			 /* Workers requested */
+	int32			  nworkers_launched; /* Actual workers launched */
 
 	/* Per-worker heap block ranges for disjoint TID scan */
 	BlockNumber		 worker_start_block[TP_MAX_PARALLEL_WORKERS];
@@ -109,10 +111,8 @@ extern struct IndexBuildResult *tp_build_parallel(
 		Relation		  heap,
 		Relation		  index,
 		struct IndexInfo *indexInfo,
-		Oid				  text_config_oid,
 		double			  k1,
 		double			  b,
-		bool			  is_text_array,
 		int				  nworkers);
 
 /* Worker entry point (called by parallel infrastructure) */
