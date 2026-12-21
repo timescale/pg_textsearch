@@ -640,9 +640,15 @@ find_index_for_var(Var *var, ResolveIndexContext *context)
  * Find BM25 index matching an expression on a relation.
  * For plain Var, delegates to find_bm25_index_for_column.
  * For complex expressions, compares expression trees.
+ * With strip_relabel, also looks under a RelabelType if nothing matches.
  */
 static Oid
-find_bm25_index_for_expr(Node *expr, Oid relid, Index varno, Oid bm25_am_oid)
+find_bm25_index_for_expr(
+		Node *expr,
+		Oid	  relid,
+		Index varno,
+		Oid	  bm25_am_oid,
+		bool  strip_relabel)
 {
 	Relation	indexRelation;
 	SysScanDesc scan;
@@ -749,6 +755,22 @@ find_bm25_index_for_expr(Node *expr, Oid relid, Index varno, Oid bm25_am_oid)
 
 	systable_endscan(scan);
 	table_close(indexRelation, AccessShareLock);
+
+	/*
+	 * <@> takes text, so the parser puts a RelabelType on a varchar or domain
+	 * operand.  The index definition may not have it, so look underneath.
+	 */
+	if (index_count == 0 && strip_relabel && IsA(expr, RelabelType))
+	{
+		result = find_bm25_index_for_expr(
+				(Node *)castNode(RelabelType, expr)->arg,
+				relid,
+				varno,
+				bm25_am_oid,
+				strip_relabel);
+		if (OidIsValid(result))
+			return result;
+	}
 
 	if (index_count > 1)
 		ereport(WARNING,
@@ -931,10 +953,19 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		Index varno;
 		Oid	  relid;
 
+		/*
+		 * Don't look under a RelabelType.  ORDER BY already works there
+		 * without an index OID, and storing one can break a query on an
+		 * inherited table or a view whose index is recreated.
+		 */
 		relid = get_expr_relid(left, context->query, &varno);
 		if (OidIsValid(relid))
 			index_oid = find_bm25_index_for_expr(
-					left, relid, varno, context->oid_cache->bm25_am_oid);
+					left,
+					relid,
+					varno,
+					context->oid_cache->bm25_am_oid,
+					false);
 		else
 			index_oid = InvalidOid;
 	}
@@ -1012,7 +1043,7 @@ transform_text_text_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		relid = get_expr_relid(left, context->query, &varno);
 		if (OidIsValid(relid))
 			index_oid = find_bm25_index_for_expr(
-					left, relid, varno, context->oid_cache->bm25_am_oid);
+					left, relid, varno, context->oid_cache->bm25_am_oid, true);
 		else
 			index_oid = InvalidOid;
 	}
