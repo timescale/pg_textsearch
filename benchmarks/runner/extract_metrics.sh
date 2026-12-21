@@ -121,7 +121,7 @@ BUCKET_8=$(extract_bucket 8)
 
 # Extract throughput result
 # Format: "THROUGHPUT_RESULT: N queries in XXXX.XX ms (avg YY.YY ms/query)"
-THROUGHPUT_LINE=$(grep -E "THROUGHPUT_RESULT:" "$LOG_FILE" 2>/dev/null | head -1 || echo "")
+THROUGHPUT_LINE=$(grep -E '(^|[[:space:]])THROUGHPUT_RESULT:' "$LOG_FILE" 2>/dev/null | head -1 || echo "")
 THROUGHPUT_TOTAL_MS=""
 THROUGHPUT_AVG_MS=""
 THROUGHPUT_NUM_QUERIES=""
