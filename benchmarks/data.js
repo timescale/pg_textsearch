@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797838964147,
+  "lastUpdate": 1797838969081,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -248371,6 +248371,98 @@ window.BENCHMARK_DATA = {
           {
             "name": "wikipedia_insert (0 docs) - Weighted Throughput (avg ms/query)",
             "value": 0.63,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Index Size",
+            "value": 401.68,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kunal Singh",
+            "username": "the-osiris",
+            "email": "91742676+the-osiris@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "868746173a59775c3d09607b9289a91efcbe6801",
+          "message": "Add controlled multi-dataset benchmark comparisons and reliable reporting (#659)\n\n## What this does\n\nAdds manual **base-versus-PR benchmark comparisons**: same runner/corpus\nper pair, isolated PostgreSQL clusters, correctness checks before\ntiming, three warm passes, and result summaries/artifacts. Also fixes\nlegacy metric extraction and failure/publication handling.\n\nDefaults now match nightly: **full MS MARCO (8,841,823 passages) + 100K\nSimple Wikipedia**. Cranfield and 10K performance benchmarks are\ndeprecated; explicit debug/smoke selection and historical nightly series\nremain intact.\n\n## Run it\n\nReview both upstream commits, then use the harness branch (`main` after\nmerge):\n\n```bash\ngh workflow run benchmark.yml --repo timescale/pg_textsearch --ref <harness-branch> \\\n  -f benchmark_suite=compare \\\n  -f compare_base=<base-SHA> -f compare_head=<PR-head-SHA>\n```\n\nOptional `publish_comparison=true` requests a PR comment. Builds remain\nread-only; a separate trusted reporter writes comments. **Reporter\nactivation/live bot-write verification requires deployment to `main`.**\n\n## Evidence and limits\n\n- [Default comparison\npassed](https://github.com/timescale/pg_textsearch/actions/runs/49771625695):\nMS MARCO **2h10m34s**, Wikipedia **13m20s**; both reports independently\nrecomputed. Tested code: `064414a0` vs main `c636671d`; subsequent\ncommit only documents the evidence.\n- 25 tests and both workflow lint checks pass. Default jobs retain\n300-minute step / 330-minute job limits; full English Wikipedia exceeds\nthe runner disk budget.\n- Report-only, not a speedup/regression verdict: fixed base-first order,\none build/arm, uncalibrated noise. Larger-workload correctness uses\neight full-corpus oracles plus returned-score checks and all-query\nparity—not exhaustive standalone top-K validation of all 800 queries. No\nextension runtime changes.\n\nDetails and measured resource costs:\n[`benchmarks/README.md`](benchmarks/README.md).",
+          "timestamp": "2026-12-21T03:57:10Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/868746173a59775c3d09607b9289a91efcbe6801"
+        },
+        "date": 1797838968365,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "wikipedia_insert (0 docs) - Index Build Time",
+            "value": 4.711,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Insert Time",
+            "value": 31636.44,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 1 Token Query (p50)",
+            "value": 0.26,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 2 Token Query (p50)",
+            "value": 0.42,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 3 Token Query (p50)",
+            "value": 0.55,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 4 Token Query (p50)",
+            "value": 0.69,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 5 Token Query (p50)",
+            "value": 0.81,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 6 Token Query (p50)",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 7 Token Query (p50)",
+            "value": 1.12,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 8+ Token Query (p50)",
+            "value": 1.51,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Throughput (avg ms/query)",
+            "value": 0.75,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Weighted Latency (p50, ms)",
+            "value": 0.64,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Weighted Throughput (avg ms/query)",
+            "value": 0.66,
             "unit": "ms"
           },
           {
