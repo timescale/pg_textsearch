@@ -29,9 +29,11 @@ SELECT (bm25_query('rs_articles_bm25',
            = bm25_query('rs_articles_bm25',
                         bm25_field('body', 'ERR-1042'))
        AS row_query_text_roundtrip;
+\set VERBOSITY terse
 SELECT title <@> bm25_query('rs_articles_bm25',
                             bm25_field('body', 'ERR-1042'))
 FROM rs_articles;
+\set VERBOSITY default
 
 SET enable_seqscan = off;
 
@@ -384,8 +386,10 @@ SELECT 1;
 
 -- The row operand must be a row of the named index's table.
 SELECT id FROM rs_articles AS a ORDER BY a <@> 'running' LIMIT 1;
+\set VERBOSITY terse
 SELECT id FROM rs_articles AS a
 ORDER BY a <@> to_bm25query('running') LIMIT 1;
+\set VERBOSITY default
 SELECT id FROM (SELECT * FROM rs_articles) AS s
 ORDER BY s <@> bm25_query('rs_articles_bm25', bm25_field('title', 'running'))
 LIMIT 1;

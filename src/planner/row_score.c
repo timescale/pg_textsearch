@@ -22,6 +22,7 @@
 
 #include <access/attmap.h>
 #include <access/genam.h>
+#include <access/htup_details.h>
 #include <access/table.h>
 #include <catalog/index.h>
 #include <catalog/pg_inherits.h>
@@ -57,7 +58,7 @@ typedef struct RetargetContext
 	AttrMap	  *attmap; /* index table attno -> row table attno, or NULL */
 } RetargetContext;
 
-static Node *lower_mutator(Node *node, LowerContext *cxt);
+static Node *lower_mutator(Node *node, void *arg);
 
 /* PostgreSQL neither plans nor runs an unreferenced SELECT in WITH. */
 static bool
@@ -72,17 +73,18 @@ is_unused_cte(Node *node)
 static Node *strip_relabel(Node *node);
 
 static bool
-contains_row_score_walker(Node *node, const TpRowScoreOids *oids)
+contains_row_score_walker(Node *node, void *arg)
 {
+	const LowerContext *cxt = arg;
+
 	if (node == NULL || is_unused_cte(node))
 		return false;
-	if (IsA(node, OpExpr) && ((OpExpr *)node)->opno == oids->row_operator)
+	if (IsA(node, OpExpr) && ((OpExpr *)node)->opno == cxt->oids->row_operator)
 		return true;
 	if (IsA(node, Query))
 		return query_tree_walker(
-				(Query *)node, contains_row_score_walker, (void *)oids, 0);
-	return expression_tree_walker(
-			node, contains_row_score_walker, (void *)oids);
+				(Query *)node, contains_row_score_walker, arg, 0);
+	return expression_tree_walker(node, contains_row_score_walker, arg);
 }
 
 static Node *
@@ -306,8 +308,10 @@ bind_to_row(Var *var, const RetargetContext *cxt)
 
 /* Point an index expression's Vars at the scored row. */
 static Node *
-retarget_mutator(Node *node, RetargetContext *cxt)
+retarget_mutator(Node *node, void *arg)
 {
+	RetargetContext *cxt = arg;
+
 	if (node == NULL)
 		return NULL;
 	if (IsA(node, Var))
@@ -614,9 +618,10 @@ lower_query(Query *query, LowerContext *cxt)
 }
 
 static Node *
-lower_mutator(Node *node, LowerContext *cxt)
+lower_mutator(Node *node, void *arg)
 {
-	bool ranking = cxt->ranking;
+	LowerContext *cxt	  = arg;
+	bool		  ranking = cxt->ranking;
 
 	if (node == NULL)
 		return NULL;
@@ -646,7 +651,7 @@ tp_lower_row_scores(Query *query, const TpRowScoreOids *oids)
 	LowerContext cxt = {.oids = oids};
 
 	if (!OidIsValid(oids->row_operator) ||
-		!contains_row_score_walker((Node *)query, oids))
+		!contains_row_score_walker((Node *)query, &cxt))
 		return NIL;
 	lower_query(query, &cxt);
 	return cxt.dependencies;

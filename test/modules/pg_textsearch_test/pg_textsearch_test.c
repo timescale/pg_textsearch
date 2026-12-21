@@ -352,7 +352,7 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 PG_FUNCTION_INFO_V1(pg_textsearch_test_query_truncate);
 
 /*
- * Give a bm25query truncated to `size` bytes to its output function or,
+ * Give a BM25 query truncated to `size` bytes to its output function or,
  * with a third argument, to that function together with the intact value.
  * The copy ends where a PROT_NONE page begins, so a read past the datum
  * faults instead of silently seeing neighbouring memory.  Keeping int32
@@ -371,8 +371,9 @@ pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
 	Oid				output;
 	bool			is_varlena;
 
-	if (type != TypenameGetTypid("bm25query"))
-		elog(ERROR, "expected a bm25query argument");
+	if (type != TypenameGetTypid("bm25query") &&
+		type != TypenameGetTypid("bm25rowquery"))
+		elog(ERROR, "expected a bm25query or bm25rowquery argument");
 	query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
 	if (size < VARHDRSZ || size >= (int32)VARSIZE(query) ||
 		TYPEALIGN(sizeof(int32), size) > page)

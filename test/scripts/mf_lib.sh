@@ -7,7 +7,7 @@
 #   TEST_DB    database every helper connects to
 #   MF_IDX     the multi-field bm25 index under test
 #   MF_TABLE   its table
-#   MF_COL     its first key, which anchors the ordered scans
+#   MF_COL     its first key, used by the legacy scalar scan
 #   MF_LABEL   prefix for every failure message
 #   MF_SIDE_A  name of the reference state in mf_expect_same
 #   MF_SIDE_B  name of the state compared against it
@@ -91,9 +91,9 @@ mf_expect_index_scan() {
     plan=$(mf_sql_seqscan_off "${port}" "
         EXPLAIN (COSTS OFF)
         SELECT ctid,
-               ${MF_COL} <@> bm25_query('${MF_IDX}', ${clauses}) AS score
+               ${MF_TABLE} <@> bm25_query('${MF_IDX}', ${clauses}) AS score
         FROM ${MF_TABLE}
-        ORDER BY ${MF_COL} <@> bm25_query('${MF_IDX}', ${clauses})
+        ORDER BY score
         LIMIT 200")
     if ! grep -q "Index Scan using ${MF_IDX} on ${MF_TABLE}" \
             <<<"${plan}" ||
@@ -109,8 +109,7 @@ ${plan}"
 
 # Field-scoped weighted ranking through the public query path, after
 # asserting that it runs as an ordered index scan. bm25_query() names
-# the index, bm25_field() carries one-based field positions and
-# weights, and the ORDER BY anchors on the first key. row_number()
+# the index and bm25_field() names the fields to score. row_number()
 # OVER () captures the emitted order and the matching <@> projection
 # reports that row's float8 score, so the fingerprint covers (rank,
 # CTID, score) rather than a row count, folded to a digest plus a
@@ -124,9 +123,9 @@ mf_rank() {
             SELECT row_number() OVER () AS rank, ctid, score
             FROM (
                 SELECT ctid,
-                       ${MF_COL} <@> bm25_query('${MF_IDX}', $2) AS score
+                       ${MF_TABLE} <@> bm25_query('${MF_IDX}', $2) AS score
                 FROM ${MF_TABLE}
-                ORDER BY ${MF_COL} <@> bm25_query('${MF_IDX}', $2)
+                ORDER BY score
                 LIMIT 200
             ) emitted
         ), folded AS (
@@ -162,10 +161,10 @@ mf_expect_oracle_match() {
                    ROUND(score::numeric, 10) AS score
             FROM (
                 SELECT ctid,
-                       ${MF_COL} <@> bm25_query('${MF_IDX}', ${clauses})
+                       ${MF_TABLE} <@> bm25_query('${MF_IDX}', ${clauses})
                            AS score
                 FROM ${MF_TABLE}
-                ORDER BY ${MF_COL} <@> bm25_query('${MF_IDX}', ${clauses})
+                ORDER BY score
                 LIMIT 200
             ) emitted
         ), oracle_rank AS (

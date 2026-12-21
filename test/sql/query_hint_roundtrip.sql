@@ -26,7 +26,7 @@ $q$, 20) AS explicit_query_roundtrip;
 -- is a runtime expression, so supply its result as a literal.
 SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
     SELECT id FROM hint_copy_docs WHERE id < 100
-    ORDER BY body <@> %L::bm25query LIMIT 20
+    ORDER BY hint_copy_docs <@> %L::bm25rowquery LIMIT 20
 $q$, bm25_query('hint_copy_idx', bm25_field('body', 'common'))),
     20) AS v3_query_roundtrip;
 
@@ -34,7 +34,8 @@ $q$, bm25_query('hint_copy_idx', bm25_field('body', 'common'))),
 SET pg_textsearch.default_limit = 5;
 SELECT count(*) AS n FROM (
     SELECT id FROM hint_copy_docs WHERE id > 900
-    ORDER BY hint_copy_docs <@> bm25_query('hint_copy_idx', bm25_field('body', 'common'))
+    ORDER BY hint_copy_docs <@> bm25_query(
+        'hint_copy_idx', bm25_field('body', 'common'))
     LIMIT 20
 ) hits \gset
 \echo Runtime hits: :n
@@ -45,7 +46,8 @@ RESET pg_textsearch.default_limit;
 -- both when printed and when compared.
 DO $$
 DECLARE
-    query bm25query := bm25_query('hint_copy_idx', bm25_field('body', 'common'));
+    query bm25rowquery := bm25_query(
+        'hint_copy_idx', bm25_field('body', 'common'));
 BEGIN
     FOR size IN 4..19 LOOP
         BEGIN
@@ -56,7 +58,7 @@ BEGIN
         END;
         BEGIN
             PERFORM pg_textsearch_test_query_truncate(query, size,
-                'bm25query_eq(bm25query, bm25query)'::regprocedure);
+                'bm25rowquery_eq(bm25rowquery, bm25rowquery)'::regprocedure);
             RAISE EXCEPTION 'compared a query truncated to % bytes', size;
         EXCEPTION WHEN data_corrupted THEN
             NULL;

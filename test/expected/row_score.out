@@ -44,13 +44,12 @@ SELECT (bm25_query('rs_articles_bm25',
  t
 (1 row)
 
+\set VERBOSITY terse
 SELECT title <@> bm25_query('rs_articles_bm25',
                             bm25_field('body', 'ERR-1042'))
 FROM rs_articles;
-ERROR:  operator does not exist: text <@> bm25rowquery
-LINE 1: SELECT title <@> bm25_query('rs_articles_bm25',
-                     ^
-HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: text <@> bm25rowquery at character 14
+\set VERBOSITY default
 SET enable_seqscan = off;
 -- The row operand orders a BM25 index scan.
 EXPLAIN (COSTS OFF)
@@ -591,12 +590,11 @@ SELECT id FROM rs_articles AS a ORDER BY a <@> 'running' LIMIT 1;
 ERROR:  bm25rowquery input must use the typed field-query format
 LINE 1: SELECT id FROM rs_articles AS a ORDER BY a <@> 'running' LIM...
                                                        ^
+\set VERBOSITY terse
 SELECT id FROM rs_articles AS a
 ORDER BY a <@> to_bm25query('running') LIMIT 1;
-ERROR:  operator does not exist: rs_articles <@> bm25query
-LINE 2: ORDER BY a <@> to_bm25query('running') LIMIT 1;
-                   ^
-HINT:  No operator matches the given name and argument types. You might need to add explicit type casts.
+ERROR:  operator does not exist: rs_articles <@> bm25query at character 44
+\set VERBOSITY default
 SELECT id FROM (SELECT * FROM rs_articles) AS s
 ORDER BY s <@> bm25_query('rs_articles_bm25', bm25_field('title', 'running'))
 LIMIT 1;
