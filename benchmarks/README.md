@@ -323,6 +323,17 @@ reduce routine MS MARCO to 1M instead. The older 2h10 full-corpus run used
 different revisions and an AMD runner, so this is a workload-cost choice,
 not a same-workload speedup claim or calibrated noise threshold.
 
+The [actual no-override default run](https://github.com/timescale/pg_textsearch/actions/runs/50728196050)
+also passed: MS MARCO 1M took **16m30s**, Wikipedia 100K **13m18s**.
+Base was `868746173a59775c3d09607b9289a91efcbe6801`; candidate/harness was
+`81d2190b59d3f33ae77feb3917e4f42598c8e0a0`.
+Both digest-validated reports retained 800 queries, eight full-corpus
+oracles and three passes per arm, plus resource samples and phase markers.
+The VMs exposed different AMD models (9V74 and 7763), reinforcing that
+the runner label does not fix a CPU model. This branch run intentionally
+did not request publication: changed workflow descriptions must reach main
+before that source workflow satisfies the trusted reporter's byte check.
+
 Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 
 | Dataset | Rows / prepared TSV bytes | Queries / returned rows per pass | Comparison job |
