@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797834020325,
+  "lastUpdate": 1797834025209,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -57978,6 +57978,138 @@ window.BENCHMARK_DATA = {
           {
             "name": "msmarco (8.8M docs) - Query Latency After Update VACUUM",
             "value": 6.04,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Kunal Singh",
+            "username": "the-osiris",
+            "email": "91742676+the-osiris@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "868746173a59775c3d09607b9289a91efcbe6801",
+          "message": "Add controlled multi-dataset benchmark comparisons and reliable reporting (#659)\n\n## What this does\n\nAdds manual **base-versus-PR benchmark comparisons**: same runner/corpus\nper pair, isolated PostgreSQL clusters, correctness checks before\ntiming, three warm passes, and result summaries/artifacts. Also fixes\nlegacy metric extraction and failure/publication handling.\n\nDefaults now match nightly: **full MS MARCO (8,841,823 passages) + 100K\nSimple Wikipedia**. Cranfield and 10K performance benchmarks are\ndeprecated; explicit debug/smoke selection and historical nightly series\nremain intact.\n\n## Run it\n\nReview both upstream commits, then use the harness branch (`main` after\nmerge):\n\n```bash\ngh workflow run benchmark.yml --repo timescale/pg_textsearch --ref <harness-branch> \\\n  -f benchmark_suite=compare \\\n  -f compare_base=<base-SHA> -f compare_head=<PR-head-SHA>\n```\n\nOptional `publish_comparison=true` requests a PR comment. Builds remain\nread-only; a separate trusted reporter writes comments. **Reporter\nactivation/live bot-write verification requires deployment to `main`.**\n\n## Evidence and limits\n\n- [Default comparison\npassed](https://github.com/timescale/pg_textsearch/actions/runs/49771625695):\nMS MARCO **2h10m34s**, Wikipedia **13m20s**; both reports independently\nrecomputed. Tested code: `064414a0` vs main `c636671d`; subsequent\ncommit only documents the evidence.\n- 25 tests and both workflow lint checks pass. Default jobs retain\n300-minute step / 330-minute job limits; full English Wikipedia exceeds\nthe runner disk budget.\n- Report-only, not a speedup/regression verdict: fixed base-first order,\none build/arm, uncalibrated noise. Larger-workload correctness uses\neight full-corpus oracles plus returned-score checks and all-query\nparity—not exhaustive standalone top-K validation of all 800 queries. No\nextension runtime changes.\n\nDetails and measured resource costs:\n[`benchmarks/README.md`](benchmarks/README.md).",
+          "timestamp": "2026-12-21T03:57:10Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/868746173a59775c3d09607b9289a91efcbe6801"
+        },
+        "date": 1797834024664,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "msmarco (8.8M docs) - Index Build Time",
+            "value": 143185.504,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 1 Token Query (p50)",
+            "value": 0.54,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 2 Token Query (p50)",
+            "value": 0.98,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 3 Token Query (p50)",
+            "value": 1.89,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 4 Token Query (p50)",
+            "value": 3.02,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 5 Token Query (p50)",
+            "value": 4.98,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 6 Token Query (p50)",
+            "value": 7.64,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 7 Token Query (p50)",
+            "value": 12.04,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - 8+ Token Query (p50)",
+            "value": 19.04,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Throughput (avg ms/query)",
+            "value": 6.88,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Weighted Latency (p50, ms)",
+            "value": 3.25,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Weighted Throughput (avg ms/query)",
+            "value": 4.16,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size",
+            "value": 2432.6,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Partial VACUUM (concentrated delete)",
+            "value": 3340.692,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Full VACUUM (uniform delete)",
+            "value": 10674.884,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Full VACUUM (uniform update)",
+            "value": 5996.958,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Partial VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Full VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Partial VACUUM",
+            "value": 6.52,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Full VACUUM",
+            "value": 6.24,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Index Size After Update VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco (8.8M docs) - Query Latency After Update VACUUM",
+            "value": 6.59,
             "unit": "ms"
           }
         ]
