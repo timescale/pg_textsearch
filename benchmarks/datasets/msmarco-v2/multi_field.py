@@ -147,7 +147,7 @@ DECLARE
 BEGIN
     FOR q IN SELECT * FROM queries ORDER BY ordinal LOOP
         expression := format(
-            'title <@> bm25_query(''pgts_mf_bench.documents_bm25'', '
+            'documents <@> bm25_query(''pgts_mf_bench.documents_bm25'', '
             'bm25_field(''title'', %L, 2.0), bm25_field(''body'', %L, 1.0))',
             q.query_text, q.query_text);
         statement := format(
