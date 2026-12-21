@@ -849,6 +849,7 @@ tp_standalone_prepare_cache(
 		QueryScoreCache	 **slot,
 		MemoryContext	   parent_context,
 		Oid				   index_oid,
+		Relation		   index_rel,
 		TpScoringSnapshot *snapshot,
 		TpIndexMetaPage	  *metap_out,
 		Oid				  *text_config_oid,
@@ -867,7 +868,7 @@ tp_standalone_prepare_cache(
 
 	metap			 = &snapshot->graph->metapage;
 	*metap_out		 = metap;
-	*text_config_oid = metap->text_config_oid;
+	*text_config_oid = tp_resolve_index_text_config(index_rel, metap, false);
 	*total_docs		 = snapshot->total_docs;
 	*avg_doc_len	 = snapshot->avg_doc_len;
 
@@ -1035,6 +1036,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				cache_slot,
 				fcinfo->flinfo->fn_mcxt,
 				index_oid,
+				index_rel,
 				scoring,
 				&metap,
 				&text_config_oid,

@@ -40,6 +40,7 @@
 #include "index/freepage.h"
 #include "index/metapage.h"
 #include "index/registry.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/chain_source.h"
 #include "memtable/log.h"
@@ -818,6 +819,25 @@ tp_truncate_dead_pages(Relation index)
 }
 
 /*
+ * Reject relations whose storage is not a BM25 metapage before opening
+ * index state: other access methods would surface as metapage corruption,
+ * and partitioned parents have no storage at all.
+ */
+static void
+tp_require_physical_bm25_index(Oid index_oid, const char *index_name)
+{
+	if (!tp_is_bm25_index(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a bm25 index", index_name)));
+	if (get_rel_relkind(index_oid) == RELKIND_PARTITIONED_INDEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is a partitioned bm25 index", index_name),
+				 errhint("Use a physical partition index instead.")));
+}
+
+/*
  * tp_spill_memtable - Force memtable flush to disk segment
  *
  * This function allows manual triggering of segment writes.
@@ -857,6 +877,8 @@ tp_spill_memtable(PG_FUNCTION_ARGS)
 	/* Check that caller owns the index */
 	if (!object_ownercheck(RelationRelationId, index_oid, GetUserId()))
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_INDEX, index_name);
+
+	tp_require_physical_bm25_index(index_oid, index_name);
 
 	/* Open the index */
 	index_rel = index_open(index_oid, RowExclusiveLock);
@@ -947,6 +969,8 @@ tp_force_merge(PG_FUNCTION_ARGS)
 	/* Check that caller owns the index */
 	if (!object_ownercheck(RelationRelationId, index_oid, GetUserId()))
 		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_INDEX, index_name);
+
+	tp_require_physical_bm25_index(index_oid, index_name);
 
 	index_rel = index_open(index_oid, RowExclusiveLock);
 
@@ -1075,10 +1099,15 @@ static void
 tp_build_init_metapage(
 		Relation index, Oid text_config_oid, double k1, double b)
 {
+	NameData		  text_config_schema;
+	NameData		  text_config_name;
 	Buffer			  metabuf;
 	GenericXLogState *state;
 	Page			  metapage;
 	TpIndexMetaPage	  metap;
+
+	tp_text_config_qualified_name(
+			text_config_oid, &text_config_schema, &text_config_name);
 
 	/* Initialize metapage */
 	metabuf = ReadBuffer(index, P_NEW);
@@ -1089,7 +1118,8 @@ tp_build_init_metapage(
 	metapage =
 			GenericXLogRegisterBuffer(state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-	tp_init_metapage(metapage, text_config_oid);
+	tp_init_metapage(
+			metapage, text_config_oid, &text_config_schema, &text_config_name);
 	metap	  = (TpIndexMetaPage)PageGetContents(metapage);
 	metap->k1 = k1;
 	metap->b  = b;
@@ -1951,6 +1981,8 @@ tp_buildempty(Relation index)
 	TpIndexMetaPage metap;
 	char		   *text_config_name = NULL;
 	Oid				text_config_oid	 = InvalidOid;
+	NameData		text_config_schema;
+	NameData		qualified_config_name;
 
 	/* Extract options from index */
 	options = (TpOptions *)index->rd_options;
@@ -1990,6 +2022,9 @@ tp_buildempty(Relation index)
 						 "bm25(column) WITH (text_config='english')")));
 	}
 
+	tp_text_config_qualified_name(
+			text_config_oid, &text_config_schema, &qualified_config_name);
+
 	/* Create and initialize the metapage */
 	metabuf = ReadBufferExtended(index, INIT_FORKNUM, P_NEW, RBM_NORMAL, NULL);
 	Assert(BufferGetBlockNumber(metabuf) == TP_METAPAGE_BLKNO);
@@ -2002,7 +2037,11 @@ tp_buildempty(Relation index)
 		metapage = GenericXLogRegisterBuffer(
 				state, metabuf, GENERIC_XLOG_FULL_IMAGE);
 
-		tp_init_metapage(metapage, text_config_oid);
+		tp_init_metapage(
+				metapage,
+				text_config_oid,
+				&text_config_schema,
+				&qualified_config_name);
 
 		/* Set additional parameters after init */
 		metap	  = (TpIndexMetaPage)PageGetContents(metapage);

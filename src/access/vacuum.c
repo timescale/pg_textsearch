@@ -37,6 +37,7 @@
 #include "debug/injection.h"
 #include "index/freepage.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/page.h"
 #include "segment/alive_bitset.h"
@@ -573,7 +574,7 @@ tp_vacuum_rebuild_segment(
 	{
 		TpIndexMetaPage mp = tp_get_metapage(index);
 
-		text_config_oid = mp->text_config_oid;
+		text_config_oid = tp_resolve_index_text_config(index, mp, false);
 		pfree(mp);
 	}
 
