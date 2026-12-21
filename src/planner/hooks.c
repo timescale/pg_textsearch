@@ -3166,15 +3166,18 @@ ranked_field_text(Expr *input)
 
 /*
  * A ranked first-field clause reads a NULL row as the index's empty field,
- * as bind_ranked_field_input() does for a later field.
+ * as bind_ranked_field_input() does for a later field. A multi-clause
+ * fallback must reach the scorer's error even if the first key is NULL.
  */
 static void
 bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
 {
 	CoalesceExpr *nonnull;
 
-	if (!ranked || query == NULL || !tpquery_is_multifield(query) ||
-		tpquery_get_clause(query, 0).field_id != 0)
+	if (query == NULL || !tpquery_is_multifield(query))
+		return;
+	if (tpquery_clause_count(query) == 1 &&
+		(!ranked || tpquery_get_validated_clause(query, 0).field_id != 0))
 		return;
 	nonnull = ranked_field_text(linitial(op->args));
 	if (nonnull != NULL)
@@ -4222,6 +4225,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	{
 		PartitionScoreContext rowcontext = *context;
 
+		/* WHERE and JOIN quals are never projections of the sort key. */
+		rowcontext.scalar	 = true;
 		rowcontext.row_level = true;
 		return bind_partition_score_mutator(node, &rowcontext);
 	}

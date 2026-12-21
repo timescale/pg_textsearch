@@ -98,6 +98,29 @@ strip_relabel(Node *node)
 /* Clause count of a query operand whose clauses cannot be inspected. */
 #define CLAUSES_UNKNOWN (-1)
 
+/* Core has not reordered named arguments yet. */
+static Node *
+call_arg(FuncExpr *call, int position)
+{
+	ListCell *lc;
+
+	foreach (lc, call->args)
+	{
+		Node *arg = lfirst(lc);
+
+		if (IsA(arg, NamedArgExpr))
+		{
+			NamedArgExpr *named = (NamedArgExpr *)arg;
+
+			if (named->argnumber == position)
+				return strip_relabel((Node *)named->arg);
+		}
+		else if (foreach_current_index(lc) == position)
+			return strip_relabel(arg);
+	}
+	return NULL;
+}
+
 /*
  * The field name of a bm25_field() clause, or NULL if it is not a constant.
  * Lowering runs before constant folding and must not evaluate expressions
@@ -106,31 +129,17 @@ strip_relabel(Node *node)
 static char *
 clause_field_name(Node *field, const TpRowScoreOids *oids)
 {
-	ListCell *lc;
+	Node *arg;
 
 	field = strip_relabel(field);
 	if (!IsA(field, FuncExpr) ||
 		((FuncExpr *)field)->funcid != oids->bm25_field_func)
 		return NULL;
-	foreach (lc, ((FuncExpr *)field)->args)
-	{
-		Node *arg = lfirst(lc);
-
-		if (IsA(arg, NamedArgExpr))
-		{
-			NamedArgExpr *named = (NamedArgExpr *)arg;
-
-			if (named->argnumber != 0)
-				continue;
-			arg = (Node *)named->arg;
-		}
-		arg = strip_relabel(arg);
-		if (!IsA(arg, Const) || ((Const *)arg)->constisnull ||
-			((Const *)arg)->consttype != TEXTOID)
-			return NULL;
-		return TextDatumGetCString(((Const *)arg)->constvalue);
-	}
-	return NULL;
+	arg = call_arg((FuncExpr *)field, 0);
+	if (arg == NULL || !IsA(arg, Const) || ((Const *)arg)->constisnull ||
+		((Const *)arg)->consttype != TEXTOID)
+		return NULL;
+	return TextDatumGetCString(((Const *)arg)->constvalue);
 }
 
 /*
@@ -161,10 +170,10 @@ row_score_index(
 		((FuncExpr *)query)->funcid == oids->bm25_query_func)
 	{
 		FuncExpr *call	= (FuncExpr *)query;
-		Node	 *array = strip_relabel(lsecond(call->args));
+		Node	 *array = call_arg(call, 1);
 
-		name = linitial(call->args);
-		if (IsA(array, ArrayExpr))
+		name = call_arg(call, 0);
+		if (array && IsA(array, ArrayExpr))
 		{
 			List *elements = ((ArrayExpr *)array)->elements;
 
@@ -178,7 +187,7 @@ row_score_index(
 	else if (
 			IsA(query, FuncExpr) &&
 			((FuncExpr *)query)->funcid == oids->to_bm25query_func)
-		name = lsecond(((FuncExpr *)query)->args);
+		name = call_arg((FuncExpr *)query, 1);
 	else if (
 			IsA(query, Const) &&
 			((Const *)query)->consttype == oids->query_type &&
@@ -196,7 +205,6 @@ row_score_index(
 		return index_oid;
 	}
 
-	name = strip_relabel(name);
 	if (name == NULL || !IsA(name, Const) || ((Const *)name)->constisnull)
 		return InvalidOid;
 
@@ -393,22 +401,14 @@ bind_index_name(Node *query, Oid index_oid, const TpRowScoreOids *oids)
 	else
 		return query;
 
-	if (name_arg < 0 || name_arg >= list_length(call->args))
-		return query;
-	name = (Const *)strip_relabel(list_nth(call->args, name_arg));
-	if (!IsA(name, Const) || name->constisnull)
+	name = (Const *)call_arg(call, name_arg);
+	if (name == NULL || !IsA(name, Const) || name->constisnull)
 		return query;
 	qualified = quote_qualified_identifier(
 			get_namespace_name(get_rel_namespace(index_oid)),
 			get_rel_name(index_oid));
-	list_nth_cell(call->args, name_arg)->ptr_value = makeConst(
-			TEXTOID,
-			-1,
-			exprCollation((Node *)name),
-			-1,
-			CStringGetTextDatum(qualified),
-			false,
-			false);
+	/* lower_mutator copied this Const. Keep any named argument wrapper. */
+	name->constvalue = CStringGetTextDatum(qualified);
 	return query;
 }
 

@@ -46,12 +46,13 @@ ORDER BY a <@> bm25_query('rs_articles_bm25',
                           bm25_field('body', 'ERR-1042'))
 LIMIT 10;
 
--- Same rows and scores as the first-key anchor it lowers to.
+-- Positional and named constructors must give the same hits and scores.
 SELECT * FROM (
     SELECT a.id,
-           a <@> bm25_query('rs_articles_bm25',
-                            bm25_field('title', 'running', 2.0),
-                            bm25_field('body', 'ERR-1042')) AS score
+           a <@> bm25_query(index_name => 'rs_articles_bm25',
+               VARIADIC clauses => ARRAY[
+                   bm25_field('title', 'running', 2.0),
+                   bm25_field('body', 'ERR-1042')]) AS score
     FROM rs_articles AS a
     ORDER BY score
     LIMIT 10) AS ranked
@@ -79,9 +80,9 @@ ORDER BY score, id;
 SELECT id,
        round((a <@> bm25_query('rs_articles_bm25',
                                bm25_field('body', 'ERR-1042')))::numeric, 4) AS row_score,
-       round((a <@> bm25_query('rs_articles_bm25',
-           bm25_field(query_text => 'ERR-1042',
-                      field_name => 'body')))::numeric, 4) AS field_score
+       round((a <@> bm25_query(index_name => 'rs_articles_bm25',
+           VARIADIC clauses => ARRAY[bm25_field(query_text => 'ERR-1042',
+               field_name => 'body')]))::numeric, 4) AS field_score
 FROM rs_articles AS a
 ORDER BY id;
 
@@ -93,6 +94,25 @@ SELECT id,
                                bm25_field('body', 'ERR-1042')))::numeric, 4) AS score
 FROM rs_articles AS a
 ORDER BY a <@> bm25_query('rs_articles_bm25', bm25_field('body', 'ERR-1042')), id;
+
+-- The same score in a predicate stays standalone: NULL, not ranked zero.
+CREATE TABLE rs_null (id int, title text, body text);
+INSERT INTO rs_null VALUES (1, NULL, 'running');
+CREATE INDEX rs_null_idx ON rs_null USING bm25 (title, body)
+    WITH (text_config = 'english');
+SELECT a.id, a <@> bm25_query('rs_null_idx',
+                              bm25_field('title', 'running')) AS score
+FROM rs_null a JOIN (VALUES (1)) x(id) ON a.id = x.id AND
+    (a <@> bm25_query('rs_null_idx', bm25_field('title', 'running'))) IS NULL
+WHERE (a <@> bm25_query('rs_null_idx', bm25_field('title', 'running'))) IS NULL
+ORDER BY score DESC \gset
+\echo NULL title: :id :score
+-- A NULL first key must not hide an unsupported multi-clause score.
+SELECT bm25_query('rs_null_idx', bm25_field('body', 'run'),
+                  bm25_field('title', 'run'))::text AS clauses \gset
+SELECT a.id FROM rs_null a ORDER BY a <@> :'clauses'::bm25rowquery;
+SELECT a <@> :'clauses'::bm25rowquery FROM rs_null a;
+DROP TABLE rs_null;
 RESET enable_indexscan;
 SET enable_seqscan = off;
 
@@ -140,6 +160,11 @@ SELECT id FROM rs_articles AS a ORDER BY a <@> $1 LIMIT 3;
 EXECUTE rs_ambiguous(
     bm25_query('rs_articles_bm25', bm25_field('body', 'ERR-1042')));
 DEALLOCATE rs_ambiguous;
+SELECT id FROM rs_articles a ORDER BY a <@> bm25_query(
+    index_name => 'rs_articles_bm25',
+    VARIADIC clauses => ARRAY[bm25_field('title', 'gardening')])
+LIMIT 1 \gset
+\echo Named index: :id
 DROP INDEX rs_articles_bm25_second;
 
 -- A uniquely selected index must still reject a query for another index.
@@ -368,11 +393,10 @@ EXECUTE rs_ranked_field('body');
 DEALLOCATE rs_ranked_field;
 
 -- RETURNING OLD and NEW (PostgreSQL 18+) score their own versions of the
--- row; OLD agrees with the old field's score.
+-- row. Only the old body matches.
 DO $$
 DECLARE
     old_score float8;
-    old_body_score float8;
     new_score float8;
 BEGIN
     IF current_setting('server_version_num')::int < 180000 THEN
@@ -382,15 +406,12 @@ BEGIN
         UPDATE rs_articles SET body = 'nothing relevant' WHERE id = 1
         RETURNING old <@> bm25_query('rs_articles_bm25',
                                      bm25_field('body', 'ERR-1042')),
-                  old <@> bm25_query('rs_articles_bm25',
-                                          bm25_field('body', 'ERR-1042')),
                   new <@> bm25_query('rs_articles_bm25',
                                      bm25_field('body', 'ERR-1042'))
-    $query$ INTO old_score, old_body_score, new_score;
-    IF old_score IS DISTINCT FROM old_body_score OR old_score >= 0 OR
-       new_score <> 0 THEN
-        RAISE EXCEPTION 'RETURNING scored the wrong row: old %, old.body %, new %',
-            old_score, old_body_score, new_score;
+    $query$ INTO old_score, new_score;
+    IF old_score IS NULL OR old_score >= 0 OR new_score IS DISTINCT FROM 0 THEN
+        RAISE EXCEPTION 'RETURNING scored the wrong row: old %, new %',
+            old_score, new_score;
     END IF;
     RAISE EXCEPTION USING ERRCODE = 'P0004', MESSAGE = 'rollback';
 EXCEPTION WHEN assert_failure THEN
