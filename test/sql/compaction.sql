@@ -89,6 +89,8 @@ SELECT bm25_test_cache_source('compaction_partitioned_idx', 'none');
 SELECT bm25_test_chain_source('compaction_partitioned_idx', 'none');
 SELECT bm25_test_recycle_tombstone_head('compaction_partitioned_idx');
 SELECT bm25_test_corrupt_tombstone_head('compaction_partitioned_idx');
+SELECT * FROM bm25_test_metapage_fields('compaction_partitioned_idx');
+SELECT * FROM bm25_test_score_fields('compaction_partitioned_idx', '0:1:run');
 SELECT array_length(bm25_level_counts(i.inhrelid), 1) = 8
        AS partition_leaf_counts_supported
 FROM pg_inherits i

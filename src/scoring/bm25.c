@@ -1101,7 +1101,7 @@ tp_test_score_fields_impl(FunctionCallInfo fcinfo, bool optimized)
 				 errmsg("bm25 scoring result limit must be between 1 and %d",
 						TP_MAX_INITIAL_QUERY_LIMIT)));
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),

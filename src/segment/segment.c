@@ -746,7 +746,7 @@ tp_segment_read_field_stats(
 static Relation
 tp_test_open_index(const char *index_name)
 {
-	Oid oid = tp_resolve_index_name_shared(index_name);
+	Oid oid = tp_resolve_physical_index_name(index_name);
 
 	if (!OidIsValid(oid))
 		ereport(ERROR,

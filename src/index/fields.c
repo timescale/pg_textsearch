@@ -263,7 +263,7 @@ bm25_test_metapage_fields(PG_FUNCTION_ARGS)
 	TpIndexMetaPage metap;
 	uint16			i;
 
-	index_oid = tp_resolve_index_name_shared(index_name);
+	index_oid = tp_resolve_physical_index_name(index_name);
 	if (!OidIsValid(index_oid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_OBJECT),
