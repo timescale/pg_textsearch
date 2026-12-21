@@ -155,6 +155,40 @@ tp_resolve_index_name_shared(const char *index_name)
 }
 
 /*
+ * Reject relations whose storage is not a BM25 metapage before opening
+ * index state: other access methods would surface as metapage corruption,
+ * and partitioned parents have no storage at all.
+ */
+void
+tp_require_physical_bm25_index(Oid index_oid, const char *index_name)
+{
+	if (!tp_is_bm25_index(index_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a bm25 index", index_name)));
+	if (get_rel_relkind(index_oid) == RELKIND_PARTITIONED_INDEX)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is a partitioned bm25 index", index_name),
+				 errhint("Use a physical partition index instead.")));
+}
+
+/*
+ * Like tp_resolve_index_name_shared(), for callers that read the index's
+ * own storage.
+ */
+Oid
+tp_resolve_physical_index_name(const char *index_name)
+{
+	Oid index_oid = tp_resolve_index_name_shared(index_name);
+
+	if (OidIsValid(index_oid))
+		tp_require_physical_bm25_index(index_oid, index_name);
+
+	return index_oid;
+}
+
+/*
  * Enforce that the current user may read the contents of the given BM25
  * index before any index-derived data is returned.
  *
