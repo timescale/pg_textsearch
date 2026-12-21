@@ -4142,7 +4142,8 @@ bind_partition_score_mutator(Node *node, void *arg)
 	bool				   ranked;
 	bool				   unbound;
 	bool				   shared;
-	bool				   anchored = false;
+	bool				   anchored	   = false;
+	bool				   null_anchor = false;
 	bool				   scalar_set;
 	Expr				  *bound_field = NULL;
 	bool				   needs_context;
@@ -4251,12 +4252,19 @@ bind_partition_score_mutator(Node *node, void *arg)
 	if (context->query && is_bm25_score_opexpr(node, context->oids))
 	{
 		Query *owner   = context->query;
-		Node  *left	   = strip_relabels(linitial(((OpExpr *)node)->args));
+		List  *args	   = ((OpExpr *)node)->args;
+		Node  *left	   = strip_relabels(linitial(args));
 		Var	  *source  = (Var *)group_input(owner, left);
 		bool   grouped = !context->row_level && !context->group_key &&
 					   owner->groupClause;
 		bool projected = false;
 
+		/* A constant NULL key has no row source. Use the non-strict
+		 * anchor scorer before core can fold the entire ranking to NULL. */
+		null_anchor = ranked && IsA(left, Const) &&
+					  ((Const *)left)->constisnull &&
+					  exprType(strip_relabels(lsecond(args))) ==
+							  context->oids->rowquery_type_oid;
 		if (!IsA(source, Var))
 		{
 			ScoreSourceContext input = {0};
@@ -4455,10 +4463,10 @@ bind_partition_score_mutator(Node *node, void *arg)
 		  (scalar_set || (query && tpquery_is_multifield(query)))) ||
 		 (needs_context && context->query->groupClause != NIL)))
 		return scalar_score_call(op);
-	if (!needs_context && !table_expr && !group_anchor)
+	if (!needs_context && !table_expr && !group_anchor && !null_anchor)
 		return node;
-	if (!group_anchor && !table_expr && context->query != NULL &&
-		!context->row_level && !unbound && !shared &&
+	if (!group_anchor && !table_expr && !null_anchor &&
+		context->query != NULL && !context->row_level && !unbound && !shared &&
 		(context->query->hasAggs || context->query->groupClause != NIL))
 		return node;
 

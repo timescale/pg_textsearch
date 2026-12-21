@@ -195,7 +195,8 @@ ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
 DETAIL:  The supplied bm25rowquery has 2 clauses.
 HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
 -- A constant expression has no source column for the non-strict scorer.
-CREATE INDEX rs_null_expr ON rs_null USING bm25 ((NULL::text), title, body)
+CREATE INDEX rs_null_expr ON rs_null
+    USING bm25 ((lower(NULL::text)), title, body)
     WITH (text_config = 'english');
 UPDATE rs_null a SET body = 'changed'
 WHERE (a <@> bm25_query('rs_null_expr', bm25_field('title', 'run'),
@@ -203,6 +204,18 @@ WHERE (a <@> bm25_query('rs_null_expr', bm25_field('title', 'run'),
 ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
 DETAIL:  The supplied bm25rowquery has 2 clauses.
 HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+-- Core must not fold the ranked literal to NULL before checking its clauses.
+SELECT bm25_query('rs_null_expr', bm25_field('lower', 'run'))::text AS first,
+       bm25_query('rs_null_expr', bm25_field('title', 'run'),
+                  bm25_field('body', 'run'))::text AS multi \gset
+SELECT a.id FROM rs_null a ORDER BY a <@> :'multi'::bm25rowquery FOR UPDATE;
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
+HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+SELECT a <@> :'first'::bm25rowquery AS score
+FROM rs_null a GROUP BY a.id ORDER BY score DESC LIMIT 1 \gset
+\echo Ranked constant NULL: :score
+Ranked constant NULL: 0
 SELECT string_agg(body, ',' ORDER BY id) AS bodies FROM rs_null \gset
 \echo Unchanged bodies: :bodies
 Unchanged bodies: running,new
