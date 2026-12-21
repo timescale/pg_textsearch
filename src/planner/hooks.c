@@ -3174,11 +3174,16 @@ bind_empty_first_field(OpExpr *op, TpQuery *query, bool ranked)
 {
 	CoalesceExpr *nonnull;
 
-	if (query == NULL || !tpquery_is_multifield(query))
-		return;
-	if (tpquery_clause_count(query) == 1 &&
-		(!ranked || tpquery_get_validated_clause(query, 0).field_id != 0))
-		return;
+	if (op->location == TP_MULTICLAUSE_SCORE_LOCATION)
+		op->location = -1;
+	else
+	{
+		if (!ranked || query == NULL || !tpquery_is_multifield(query))
+			return;
+		if (tpquery_clause_count(query) == 1 &&
+			tpquery_get_validated_clause(query, 0).field_id != 0)
+			return;
+	}
 	nonnull = ranked_field_text(linitial(op->args));
 	if (nonnull != NULL)
 		linitial(op->args) = nonnull;
@@ -4437,23 +4442,11 @@ bind_partition_score_mutator(Node *node, void *arg)
 		((query->flags & TPQUERY_FLAG_FIELD_INPUT) ||
 		 (ranked && score_needs_field_input(op, context->oids))))
 		bound_field = bind_ranked_field_input(op, query, context);
-	if (context->plan && ranked)
-		bind_empty_first_field(op, query, true);
-	else if (
-			context->query && !ranked &&
-			is_bm25_score_opexpr(node, context->oids))
-	{
-		/*
-		 * Guard standalone literals before core splits off ON CONFLICT,
-		 * MERGE and RETURNING. The row-to-scalar relabel is still present.
-		 */
-		Const *value = (Const *)strip_relabels(lsecond(op->args));
-
-		if (IsA(value, Const) && !value->constisnull &&
-			value->consttype == context->oids->rowquery_type_oid)
-			bind_empty_first_field(
-					op, (TpQuery *)PG_DETOAST_DATUM(value->constvalue), false);
-	}
+	/* Guard standalone scores before core splits off ON CONFLICT, MERGE
+	 * and RETURNING. Keep ranked keys intact until index path selection. */
+	if ((context->plan && ranked) ||
+		(context->query && op->location == TP_MULTICLAUSE_SCORE_LOCATION))
+		bind_empty_first_field(op, query, ranked);
 	/* Core may sort a set input to compare it, even when the user's
 	 * ordering does not rank that input. Keep scalar keys off index paths. */
 	if (!table_expr && !group_anchor && !context->row_level &&

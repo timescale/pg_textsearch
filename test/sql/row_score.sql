@@ -123,6 +123,12 @@ ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body
 WHERE (a <@> :'clauses'::bm25rowquery) IS NULL;
 MERGE INTO rs_null a USING (VALUES (1)) s(id) ON a.id = s.id
 WHEN MATCHED THEN UPDATE SET body = (a <@> :'clauses'::bm25rowquery)::text;
+-- A constant expression has no source column for the non-strict scorer.
+CREATE INDEX rs_null_expr ON rs_null USING bm25 ((NULL::text), title, body)
+    WITH (text_config = 'english');
+UPDATE rs_null a SET body = 'changed'
+WHERE (a <@> bm25_query('rs_null_expr', bm25_field('title', 'run'),
+                        bm25_field('body', 'run'))) IS NULL;
 SELECT string_agg(body, ',' ORDER BY id) AS bodies FROM rs_null \gset
 \echo Unchanged bodies: :bodies
 DROP TABLE rs_null;

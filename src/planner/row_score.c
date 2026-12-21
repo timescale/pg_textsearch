@@ -646,7 +646,8 @@ lower_row_score(OpExpr *op, bool ranking, LowerContext *cxt)
 				collation);
 	}
 	score->opfuncid = get_opcode(opno);
-	score->location = op->location;
+	score->location = clauses > 1 ? TP_MULTICLAUSE_SCORE_LOCATION
+								  : op->location;
 	return (Node *)score;
 }
 

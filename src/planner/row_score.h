@@ -10,6 +10,10 @@
 
 #include <nodes/parsenodes.h>
 
+/* Preserve the clause count distinction until hooks.c assigns ranking roles.
+ * A location survives copies without changing expression equality. */
+#define TP_MULTICLAUSE_SCORE_LOCATION (-0x7b27)
+
 typedef struct TpRowScoreOids
 {
 	Oid row_operator;		/* record <@> bm25rowquery */
