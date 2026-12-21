@@ -104,7 +104,8 @@ DROP TABLE vacuum_allgone;
 -- Test 3: Multi-level segments with deletions
 -- ================================================================
 
-SET pg_textsearch.memtable_pages_threshold = 1;
+SET pg_textsearch.memtable_pages_threshold = 0;
+SET pg_textsearch.segments_per_level = 2;
 
 CREATE TABLE vacuum_multilevel (
     id serial PRIMARY KEY,
@@ -114,18 +115,28 @@ CREATE INDEX vacuum_multilevel_idx
     ON vacuum_multilevel USING bm25(content)
     WITH (text_config = 'english');
 
--- Insert enough to create L0 segments and trigger compaction to L1
-INSERT INTO vacuum_multilevel (content)
-SELECT 'multilevel test document number ' || i ||
-       ' with keyword searchterm'
-FROM generate_series(1, 2000) AS i;
+-- Spill three L0 segments; inline compaction merges the first two into L1
+-- and leaves the third at L0.
+DO $$
+BEGIN
+    FOR batch IN 0..2 LOOP
+        INSERT INTO vacuum_multilevel (content)
+        SELECT 'multilevel test document number ' || i ||
+               ' with keyword searchterm'
+        FROM generate_series(batch * 700 + 1,
+                             least((batch + 1) * 700, 2000)) AS i;
+        PERFORM bm25_spill_index('vacuum_multilevel_idx');
+    END LOOP;
+END
+$$;
 
 -- Verify we have segments at multiple levels
-SELECT bm25_summarize_index('vacuum_multilevel_idx') ~ 'L1'
-    AS has_l1_segments;
+SELECT bm25_level_counts('vacuum_multilevel_idx'::regclass) =
+           ARRAY[1, 1, 0, 0, 0, 0, 0, 0]
+       AS has_l0_and_l1_segments;
 
--- Delete half
-DELETE FROM vacuum_multilevel WHERE id <= 1000;
+-- Delete half, from both levels
+DELETE FROM vacuum_multilevel WHERE id % 2 = 0;
 VACUUM vacuum_multilevel;
 
 -- Verify remaining docs are searchable via index scan
@@ -138,6 +149,7 @@ FROM (
 ) sub;
 
 RESET pg_textsearch.memtable_pages_threshold;
+RESET pg_textsearch.segments_per_level;
 DROP TABLE vacuum_multilevel;
 
 -- ================================================================
