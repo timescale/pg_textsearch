@@ -4670,7 +4670,9 @@ reject_returning_field_mutator(Node *node, void *arg)
 		  score_needs_field_input((OpExpr *)node, oids))))
 		tp_report_cannot_bind_error();
 	node = expression_tree_mutator(node, reject_returning_field_mutator, oids);
-	if (IsA(node, FuncExpr))
+	if (query != NULL)
+		bind_empty_first_field((OpExpr *)node, query, false);
+	else if (IsA(node, FuncExpr))
 	{
 		FuncExpr *func = (FuncExpr *)node;
 

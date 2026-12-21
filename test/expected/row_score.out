@@ -171,6 +171,10 @@ SELECT a <@> :'clauses'::bm25rowquery FROM rs_null a;
 ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
 DETAIL:  The supplied bm25rowquery has 2 clauses.
 HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
+UPDATE rs_null AS a SET id = id RETURNING a <@> :'clauses'::bm25rowquery;
+ERROR:  standalone scoring with a bm25rowquery requires exactly one field clause
+DETAIL:  The supplied bm25rowquery has 2 clauses.
+HINT:  Use a single bm25_field() clause.  A multi-clause query can only order a BM25 index scan, repeated unchanged in the select list if at all, and not under FOR UPDATE, FOR SHARE, UPDATE, DELETE or MERGE.
 DROP TABLE rs_null;
 RESET enable_indexscan;
 SET enable_seqscan = off;

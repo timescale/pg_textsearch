@@ -112,6 +112,7 @@ SELECT bm25_query('rs_null_idx', bm25_field('body', 'run'),
                   bm25_field('title', 'run'))::text AS clauses \gset
 SELECT a.id FROM rs_null a ORDER BY a <@> :'clauses'::bm25rowquery;
 SELECT a <@> :'clauses'::bm25rowquery FROM rs_null a;
+UPDATE rs_null AS a SET id = id RETURNING a <@> :'clauses'::bm25rowquery;
 DROP TABLE rs_null;
 RESET enable_indexscan;
 SET enable_seqscan = off;
