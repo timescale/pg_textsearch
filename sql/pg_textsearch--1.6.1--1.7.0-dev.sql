@@ -89,6 +89,13 @@ RETURNS @extschema@.bm25rowquery
 AS 'MODULE_PATHNAME', 'bm25_query'
 LANGUAGE C STABLE PARALLEL SAFE;
 
+-- The planner checks opaque row queries against their expression index.
+CREATE FUNCTION @extschema@.bm25_check_row_index(
+    @extschema@.bm25rowquery, regclass)
+RETURNS @extschema@.bm25rowquery
+AS 'MODULE_PATHNAME', 'bm25_check_row_index'
+LANGUAGE C STABLE STRICT PARALLEL SAFE;
+
 CREATE FUNCTION @extschema@.bm25rowquery_eq(
     @extschema@.bm25rowquery, @extschema@.bm25rowquery)
 RETURNS boolean

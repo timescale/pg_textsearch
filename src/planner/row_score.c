@@ -106,17 +106,31 @@ strip_relabel(Node *node)
 static char *
 clause_field_name(Node *field, const TpRowScoreOids *oids)
 {
-	Node *arg;
+	ListCell *lc;
 
 	field = strip_relabel(field);
 	if (!IsA(field, FuncExpr) ||
 		((FuncExpr *)field)->funcid != oids->bm25_field_func)
 		return NULL;
-	arg = strip_relabel(linitial(((FuncExpr *)field)->args));
-	if (!IsA(arg, Const) || ((Const *)arg)->constisnull ||
-		((Const *)arg)->consttype != TEXTOID)
-		return NULL;
-	return TextDatumGetCString(((Const *)arg)->constvalue);
+	foreach (lc, ((FuncExpr *)field)->args)
+	{
+		Node *arg = lfirst(lc);
+
+		if (IsA(arg, NamedArgExpr))
+		{
+			NamedArgExpr *named = (NamedArgExpr *)arg;
+
+			if (named->argnumber != 0)
+				continue;
+			arg = (Node *)named->arg;
+		}
+		arg = strip_relabel(arg);
+		if (!IsA(arg, Const) || ((Const *)arg)->constisnull ||
+			((Const *)arg)->consttype != TEXTOID)
+			return NULL;
+		return TextDatumGetCString(((Const *)arg)->constvalue);
+	}
+	return NULL;
 }
 
 /*
@@ -398,6 +412,26 @@ bind_index_name(Node *query, Oid index_oid, const TpRowScoreOids *oids)
 	return query;
 }
 
+/*
+ * An expression key has no column number for a heap sort to validate.
+ * Check an opaque row query against the index we took the expression
+ * from, without evaluating the query twice or changing the index key.
+ */
+PG_FUNCTION_INFO_V1(bm25_check_row_index);
+
+Datum
+bm25_check_row_index(PG_FUNCTION_ARGS)
+{
+	TpQuery *query = (TpQuery *)PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+
+	if (!tpquery_is_multifield(query) ||
+		get_tpquery_index_oid(query) != PG_GETARG_OID(1))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("tpquery index mismatch")));
+	PG_RETURN_POINTER(query);
+}
+
 static Node *
 lower_row_score(OpExpr *op, bool ranking, LowerContext *cxt)
 {
@@ -406,6 +440,7 @@ lower_row_score(OpExpr *op, bool ranking, LowerContext *cxt)
 	Query		   *owner;
 	RangeTblEntry  *rte;
 	Oid				index_oid;
+	bool			opaque;
 	Oid				heap_oid;
 	Relation		index;
 	int				clauses;
@@ -446,7 +481,8 @@ lower_row_score(OpExpr *op, bool ranking, LowerContext *cxt)
 	 */
 	index_oid = row_score_index(
 			lsecond(op->args), cxt->oids, &clauses, &field_name, &position);
-	if (!OidIsValid(index_oid))
+	opaque = !OidIsValid(index_oid);
+	if (opaque)
 	{
 		bool ambiguous;
 
@@ -541,7 +577,28 @@ lower_row_score(OpExpr *op, bool ranking, LowerContext *cxt)
 		position <= IndexRelationGetNumberOfKeyAttributes(index))
 		keyno = position - 1;
 
-	key		   = index_key_expr(index, keyno, &retarget);
+	key = index_key_expr(index, keyno, &retarget);
+	if (opaque && index->rd_index->indkey.values[keyno] == 0)
+	{
+		Const *expected = makeConst(
+				REGCLASSOID,
+				-1,
+				InvalidOid,
+				sizeof(Oid),
+				ObjectIdGetDatum(index_oid),
+				false,
+				true);
+
+		if (!OidIsValid(cxt->oids->check_index_func))
+			tp_report_cannot_bind_error();
+		lsecond(op->args) = makeFuncExpr(
+				cxt->oids->check_index_func,
+				cxt->oids->query_type,
+				list_make2(lsecond(op->args), expected),
+				InvalidOid,
+				InvalidOid,
+				COERCE_EXPLICIT_CALL);
+	}
 	input_type = index->rd_opcintype[keyno];
 	key_type   = exprType((Node *)key);
 	if (key_type != input_type)

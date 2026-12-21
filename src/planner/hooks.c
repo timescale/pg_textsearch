@@ -112,6 +112,7 @@ typedef struct BM25OidCache
 	Oid record_tpquery_operator_oid;
 	Oid bm25_field_func_oid;
 	Oid bm25_query_func_oid;
+	Oid check_row_index_func_oid;
 	Oid to_bm25query_func_oid;
 	Oid score_stub_func_oid; /* bm25_get_current_score(internal), else () */
 	Oid partition_score_func_oid;
@@ -292,6 +293,17 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
 	if (OidIsValid(cache->rowquery_type_oid))
+	{
+		Oid		   args[]	= {cache->rowquery_type_oid, REGCLASSOID};
+		oidvector *argtypes = buildoidvector(args, lengthof(args));
+
+		cache->check_row_index_func_oid = GetSysCacheOid3(
+				PROCNAMEARGSNSP,
+				Anum_pg_proc_oid,
+				CStringGetDatum("bm25_check_row_index"),
+				PointerGetDatum(argtypes),
+				ObjectIdGetDatum(schema_oid));
+		pfree(argtypes);
 		cache->record_tpquery_operator_oid = GetSysCacheOid4(
 				OPERNAMENSP,
 				Anum_pg_operator_oid,
@@ -299,6 +311,7 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				ObjectIdGetDatum(RECORDOID),
 				ObjectIdGetDatum(cache->rowquery_type_oid),
 				ObjectIdGetDatum(schema_oid));
+	}
 
 	{
 		Oid bm25field_oid = GetSysCacheOid2(
@@ -6630,6 +6643,7 @@ tp_planner_hook(
 				.query_type			= oid_cache.rowquery_type_oid,
 				.scalar_query_type	= oid_cache.tpquery_type_oid,
 				.bm25_query_func	= oid_cache.bm25_query_func_oid,
+				.check_index_func	= oid_cache.check_row_index_func_oid,
 				.bm25_field_func	= oid_cache.bm25_field_func_oid,
 				.to_bm25query_func	= oid_cache.to_bm25query_func_oid,
 				.bm25_am			= oid_cache.bm25_am_oid,

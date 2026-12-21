@@ -18,6 +18,7 @@ typedef struct TpRowScoreOids
 	Oid query_type;			/* bm25rowquery */
 	Oid scalar_query_type;	/* bm25query */
 	Oid bm25_query_func;	/* bm25_query(text, VARIADIC bm25field[]) */
+	Oid check_index_func;	/* bm25_check_row_index(bm25rowquery, regclass) */
 	Oid bm25_field_func;	/* bm25_field(text, text, anycompatible) */
 	Oid to_bm25query_func;	/* to_bm25query(text, text) */
 	Oid bm25_am;

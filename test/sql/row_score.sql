@@ -80,7 +80,8 @@ SELECT id,
        round((a <@> bm25_query('rs_articles_bm25',
                                bm25_field('body', 'ERR-1042')))::numeric, 4) AS row_score,
        round((a <@> bm25_query('rs_articles_bm25',
-                                  bm25_field('body', 'ERR-1042')))::numeric, 4) AS field_score
+           bm25_field(query_text => 'ERR-1042',
+                      field_name => 'body')))::numeric, 4) AS field_score
 FROM rs_articles AS a
 ORDER BY id;
 
@@ -216,9 +217,27 @@ SELECT id,
        round((e <@> bm25_query('rs_exprs_bm25',
                                bm25_field('tags', 'running')))::numeric, 4) AS row_score,
        round((e <@> bm25_query('rs_exprs_bm25',
-                                  bm25_field('tags', 'running')))::numeric, 4) AS field_score
+           bm25_field(field_name => 'tags',
+                      query_text => 'running')))::numeric, 4) AS field_score
 FROM rs_exprs AS e
 ORDER BY id;
+
+-- An expression key has no column number. A heap sort must still check
+-- that the run-time value names the index chosen for this row.
+SET plan_cache_mode = force_generic_plan;
+RESET enable_seqscan;
+SET enable_indexscan = off;
+PREPARE rs_expr_rank(bm25rowquery) AS
+SELECT id FROM rs_exprs AS e ORDER BY e <@> $1 LIMIT 1;
+EXECUTE rs_expr_rank(
+    bm25_query('rs_exprs_bm25', bm25_field('expr', 'running'))) \gset
+\echo Expression match: :id
+EXECUTE rs_expr_rank(
+    bm25_query('rs_articles_bm25', bm25_field('title', 'running')));
+DEALLOCATE rs_expr_rank;
+RESET enable_indexscan;
+SET enable_seqscan = off;
+RESET plan_cache_mode;
 
 -- A partition or inheritance child is scored through its parent's index,
 -- like the child's key column.
