@@ -12,6 +12,12 @@ RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_set_tombstone_link'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_set_text_config(
+    idx regclass, cfg regconfig, legacy boolean)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_set_text_config'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_attach_panic(point text DEFAULT NULL)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_panic'
@@ -36,6 +42,17 @@ LANGUAGE C STRICT PARALLEL UNSAFE;
 CREATE FUNCTION pg_textsearch_test_query_hint_roundtrip(query text, k bigint)
 RETURNS boolean
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_query_hint_roundtrip'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_query_truncate(query anyelement, size integer)
+RETURNS text
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_query_truncate'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_query_truncate(
+    query anyelement, size integer, fn regprocedure)
+RETURNS text
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_query_truncate'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
 CREATE FUNCTION pg_textsearch_test_attach_legacy_segment(total_tokens bigint)

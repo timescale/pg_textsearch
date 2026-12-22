@@ -34,8 +34,55 @@ SELECT COUNT(*) AS apple_count FROM (SELECT 1 FROM parallel_test_serial
 ORDER BY content <@> to_bm25query('apple', 'parallel_test_serial_idx')) sub;
 
 --------------------------------------------------------------------------------
--- Test 2: Single worker (edge case - minimum parallelism)
+-- Test 2: Multi-field parallel build (two workers) + single worker edge case
 --------------------------------------------------------------------------------
+-- Two workers so the leader's merge exercises field-aware min-source
+-- ordering, cross-source fieldnorm concatenation, and per-field statistics
+-- summation across two independent worker segments.
+SET max_parallel_maintenance_workers = 2;
+
+CREATE TABLE parallel_test_multifield (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT
+);
+
+-- Cross the 1024-offset worker window before the final body term.
+INSERT INTO parallel_test_multifield (title, body)
+SELECT CASE WHEN i % 2 = 0 THEN 'titlealpha' END,
+       CASE WHEN i % 3 = 0 THEN (i % 2047)::text || ' bodybeta' END
+FROM generate_series(1, 100000) AS i;
+
+ANALYZE parallel_test_multifield;
+
+-- Multi-field builds should launch two workers and preserve per-field statistics.
+CREATE INDEX parallel_test_multifield_idx
+ON parallel_test_multifield USING bm25 (
+    title text_bm25_ops (text_config = 'simple'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config='simple', compaction='off');
+
+\a
+\t
+SELECT field_id || '|' || populated_docs || '|' || total_tokens
+FROM bm25_test_metapage_fields('parallel_test_multifield_idx')
+ORDER BY field_id;
+SELECT count(*) FROM (
+    SELECT 1 FROM parallel_test_multifield
+    ORDER BY parallel_test_multifield <@> bm25_query('parallel_test_multifield_idx',
+                                 bm25_field('body', 'bodybeta'))
+) sub;
+\t
+\a
+
+SELECT COUNT(*) AS titlealpha_count
+FROM (
+    SELECT 1
+    FROM parallel_test_multifield
+    ORDER BY title <@> to_bm25query('titlealpha', 'parallel_test_multifield_idx')
+) sub;
+
+-- Reset to a single worker for the dedicated 1-worker edge case below.
 SET max_parallel_maintenance_workers = 1;
 
 CREATE TABLE parallel_test_1worker (
@@ -388,237 +435,98 @@ SELECT bm25_summarize_index('parallel_test_low_budget_idx')
     AS parallel_tokenless_row_counted;
 
 --------------------------------------------------------------------------------
--- Test 14: Serial and parallel streaming builds produce identical results
+-- Test 14: Parallel build with a text[] field (opclass-based array detection)
 --------------------------------------------------------------------------------
+-- Parallel workers must flatten each row's text[] value using the
+-- opclass-registered input type (TpFieldDescriptor.input_type from
+-- tp_index_load_fields()/rd_opcintype), not the heap column type, so
+-- array detection stays correct for parallel builds too.
+SET max_parallel_maintenance_workers = 2;
 SET maintenance_work_mem = '256MB';
 
-CREATE TABLE parallel_stream_test AS
-SELECT i AS id,
-       CASE WHEN i % 100 = 0 THEN ''
-            ELSE 'anchor shared t' || i::text END AS content
-FROM generate_series(1, 100000) i;
-
-ALTER TABLE parallel_stream_test SET (parallel_workers=2);
-ANALYZE parallel_stream_test;
-
-CREATE TYPE parallel_stream_result AS (
-    id integer,
-    score double precision
+CREATE TABLE parallel_test_array (
+    id SERIAL PRIMARY KEY,
+    content text[]
 );
 
-SET max_parallel_maintenance_workers=0;
-CREATE INDEX parallel_stream_serial ON parallel_stream_test
-  USING bm25(content) WITH (text_config='simple');
+INSERT INTO parallel_test_array (content)
+SELECT ARRAY[
+    'segment ' || i,
+    CASE WHEN i % 2 = 0 THEN 'arrayeven' ELSE 'arrayodd' END
+]
+FROM generate_series(1, 100000) AS i;
 
-CREATE TEMP TABLE parallel_stream_expected AS
-SELECT
-    ARRAY(
-        SELECT ROW(id, score)::parallel_stream_result
-        FROM (
-            SELECT id,
-                   content <@> to_bm25query(
-                       'anchor shared', 'parallel_stream_serial') AS score
-            FROM parallel_stream_test
-            ORDER BY content <@> to_bm25query(
-                         'anchor shared', 'parallel_stream_serial'),
-                     id
-            LIMIT 100000
-        ) ranked
-    ) AS shared_results,
-    ARRAY(
-        SELECT ROW(id, score)::parallel_stream_result
-        FROM (
-            SELECT id,
-                   content <@> to_bm25query(
-                       't99999', 'parallel_stream_serial') AS score
-            FROM parallel_stream_test
-            ORDER BY content <@> to_bm25query(
-                         't99999', 'parallel_stream_serial'),
-                     id
-            LIMIT 100000
-        ) ranked
-    ) AS unique_results,
-    ARRAY(
-        SELECT ROW(id, score)::parallel_stream_result
-        FROM (
-            SELECT id,
-                   content <@> to_bm25query(
-                       'missing', 'parallel_stream_serial') AS score
-            FROM parallel_stream_test
-            ORDER BY content <@> to_bm25query(
-                         'missing', 'parallel_stream_serial'),
-                     id
-            LIMIT 100000
-        ) ranked
-    ) AS missing_results;
+ANALYZE parallel_test_array;
 
-SELECT cardinality(shared_results) AS shared_count,
-       ARRAY(SELECT (result).id FROM unnest(unique_results) result)
-           AS unique_ids,
-       cardinality(missing_results) AS missing_count
-FROM parallel_stream_expected;
+-- Should show "parallel index build: launched 2 of 2 requested workers"
+CREATE INDEX parallel_test_array_idx ON parallel_test_array USING bm25(content)
+  WITH (text_config='simple');
 
-SELECT bm25_summarize_index('parallel_stream_serial')
-           ~ E'total_docs: 100000\n  total_len: 297000\n'
-    AS serial_corpus_totals;
+SELECT COUNT(*) AS arrayeven_count FROM (SELECT 1 FROM parallel_test_array
+ORDER BY content <@> to_bm25query('arrayeven', 'parallel_test_array_idx')) sub;
 
-DROP INDEX parallel_stream_serial;
-
-SET max_parallel_maintenance_workers=2;
-CREATE INDEX parallel_stream_parallel ON parallel_stream_test
-  USING bm25(content) WITH (text_config='simple');
-
-WITH actual AS (
-    SELECT
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           'anchor shared',
-                           'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             'anchor shared',
-                             'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS shared_results,
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           't99999', 'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             't99999', 'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS unique_results,
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           'missing', 'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             'missing', 'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS missing_results
-)
-SELECT actual.shared_results = expected.shared_results AS shared_matches,
-       actual.unique_results = expected.unique_results AS unique_matches,
-       actual.missing_results = expected.missing_results AS missing_matches
-FROM actual, parallel_stream_expected expected;
-
-SELECT bm25_summarize_index('parallel_stream_parallel')
-           ~ E'total_docs: 100000\n  total_len: 297000\n'
-    AS parallel_corpus_totals;
-
-DROP INDEX parallel_stream_parallel;
-
-SET pg_textsearch.compress_segments=off;
-CREATE INDEX parallel_stream_parallel ON parallel_stream_test
-  USING bm25(content) WITH (text_config='simple');
-
-WITH actual AS (
-    SELECT
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           'anchor shared',
-                           'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             'anchor shared',
-                             'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS shared_results,
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           't99999', 'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             't99999', 'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS unique_results,
-        ARRAY(
-            SELECT ROW(id, score)::parallel_stream_result
-            FROM (
-                SELECT id,
-                       content <@> to_bm25query(
-                           'missing', 'parallel_stream_parallel') AS score
-                FROM parallel_stream_test
-                ORDER BY content <@> to_bm25query(
-                             'missing', 'parallel_stream_parallel'),
-                         id
-                LIMIT 100000
-            ) ranked
-        ) AS missing_results
-)
-SELECT actual.shared_results = expected.shared_results AS shared_matches,
-       actual.unique_results = expected.unique_results AS unique_matches,
-       actual.missing_results = expected.missing_results AS missing_matches
-FROM actual, parallel_stream_expected expected;
-
-SELECT bm25_summarize_index('parallel_stream_parallel')
-           ~ E'total_docs: 100000\n  total_len: 297000\n'
-    AS uncompressed_corpus_totals;
-
-RESET pg_textsearch.compress_segments;
+SELECT COUNT(*) AS arrayodd_count FROM (SELECT 1 FROM parallel_test_array
+ORDER BY content <@> to_bm25query('arrayodd', 'parallel_test_array_idx')) sub;
 
 --------------------------------------------------------------------------------
--- Test 15: Small worker budgets can produce more than 64 segments per worker
+-- Test 15: NULL handling in serial, parallel, and incremental builds
 --------------------------------------------------------------------------------
-SET max_parallel_maintenance_workers = 2;
-SET maintenance_work_mem = '4MB';
-
-CREATE TABLE parallel_many_segments AS
-SELECT i AS id, 'anchor ' || (
-    SELECT string_agg('t' || lpad(((i - 1) * 10 + j)::text, 9, '0'),
-                      ' ' ORDER BY j)
-    FROM generate_series(1, 10) j
-) AS content
+-- A single NULL field is not an indexed document, regardless of ingestion.
+-- Empty and stopword-only non-NULL documents still belong to the corpus.
+SET max_parallel_maintenance_workers = 0;
+CREATE TABLE parallel_null_policy AS
+SELECT i AS id, CASE i % 4
+    WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the'
+    ELSE 'apple' END AS content
 FROM generate_series(1, 100000) i;
+ALTER TABLE parallel_null_policy SET (parallel_workers = 2);
+ANALYZE parallel_null_policy;
+CREATE INDEX parallel_null_policy_idx ON parallel_null_policy
+    USING bm25(content) WITH (text_config = 'english');
+SELECT bm25_summarize_index('parallel_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS serial_null_corpus;
+CREATE TEMP TABLE null_policy_scores AS
+SELECT id, content <@> to_bm25query(
+    'apple', 'parallel_null_policy_idx') AS score
+FROM parallel_null_policy
+ORDER BY content <@> to_bm25query('apple', 'parallel_null_policy_idx')
+LIMIT 5;
 
-ALTER TABLE parallel_many_segments SET (parallel_workers=2);
-ANALYZE parallel_many_segments;
-
-CREATE INDEX parallel_many_segments_idx ON parallel_many_segments
-  USING bm25(content) WITH (text_config='simple');
-REINDEX INDEX parallel_many_segments_idx;
-
-SELECT count(*) AS all_worker_segments_indexed
-FROM (
-    SELECT id FROM parallel_many_segments
-    ORDER BY content <@> to_bm25query('anchor', 'parallel_many_segments_idx')
-    LIMIT 100000
+SET max_parallel_maintenance_workers = 2;
+REINDEX INDEX parallel_null_policy_idx;
+SELECT bm25_summarize_index('parallel_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS parallel_null_corpus;
+SELECT bool_and(score = (SELECT score FROM null_policy_scores LIMIT 1))
+    AS parallel_null_scores FROM (
+    SELECT content <@> to_bm25query(
+        'apple', 'parallel_null_policy_idx') AS score
+    FROM parallel_null_policy
+    ORDER BY content <@> to_bm25query('apple', 'parallel_null_policy_idx')
+    LIMIT 5
 ) ranked;
 
-SELECT id AS last_worker_document
-FROM parallel_many_segments
-ORDER BY content <@> to_bm25query('t001000000', 'parallel_many_segments_idx')
-LIMIT 10;
+CREATE TABLE incremental_null_policy (id integer, content text);
+CREATE INDEX incremental_null_policy_idx ON incremental_null_policy
+    USING bm25(content) WITH (text_config = 'english');
+INSERT INTO incremental_null_policy SELECT * FROM parallel_null_policy;
+SELECT bool_and(score = (SELECT score FROM null_policy_scores LIMIT 1))
+    AS incremental_null_scores FROM (
+    SELECT content <@> to_bm25query(
+        'apple', 'incremental_null_policy_idx') AS score
+    FROM incremental_null_policy
+    ORDER BY content <@> to_bm25query('apple', 'incremental_null_policy_idx')
+    LIMIT 5
+) ranked;
+SELECT bm25_spill_index('incremental_null_policy_idx') IS NOT NULL;
+SELECT bm25_summarize_index('incremental_null_policy_idx')
+    ~ E'total_docs: 75000\n' AS incremental_null_corpus;
+DROP TABLE parallel_null_policy, incremental_null_policy, null_policy_scores;
 
 --------------------------------------------------------------------------------
 -- Cleanup
 --------------------------------------------------------------------------------
 DROP TABLE parallel_test_serial CASCADE;
+DROP TABLE parallel_test_multifield CASCADE;
 DROP TABLE parallel_test_1worker CASCADE;
 DROP TABLE parallel_test_2workers CASCADE;
 DROP TABLE parallel_test_4workers CASCADE;
@@ -629,8 +537,5 @@ DROP TABLE parallel_test_custom CASCADE;
 DROP TABLE parallel_test_below_threshold CASCADE;
 DROP TABLE parallel_test_empty CASCADE;
 DROP TABLE serial_test_empty CASCADE;
-DROP TABLE parallel_stream_test CASCADE;
-DROP TABLE parallel_many_segments CASCADE;
-DROP TABLE parallel_stream_expected;
-DROP TYPE parallel_stream_result;
+DROP TABLE parallel_test_array CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

@@ -46,8 +46,9 @@ BEGIN
     RETURN true;
 END
 $$;
-CREATE FUNCTION standalone_reclaim_wait(session text, kind text, event text)
-RETURNS void LANGUAGE plpgsql AS $$
+CREATE FUNCTION standalone_reclaim_wait(
+    session text, kind text, event text, allow_finished bool DEFAULT false)
+RETURNS bool LANGUAGE plpgsql AS $$
 DECLARE
     deadline timestamptz := clock_timestamp() + interval '30 seconds';
 BEGIN
@@ -60,9 +61,12 @@ BEGIN
               AND wait_event_type = kind
               AND wait_event = event
         ) THEN
-            RETURN;
+            RETURN true;
         END IF;
         IF dblink_is_busy(session) = 0 THEN
+            IF allow_finished THEN
+                RETURN false;
+            END IF;
             RAISE EXCEPTION '% finished before waiting on %', session, event;
         END IF;
         IF clock_timestamp() >= deadline THEN
@@ -95,15 +99,30 @@ $$) AS t(result text);
 result
 
 (1 row)
-SELECT dblink_send_query('vacuum', 'VACUUM standalone_reclaim');
-dblink_send_query
-1
-(1 row)
-SELECT standalone_reclaim_wait(
-    'vacuum', 'InjectionPoint', 'pg-textsearch-compaction-before-publish');
-standalone_reclaim_wait
-
-(1 row)
+-- An older snapshot can still see the deleted rows.  If VACUUM
+-- finishes without publishing, release our snapshot and try again.
+DO $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    LOOP
+        IF dblink_send_query('vacuum',
+            'VACUUM (INDEX_CLEANUP ON, PARALLEL 0) standalone_reclaim') <> 1
+        THEN
+            RAISE EXCEPTION 'could not send VACUUM';
+        END IF;
+        EXIT WHEN standalone_reclaim_wait('vacuum', 'InjectionPoint',
+            'pg-textsearch-compaction-before-publish', true);
+        PERFORM status FROM dblink_get_result('vacuum') AS t(status text);
+        PERFORM status FROM dblink_get_result('vacuum') AS t(status text);
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for VACUUM to publish';
+        END IF;
+        PERFORM pg_sleep(0.01);
+        COMMIT;
+    END LOOP;
+END
+$$;
 -- Complete a later XID so the horizon can pass VACUUM's XID.
 SELECT pg_advisory_lock(640);
 pg_advisory_lock
@@ -136,7 +155,7 @@ dblink_send_query
 (1 row)
 SELECT standalone_reclaim_wait('reader', 'Lock', 'advisory');
 standalone_reclaim_wait
-
+t
 (1 row)
 -- Let VACUUM publish the cleanup and drain whatever its horizon allows.
 SELECT injection_points_detach('pg-textsearch-compaction-before-publish');
@@ -183,11 +202,9 @@ SELECT dblink_disconnect('reader');
 dblink_disconnect
 OK
 (1 row)
-SELECT dblink_disconnect('vacuum');
-dblink_disconnect
-OK
-(1 row)
--- Once the scorer is gone, a later VACUUM drains the parked pages.
+-- Unrelated snapshots can still hold the reclaim horizon after the scorer
+-- exits. Retry until they finish, using dblink to VACUUM outside this
+-- transaction. Keep the final exact-zero check and bound the wait.
 SELECT txid_current() IS NOT NULL AS t1;
 t1
 t
@@ -197,12 +214,31 @@ t2
 t
 (1 row)
 VACUUM standalone_reclaim;
+DO $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '30 seconds';
+BEGIN
+    WHILE bm25_pending_free_pages('standalone_reclaim_idx') > 0 LOOP
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for standalone reclaim';
+        END IF;
+        PERFORM pg_sleep(0.01);
+        -- Release our own xmin so an old XID cannot pin every retry.
+        COMMIT;
+        PERFORM dblink_exec('vacuum', 'VACUUM standalone_reclaim');
+    END LOOP;
+END
+$$;
 SELECT bm25_pending_free_pages('standalone_reclaim_idx')
     AS parked_after_scorer;
 parked_after_scorer
 0
 (1 row)
-DROP FUNCTION standalone_reclaim_wait(text, text, text);
+SELECT dblink_disconnect('vacuum');
+dblink_disconnect
+OK
+(1 row)
+DROP FUNCTION standalone_reclaim_wait(text, text, text, bool);
 DROP FUNCTION standalone_reclaim_gate(int);
 DROP TABLE reclaim_sessions;
 DROP TABLE standalone_reclaim;

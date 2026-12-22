@@ -12,8 +12,9 @@
 #include "segment/merge_internal.h"
 
 extern void tp_write_parallel_build_merge(
-		TpMergeSink	  *sink,
-		TpMergeSource *sources,
-		uint32		   num_sources,
-		uint64		   total_docs,
-		uint64		   total_tokens);
+		TpMergeSink			*sink,
+		TpMergeSource		*sources,
+		uint32				 num_sources,
+		uint64				 total_docs,
+		uint64				 total_tokens,
+		TpSegmentFieldStats *field_stats_out);
