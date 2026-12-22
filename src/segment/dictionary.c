@@ -457,7 +457,16 @@ dict_find(
 			}
 		}
 		if (result == reader->header->num_terms)
+		{
 			result = end;
+			/* Validate the separator that excludes the next block. */
+			if (end < reader->header->num_terms)
+			{
+				dict_load_block(cursor, block + 1, true);
+				cursor->next_ordinal = end;
+				dict_decode_next(cursor, NULL, NULL);
+			}
+		}
 	}
 	tp_dict_cursor_close(cursor);
 	return result;

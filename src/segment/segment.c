@@ -120,7 +120,8 @@ tp_segment_error_corrupted(const char *detail)
 {
 	ereport(ERROR,
 			(errcode(ERRCODE_INDEX_CORRUPTED),
-			 errmsg("corrupt segment: %s", detail)));
+			 errmsg("corrupt segment: %s", detail),
+			 errhint("Run REINDEX INDEX to rebuild the affected index.")));
 }
 
 static void
@@ -1695,6 +1696,7 @@ typedef struct TpTestDictCodec
 {
 	TpSegmentReader reader;
 	int				operation;
+	const char	   *probe;
 } TpTestDictCodec;
 
 static void
@@ -1795,10 +1797,20 @@ tp_test_dict_codec_walk(void *arg)
 	switch (test->operation)
 	{
 	case 1:
-		tp_dict_lookup(&test->reader, 0, "key00000", 8, NULL, NULL);
+		tp_dict_lookup(
+				&test->reader,
+				0,
+				test->probe != NULL ? test->probe : "key00000",
+				8,
+				NULL,
+				NULL);
 		return;
 	case 2:
-		tp_dict_lower_bound(&test->reader, 0, "key00000", 8);
+		tp_dict_lower_bound(
+				&test->reader,
+				0,
+				test->probe != NULL ? test->probe : "key00000",
+				8);
 		return;
 	case 3:
 		tp_dict_key_at(&test->reader, 0, &key);
@@ -2086,6 +2098,38 @@ tp_test_dict_codec(Relation index)
 			pfree(result);
 		}
 		tp_test_dict_codec_close(&test);
+	}
+	/* A wrong separator can remain ordered while excluding an existing key. */
+	for (int mutation = 0; mutation < 4; mutation++)
+	{
+		for (int operation = 1; operation <= 2; operation++)
+		{
+			const char *probes[] =
+					{"key00128", "key00127", "key00080", "key00081"};
+			TpTestDictCodec		  test;
+			TpDictBlockIndexEntry entry;
+			uint64				  offset;
+			char				 *result;
+
+			tp_test_dict_codec_reader(&test, 514, false);
+			offset = test.reader.header->dictionary_offset + sizeof(entry);
+			tp_segment_read(&test.reader, offset, &entry, sizeof(entry));
+			entry.abbreviation[7] = mutation < 2 ? '2' : '0';
+			tp_test_dict_patch(&test, offset, &entry, sizeof(entry));
+			test.operation = operation;
+			test.probe	   = probes[mutation];
+			result		   = tp_test_expect_sqlstate(
+					tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+			tp_test_dict_codec_close(&test);
+			if (strcmp(result, "OK") != 0)
+				return psprintf(
+						"FAIL: excluding signpost mutation %d operation %d: "
+						"%s",
+						mutation,
+						operation,
+						result);
+			pfree(result);
+		}
 	}
 	for (int bad = 0; bad < 4; bad++)
 	{
