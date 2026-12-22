@@ -4,13 +4,14 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from compare_cranfield import (
     compare, comparison_matrix, comparison_target, prepare_data, require_disk,
@@ -33,7 +34,24 @@ class ResourceTest(unittest.TestCase):
             self.assertGreater(events[1]["elapsed_seconds"], 0)
             self.assertIn("+00:00", events[0]["at"])
 
+    @patch("subprocess.Popen")
+    def test_sampler_exit_does_not_replace_comparison_outcome(self, popen):
+        popen.return_value.poll.return_value = 7
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "resources.log"
+            with monitor_resources(log):
+                pass
+            self.assertIn("warning: vmstat exited with status 7",
+                          log.read_text())
+            with self.assertRaisesRegex(RuntimeError, "build failed"):
+                with monitor_resources(log):
+                    raise RuntimeError("build failed")
+
     def test_live_resource_sampler_stops_and_keeps_interval_data(self):
+        if not shutil.which("vmstat") or subprocess.run(
+            ["vmstat", "-w", "-t", "-y", "1", "1"], capture_output=True
+        ).returncode:
+            self.skipTest("requires procps vmstat with -w -t -y")
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "resources.log"
             with monitor_resources(log) as process:
@@ -89,6 +107,46 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_missing_row_api_stops_before_loading(self):
+        from compare_multi_field import run
+        command = Mock(return_value="")
+        with self.assertRaisesRegex(ValueError, "base lacks the multi-field"):
+            run(["psql"], {}, RUNNER, "base", command)
+        self.assertEqual(command.call_count, 1)
+
+    def test_multi_field_is_opt_in_and_never_resizes(self):
+        self.assertEqual(comparison_matrix("multi-field", "10K"), {
+            "include": [{"dataset": "multi-field", "size": "10K"}]})
+        for size in ("100K", "1M", "full"):
+            with self.assertRaisesRegex(ValueError, "10K"):
+                comparison_matrix("multi-field", size)
+
+    def test_multi_field_requires_executed_ordered_scan(self):
+        from compare_multi_field import execution_ms
+        scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
+                "Relation Name": "documents",
+                "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
+                "Actual Rows": 10}
+        root = {"Node Type": "Limit", "Plans": [scan], "Actual Loops": 1,
+                "Actual Rows": 10}
+        for ms in (0.001, 0.123, 1.001):
+            plan = [{"Plan": root, "Execution Time": ms}]
+            self.assertEqual(execution_ms(plan, 10), ms)
+        for ms in (0, 1e-10, 0.1234, True):
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": ms}], 10)
+        for change in ({"Actual Rows": 1}, {"Actual Loops": 0},
+                       {"Actual Loops": True}):
+            with self.subTest(root=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": {**root, **change},
+                               "Execution Time": 0.123}], 10)
+        for change in ({"Index Name": "other"}, {"Actual Loops": 0},
+                       {"Order By": ""}, {"Node Type": "Seq Scan"},
+                       {"Relation Name": "other"}, {"Actual Rows": 9}):
+            root["Plans"] = [{**scan, **change}]
+            with self.subTest(scan=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": 0.123}], 10)
+
     def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
         base, head = arm(), arm()
         settings = {"shared_buffers": "16384",

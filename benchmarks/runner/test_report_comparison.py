@@ -11,12 +11,16 @@ import urllib.error
 import warnings
 import zipfile
 
+import compare_multi_field as mf
 from report_comparison import (BOT, MARKER, PREFIX, REPOSITORY, WORKFLOW,
                                GitHub, Request, publish, read_archive)
 from test_benchmarks import arm
 
 
 BASE, HEAD, HARNESS = "a" * 40, "b" * 40, "c" * 40
+ORDER = "title <@> bm25_query(...)"
+TEST_ORDERS = hashlib.sha256(json.dumps(sorted(
+    (str(i), ORDER) for i in range(100))).encode()).hexdigest()
 
 
 def source_run():
@@ -51,16 +55,38 @@ def documents(dataset="cranfield", size="10K"):
         else:
             for ranking in result["rankings"].values():
                 ranking["full_oracle"] = True
+    corpus = {"dataset": dataset, "documents": count,
+              **({"requested_size": size, "corpus_bytes": 1000,
+                  "corpus_sha256": "f" * 64} if large else {})}
+    if dataset == "multi-field":
+        corpus = mf.CORPUS.copy()
+        for result in (base, head):
+            result["compatibility"].update(**corpus, **mf.PROTOCOL)
+            result["compatibility"]["pg_version"] = "PostgreSQL 17.11"
+            result["compatibility"]["settings"] = mf.FIXED_SETTINGS.copy()
+            result["compatibility"]["hashes"].update(
+                {f.name: "d" * 64 for f in mf.FILES})
+            result["binary_sha256"] = "a" * 64
+            result["gold"] = "SQL gold and public multi-field ranking agree"
+            result["rankings"] = {
+                str(i): [{"docid": "abc", "score": -1}] for i in range(100)}
+            scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
+                    "Relation Name": "documents", "Actual Loops": 1,
+                    "Order By": ORDER,
+                    "Actual Rows": 1}
+            result["samples"] = {q: [
+                [{"Plan": {"Node Type": "Limit", "Plans": [scan],
+                           "Actual Loops": 1, "Actual Rows": 1},
+                  "Execution Time": ms}] for ms in (1, 3, 2)]
+                for q in result["rankings"]}
     from compare_cranfield import compare
     return {
         "base/result.json": base, "head/result.json": head,
         "comparison.json": compare(base, head),
-        "dataset.json": {"dataset": dataset,
-                         "documents": count,
-                         **({"requested_size": size, "corpus_bytes": 1000,
-                             "corpus_sha256": "f" * 64} if large else {})},
+        "dataset.json": corpus,
         "provenance.json": {
             "harness_sha": HARNESS, "run_attempt": "1",
+            "cpu": "CPU", "machine": "Linux", "memory": "RAM", "image": "1",
             "run_url": "https://github.com/timescale/pg_textsearch/actions/runs/100"},
     }
 
@@ -88,6 +114,54 @@ class ArchiveTest(unittest.TestCase):
                 self.assertEqual(row["report"]["delta_pct"], 0)
                 self.assertEqual(row["queries"], 225 if dataset == "cranfield"
                                  else 800)
+
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
+    def test_multi_field_requires_complete_settings_with_units(self):
+        for name in ("work_mem", "server_encoding", "block_size",
+                     "pg_textsearch.compress_segments"):
+            files = documents("multi-field")
+            for arm in ("base", "head"):
+                identity = files[f"{arm}/result.json"]["compatibility"]
+                del identity["settings"][name]
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                self.check(files, "multi-field")
+
+        for name, value, base_unit, head_unit in (
+            ("work_mem", "4096", "MB", "MB"),
+            ("pg_textsearch.max_segment_size", "4095", "MB", "kB"),
+        ):
+            files = documents("multi-field")
+            for arm, unit in (("base", base_unit), ("head", head_unit)):
+                identity = files[f"{arm}/result.json"]["compatibility"]
+                identity["settings"][name] = [value, unit]
+            with self.subTest(units=name), self.assertRaises(ValueError):
+                self.check(files, "multi-field")
+
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
+    def test_multi_field_rechecks_plans_gold_inputs_hits_and_trial_means(self):
+        files = documents("multi-field")
+        self.assertEqual(self.check(files, "multi-field")["report"]
+                         ["base_median"], 2)
+        for mutate in (
+            lambda f: f["dataset.json"].update(queries_sha256="a" * 64),
+            lambda f: f["comparison.json"].update(delta_pct=30),
+            lambda f: f["base/result.json"].update(gold="skipped"),
+            lambda f: f["head/result.json"]["compatibility"].update(
+                title_weight=1),
+            lambda f: f["head/result.json"]["rankings"]["0"][0].update(
+                docid="changed"),
+            lambda f: f["base/result.json"]["samples"]["0"].pop(),
+            lambda f: f["base/result.json"]["samples"]["0"][0][0]["Plan"]
+                ["Plans"][0].update(**{"Actual Loops": 0}),
+            lambda f: f["head/result.json"]["samples"]["0"][0][0]["Plan"]
+                ["Plans"][0].update({"Order By": "bm25_query(title_only)"}),
+            lambda f: f["head/result.json"]["samples"]["0"][0][0].update(
+                **{"Execution Time": -1}),
+        ):
+            bad = copy.deepcopy(files)
+            mutate(bad)
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                self.check(bad, "multi-field")
 
     def test_rejects_mismatched_sha_partial_or_fabricated_results(self):
         for mutate in (
@@ -260,6 +334,15 @@ class FakeGitHub:
 class PublicationTest(unittest.TestCase):
     def publish(self, api):
         return publish(api, 100, api.workflow, event=api.event())
+
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
+    def test_multi_field_uses_only_the_document_protocol(self):
+        body = self.publish(FakeGitHub("multi-field"))
+        self.assertIn("MS MARCO v2", body)
+        self.assertIn("small, biased sample", body)
+        self.assertIn("10,000 | 100 |", body)
+        self.assertIn("EXPLAIN ANALYZE", body)
+        self.assertNotIn("800 queries", body)
 
     def test_create_update_and_idempotent_bot_only_comment(self):
         api = FakeGitHub()

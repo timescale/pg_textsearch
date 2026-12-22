@@ -71,6 +71,7 @@ OBJS = \
 	src/types/query.o \
 	src/index/compaction_job.o \
 	src/index/compaction_request.o \
+	src/index/fields.o \
 	src/index/state.o \
 	src/index/registry.o \
 	src/index/metapage.o \
@@ -80,6 +81,7 @@ OBJS = \
 	src/index/source.o \
 	src/planner/hooks.o \
 	src/planner/cost.o \
+	src/planner/row_score.o \
 	src/debug/injection.o \
 	src/debug/dump.o
 
@@ -95,11 +97,16 @@ PG_CPPFLAGS = -I$(srcdir)/src -g -O2 -Wall -Wextra -Wunused-function -Wunused-va
 #  -Wpacked-not-aligned: intentionally packed on-disk structs
 PG_CPPFLAGS += -Wno-unknown-warning-option -Wno-clobbered -Wno-packed-not-aligned
 
+# Index scans and heap plans must score a document identically, so the
+# compiler may not fuse multiply-adds (x86-64-v3 and arm64 targets would)
+# differently in each path.
+PG_CPPFLAGS += -ffp-contract=off
+
 # Uncomment the following line to enable debug index dumps
 # PG_CPPFLAGS += -DDEBUG_DUMP_INDEX
 
 # Test configuration
-REGRESS = preload abort aerodocs basic binary_io bmw bmw_long_documents bmw_skip_advance boolean_queries build_progress bulk_load cache_apply cache_memory_cap cache_source cache_spill catalog_stats chain_source compaction compaction_request compression concurrent_build coverage deletion vacuum vacuum_bitmap vacuum_extended vacuum_rebuild dropped empty explicit_index expression_index filtered_seed force_merge implicit index inheritance large_documents limits lock manyterms memory memtable_append memtable_page memtable_spill memtable_spill_dead memtable_reclaim merge mixed parallel_build parallel_build_hot_root parallel_build_partial_expr parallel_bmw partitioned partitioned_many partial_index pgstats queries quoted_identifiers rescan rls schema scoring1 scoring2 scoring3 scoring4 scoring5 scoring6 security security_acl segment segment_integrity segment_reclaim tombstone_reuse tombstone_recover strings temp_table text_array text_config text_config_identity unsupported updates vector vector_v1_rejected unlogged_index wand
+REGRESS = preload abort aerodocs basic binary_io bmw bmw_long_documents bmw_skip_advance boolean_queries build_progress bulk_load cache_apply cache_memory_cap cache_source cache_spill catalog_stats chain_source compaction compaction_request compression concurrent_build coverage deletion vacuum vacuum_bitmap vacuum_extended vacuum_rebuild dropped empty explicit_index expression_index filtered_seed force_merge implicit index inheritance large_documents limits lock manyterms memory memtable_append memtable_page memtable_spill memtable_spill_dead memtable_reclaim merge mixed parallel_build parallel_build_merge parallel_build_hot_root parallel_build_partial_expr parallel_bmw partitioned partitioned_many partial_index pgstats queries quoted_identifiers rescan rls schema scoring1 scoring2 scoring3 scoring4 scoring5 scoring6 security security_acl segment segment_integrity segment_reclaim tombstone_reuse tombstone_recover strings temp_table text_array text_config text_config_identity unsupported updates vector vector_v1_rejected unlogged_index wand
 INJECTION_REGRESS = scoring_injection merge_injection compaction_injection \
 	compaction_error_injection cache_error_injection \
 	force_merge_injection segment_reclaim_injection tombstone_bounds_injection \
@@ -109,6 +116,12 @@ REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
 REGRESS += boolean_candidates
+REGRESS += multi_field
+REGRESS += row_score
+REGRESS += multi_field_dml
+REGRESS += multi_field_ranking
+REGRESS += multi_field_gold
+REGRESS += opclass_options_upgrade
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG ?= pg_config
@@ -150,10 +163,18 @@ install-test-injection test-injection-sql test-injection-shell:
 endif
 
 # SQL regression tests
+test installcheck test-local: test-cleanup-status
+
+test-cleanup-status:
+	@bash test/scripts/cleanup_status_source.sh
+
+.PHONY: test-cleanup-status
+
 test: test-replication-transport test-segment-io-limits test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark test-binary-upgrade-cleanup
+	test-build-memory-benchmark test-binary-upgrade-cleanup \
+	test-multi-field-benchmark
 	@echo "Running SQL regression tests..."
 	@$(pg_regress_installcheck) $(REGRESS_OPTS) $(REGRESS)
 
@@ -211,6 +232,9 @@ test-filtered-seed-benchmark:
 test-build-memory-benchmark:
 	@python3 test/scripts/build_memory_benchmark_test.py
 
+test-multi-field-benchmark:
+	@python3 test/scripts/multi_field_benchmark_test.py
+
 test-binary-upgrade-cleanup:
 	@bash test/scripts/binary_upgrade_cleanup_test.sh
 
@@ -226,12 +250,13 @@ installcheck: test-replication-transport test-segment-io-limits \
 	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark test-build-memory-benchmark \
-	test-binary-upgrade-cleanup
+	test-binary-upgrade-cleanup test-multi-field-benchmark
 test-local: test-replication-transport test-segment-io-limits \
 	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
 	test-filtered-seed-benchmark \
-	test-build-memory-benchmark test-binary-upgrade-cleanup
+	test-build-memory-benchmark test-binary-upgrade-cleanup \
+	test-multi-field-benchmark
 
 # Custom local test target with dedicated PostgreSQL instance
 test-local: install
@@ -294,6 +319,8 @@ test-recovery:
 	@cd test/scripts && ./shutdown_spill.sh
 	@cd test/scripts && ./compaction_recovery.sh
 	@cd test/scripts && ./alive_bitset_recovery.sh
+	@cd test/scripts && ./crash_safety_spill.sh
+	@cd test/scripts && PG_CONFIG="$(PG_CONFIG)" ./segment_wal_recovery.sh
 
 test-segment:
 	@echo "Running multi-backend segment tests..."

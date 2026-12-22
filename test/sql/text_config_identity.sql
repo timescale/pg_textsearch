@@ -38,6 +38,11 @@ GRANT SELECT, INSERT ON text_config_identity_custom
     TO text_config_identity_user;
 REVOKE USAGE ON SCHEMA text_config_identity FROM PUBLIC;
 
+CREATE TABLE config_pair (id int, title text, body text);
+CREATE INDEX config_pair_idx ON config_pair USING bm25(
+    title, body text_bm25_ops (text_config = 'text_config_identity.simple_cfg'))
+    WITH (text_config = 'english');
+
 SET ROLE text_config_identity_user;
 SELECT id
 FROM text_config_identity_custom
@@ -58,8 +63,19 @@ LIMIT 1;
 INSERT INTO text_config_identity_custom VALUES (3, 'running');
 RESET ROLE;
 
+INSERT INTO config_pair VALUES (1, 'running', 'run'), (2, 'other', 'running');
+SET enable_seqscan = off;
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('body', 'running')) LIMIT 5;
 DROP TEXT SEARCH CONFIGURATION text_config_identity.simple_renamed;
+-- Losing an override does not prevent ranking the other field.
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('title', 'run')) LIMIT 1;
 \set VERBOSITY default
+SELECT id FROM config_pair ORDER BY config_pair <@> bm25_query(
+    'config_pair_idx', bm25_field('body', 'running')) LIMIT 1;
+RESET enable_seqscan;
+DROP TABLE config_pair;
 INSERT INTO text_config_identity_custom VALUES (4, 'running');
 \set VERBOSITY terse
 

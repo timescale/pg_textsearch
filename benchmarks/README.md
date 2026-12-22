@@ -31,6 +31,8 @@ The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
 By default it runs **MS MARCO (1,000,000 passages) and Simple Wikipedia
 (100,000 articles)**. Full MS MARCO remains an explicit longer comparison;
 the existing nightly corpora and schedule are unchanged.
+The [multi-field sample](#ms-marco-v2-titlebody-optional-multi-field) is
+opt-in and separate from the scalar passage benchmark.
 Each dataset builds two reviewed, full upstream commit SHAs on its own
 disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
 PR comments require explicit opt-in and an activated trusted reporter.
@@ -54,7 +56,7 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
 # Optional individual runs; explicitly select dataset and size.
-# The existing wikipedia_size input is reused for BOTH comparison datasets.
+# The existing wikipedia_size input selects individual comparison sizes.
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
@@ -86,14 +88,15 @@ are written to the historical dashboard.
 memory, swap-in/out and block-I/O throughput every five seconds with native
 `vmstat`. Timestamps are UTC; the since-boot average is omitted. Command
 logs record UTC start/end events and elapsed seconds even on failure.
-Each arm's `queries.log` marks correctness, warmup and each timing pass,
+Each scalar arm's `queries.log` marks correctness, warmup and each timing pass,
 so resource samples can be correlated with the actual expensive phase.
 Sampling runs through preparation and both arms, then stops on success or
-failure. These are host observations, not per-process attribution or proof
+failure. Early sampler exits log a warning, not a benchmark failure.
+These are host observations, not per-process attribution or proof
 that a busy/noisy host caused a particular query latency. Five-second samples
 can miss short timing passes; this is phase/resource diagnosis, not a profiler.
 
-Compatibility fixes the common PostgreSQL settings and
+Scalar compatibility fixes the common PostgreSQL settings and
 `pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
 separately as `extension_settings` provenance, not required to match:
 adding/removing a GUC or retuning a default is part of the revision being
@@ -182,17 +185,7 @@ Until activated and verified, any maintainer-posted measurements must be
 explicitly labeled manual. A benchmark-pipeline change is not a product
 optimization; small movements do not establish a speedup or regression.
 
-Live publication was verified on 2026-12-21: the
-[trusted reporter](https://github.com/timescale/pg_textsearch/actions/runs/50726412388)
-created a real `github-actions[bot]` comment, then a
-[source rerun](https://github.com/timescale/pg_textsearch/actions/runs/50725157503/attempts/2)
-caused the reporter to update the
-[same comment](https://github.com/timescale/pg_textsearch/pull/671#issuecomment-7901315530)
-to attempt 2 without a duplicate. The trusted checkout was main
-`868746173a59775c3d09607b9289a91efcbe6801`; source workflow bytes matched
-that checkout. Later candidate commits do not extend those measurements.
-
-### Workload sizes, validation and resource limits
+### Scalar workload sizes, validation and resource limits
 
 `dataset=all` selects 1M MS MARCO and 100K Simple Wikipedia,
 independently of `wikipedia_size`. This is a measured routine size, not
@@ -298,7 +291,7 @@ with over 88.5 GB free after loading. These observations establish feasibility
 on those runners, not arbitrary-candidate resource guarantees or calibrated
 performance-regression thresholds.
 
-Routine-scale resource measurements (2026-12-21), on PostgreSQL 17:
+Historical scalar resource measurements (2026-12-21), on PostgreSQL 17:
 
 | Workload | Documents | Comparison job | Correctness per arm |
 |---|---:|---:|---:|
@@ -322,17 +315,6 @@ eight full-corpus oracles, all-query parity and three timing passes intact;
 reduce routine MS MARCO to 1M instead. The older 2h10 full-corpus run used
 different revisions and an AMD runner, so this is a workload-cost choice,
 not a same-workload speedup claim or calibrated noise threshold.
-
-The [actual no-override default run](https://github.com/timescale/pg_textsearch/actions/runs/50728196050)
-also passed: MS MARCO 1M took **16m30s**, Wikipedia 100K **13m18s**.
-Base was `868746173a59775c3d09607b9289a91efcbe6801`; candidate/harness was
-`81d2190b59d3f33ae77feb3917e4f42598c8e0a0`.
-Both digest-validated reports retained 800 queries, eight full-corpus
-oracles and three passes per arm, plus resource samples and phase markers.
-The VMs exposed different AMD models (9V74 and 7763), reinforcing that
-the runner label does not fix a CPU model. This branch run intentionally
-did not request publication: changed workflow descriptions must reach main
-before that source workflow satisfies the trusted reporter's byte check.
 
 Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 
@@ -361,13 +343,34 @@ protocol. This common comparison timing loop is not identical to the legacy
 nightly percentile/weighted reports. Full nightly suites remain separate.
 
 Run the lightweight parser/comparison checks locally (Bash, Python 3 and
-`bc` required), from the repository root:
+`bc` required; the live sampler test needs procps `vmstat` with `-w -t -y`
+and skips otherwise), from the repository root:
 
 ```bash
 python3 -m unittest discover -s benchmarks/runner -v
 ```
 
 ## Datasets
+
+### Multi-Field SQL Gold Set (No Download)
+
+Five queries over eight documents check field weights, stemming, empty
+fields and ties. From the repository root, compare the SQL reference with
+the checked-in CSV, then check the BM25 index scan:
+
+```bash
+psql -Xq -v ON_ERROR_STOP=1 -v emit=1 \
+    -f benchmarks/sql/multi_field_gold.sql |
+    diff --strip-trailing-cr -u benchmarks/expected/multi_field_gold.csv -
+
+# Requires pg_textsearch installed and preloaded
+psql -Xq -v ON_ERROR_STOP=1 -f benchmarks/sql/multi_field_gold.sql
+```
+
+`multi_field_bm25_reference()` in `test/sql/validation.sql` generates the
+scores without using the extension. The CSV records positive BM25 scores
+rounded to four decimals. `<@>` returns their negatives. Both commands
+roll back their changes.
 
 ### Cranfield Collection (Deprecated Performance Benchmark)
 - **Status:** Correctness/debug smoke only; not a performance default.
@@ -381,6 +384,108 @@ python3 -m unittest discover -s benchmarks/runner -v
 - **Source:** [Microsoft MS MARCO](https://microsoft.github.io/msmarco/)
 - **Download:** ~2GB compressed
 - **Time:** Index build may take 30+ minutes depending on hardware
+
+### MS MARCO v2 Title/Body (Optional Multi-Field)
+
+For a **separate** revision comparison, use the `compare` suite above.
+Both upstream revisions must support `bm25_query` and `bm25_field`.
+`all` never includes this workload. The only accepted size is `10K`:
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=10K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+```
+
+The common harness downloads a hash-pinned 40 MiB archive prefix, takes
+the first 10,001 documents except ordinal 3,543 (embedded NUL), and uses
+the first 100 dev1 queries. Both prepared CSV hashes are pinned and checked
+before each arm. This is a **small, biased sample** from the first shard,
+not large-scale performance evidence. Do not compare it to passage timings.
+
+The `revision-comparison-multi-field-*` artifact records both builds,
+settings, plans and hits. The same runner starts a fresh cluster per arm,
+base first. Each query warms once, then runs three times (not the five
+in the local example below). Report the median of the three mean server
+execution times across queries, including EXPLAIN ANALYZE overhead.
+Every timed plan must execute one `Limit` over the ordered title/body
+index scan on `documents`, return the warmup row count and report positive
+execution time in 0.001 ms increments. A digest of the dev1 IDs and
+PostgreSQL 17 `Order By` expressions checks both clauses, weights and text. A
+change to EXPLAIN formatting requires reviewing that digest. Unlike the
+scalar comparisons, both arms must include the fixed PostgreSQL 17 settings,
+and all captured settings and units except the library version must match.
+Both arms check the fixed SQL gold set and
+must agree exactly on ordered warmup top-10 IDs and scores, including
+empty results. This can reject reordered ties and cannot detect errors
+shared by both revisions. There is no independent dev1 relevance or
+top-10 oracle. Automatic comments require the updated workflow and
+reporter on `main`; use `dry_run=true` for a branch trial.
+
+#### Standalone run
+
+Use the [MS MARCO v2 document corpus][msmarco-v2] (32.3 GiB) and its
+dev1 queries. This example takes the first 1,000 documents and 100 queries.
+Run it from the repository root on the database server with Python 3.10+,
+`psql` and pg_textsearch built from this checkout and preloaded. Use a
+disposable database and new output directories.
+
+```bash
+data=benchmarks/datasets/msmarco-v2/data
+mkdir -p "$data"
+base=https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking
+curl -fL --retry 3 "$base/msmarco_v2_doc.tar" \
+    -o "$data/msmarco_v2_doc.tar"
+curl -fL --retry 3 "$base/docv2_dev_queries.tsv" \
+    -o "$data/docv2_dev_queries.tsv"
+
+runner=benchmarks/datasets/msmarco-v2/multi_field.py
+python3 "$runner" prepare \
+    --corpus "$data/msmarco_v2_doc.tar" \
+    --queries "$data/docv2_dev_queries.tsv" \
+    --output "$data/title-body-1k" --limit 1000 --query-limit 100
+
+export PGHOST=127.0.0.1 PGPORT=5432 PGDATABASE=msmarco_multifield
+createdb "$PGDATABASE"
+hardware="$(uname -a; lscpu; free -h; lsblk -d -o NAME,MODEL,SIZE,ROTA)"
+python3 "$runner" run --data "$data/title-body-1k" \
+    --output benchmarks/results/title-body-1k \
+    --extension-revision "$(git rev-parse HEAD)" --hardware "$hardware" \
+    --top-k 10 --repetitions 5
+```
+
+Set `PGUSER` and use `.pgpass` if needed. Specify the database with
+`PGDATABASE`, `PGSERVICE` or `--dbname`. The runner leaves the
+`pgts_mf_bench` schema in place even on a partial load. Include any VM or
+container limits in `--hardware`.
+
+`prepare` hashes the entire archive and records the selection and CSV
+checksums in `manifest.json`. It rejects NUL characters, including one
+in document 3,543 of the raw corpus. If you filter the input for a larger
+run, record the filter and use `--label` to identify the sample.
+
+One client searches both fields with `english`, `k1=1.2` and `b=0.75`.
+Title matches get twice the weight of body matches. Each query runs once
+to warm the cache, then five times with `EXPLAIN ANALYZE`. Every measured
+plan must use the BM25 index. `summary.json` reports server execution time
+including instrumentation, excluding planning and network time. This
+sample has no relevance judgments.
+
+Keep `run.sql`, `build.csv` (time and sizes), `results.csv` (hits and
+scores) and `samples.csv` (plans and timings) with the manifest and
+summary. Compare runs on the same input, hardware and server settings.
+
+[msmarco-v2]: https://microsoft.github.io/msmarco/TREC-Deep-Learning.html
+
+`make test-multi-field-benchmark` checks the converter without a download.
+To test the SQL runner too, point `PGDATABASE` at a fresh disposable
+database with pg_textsearch preloaded and run:
+
+```bash
+MULTI_FIELD_BENCHMARK_TEST=1 \
+MULTI_FIELD_EXTENSION_REVISION="$(git rev-parse HEAD)" \
+python3 test/scripts/multi_field_benchmark_test.py
+```
 
 ### Wikipedia (Real-World Content)
 - **Size:** Configurable (10K, 100K, 1M, or full ~6M articles)

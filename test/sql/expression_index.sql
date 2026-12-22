@@ -321,9 +321,59 @@ SELECT 'hello' <@> 'world';
 \set ON_ERROR_STOP on
 
 -- ============================================================
+-- Multi-field expression build
+-- ============================================================
+
+CREATE TABLE expr_multi_build (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT
+);
+
+INSERT INTO expr_multi_build (title, body) VALUES
+    ('Running', 'running'),
+    ('', 'second expression only'),
+    ('the and', NULL),
+    (NULL, NULL);
+
+CREATE INDEX expr_multi_build_idx ON expr_multi_build
+    USING bm25 (
+        ((coalesce(title, ''))) text_bm25_ops (text_config='english'),
+        ((coalesce(body, '')))  text_bm25_ops (text_config='simple')
+    ) WITH (text_config='english', compaction='off');
+
+\a
+\t
+
+SELECT bm25_dump_index('expr_multi_build_idx') ~ E'total_docs: 4\\y'
+       AS expr_build_one_doc_per_row;
+
+SELECT * FROM bm25_test_metapage_fields('expr_multi_build_idx');
+
+SELECT bm25_dump_index('expr_multi_build_idx') LIKE
+       '%field=0 ''run%' AS expr_field_zero_stems;
+SELECT bm25_dump_index('expr_multi_build_idx') LIKE
+       '%field=1 ''running%' AS expr_field_one_keeps_running;
+
+CREATE INDEX expr_multi_dup_idx ON expr_multi_build
+    USING bm25 (
+        ((coalesce(title, ''))) text_bm25_ops (text_config='english'),
+        ((coalesce(title, ''))) text_bm25_ops (text_config='simple')
+    ) WITH (text_config='english', compaction='off');
+
+SELECT bm25_dump_index('expr_multi_dup_idx') LIKE
+       '%field=0 ''run%' AS duplicate_expression_field_zero;
+SELECT bm25_dump_index('expr_multi_dup_idx') LIKE
+       '%field=1 ''running%' AS duplicate_expression_field_one;
+
+\a
+\t
+
+-- ============================================================
 -- Cleanup
 -- ============================================================
 
+DROP TABLE expr_multi_build CASCADE;
 DROP TABLE expr_jsonb CASCADE;
 DROP TABLE expr_concat CASCADE;
 DROP TABLE expr_lower CASCADE;
