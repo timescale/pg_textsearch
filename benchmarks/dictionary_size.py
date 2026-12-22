@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Model #139 dictionaries from sorted CSV rows: field_id,lexeme,doc_freq."""
+"""Compare dictionary byte counts from sorted field_id,lexeme,doc_freq CSV.
+
+No database is needed. The implemented format uses 64-term blocks; other
+block sizes and earlier V6 layouts are model comparisons, not settings.
+Postings, skips, headers, field-start arrays and page overhead are excluded.
+"""
 
 import argparse
 import csv
@@ -83,7 +88,10 @@ def model(rows, block_sizes=(16, 32, 64, 128)):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("csv", help="headerless UTF-8 CSV in field/key order")
+    parser.add_argument(
+        "csv",
+        help="headerless UTF-8 CSV, sorted by field ID then lexeme bytes",
+    )
     args = parser.parse_args()
     with open(args.csv, encoding="utf-8", newline="") as source:
         print(json.dumps(model(csv.reader(source)), indent=2))
