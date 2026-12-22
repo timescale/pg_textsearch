@@ -76,6 +76,63 @@ Snapshots also identify the physical relation file, so a same-backend
 `REINDEX` or `TRUNCATE` captures a new generation rather than reusing old
 block numbers.
 
+### V6 segment dictionary
+
+The logical layout is `header | postings | skips | dict_index | dict_blocks |
+field_stats | fieldnorms | ctid_pages | ctid_offsets | alive`. V6 retains the
+header layout and version; named dictionary accessors interpret the existing
+`dictionary_offset`, `strings_offset`, and `entries_offset` as block-index
+start, block-data start, and block-data end. Released V3-V5 readers retain
+their original section meanings.
+
+Field identity is reconstructed from each composite key. The unreleased
+interim V6 per-field term-start directory is superseded, not stored a
+second time after field statistics or cached in the reader.
+Scratch indexes written by that earlier development layout require
+`REINDEX INDEX index_name` after installing this binary and restarting
+PostgreSQL. They are rejected as corrupt rather than read as compressed
+dictionaries. This replaces an unreleased V6 layout; it does not change
+the compatibility policy for released V3-V5 segments.
+
+Each fixed 64-term block front-codes byte keys `BE16(field_id) || lexeme`.
+Every term stores minimal unsigned 32-bit LEB128 shared-prefix length,
+suffix length, suffix bytes, and document frequency. The first key has no
+shared prefix. A 16-byte index entry stores the block's relative data
+offset, first skip-entry ordinal, and an eight-byte ordered abbreviation
+of its first key. Short keys are zero-padded; NUL-free lexeme bytes make
+different abbreviations order-preserving. Equal abbreviations always fall
+back to the complete first key, including its length. Zero-df keys still
+occupy ordinals; their skip counts are zero, so adjacent blocks may share
+a skip base.
+
+Posting-block counts are exactly `ceil(df / TP_BLOCK_SIZE)`; cumulative
+counts derive skip offsets. This is a fixed V6 invariant: short-list/tail
+formats proposed in #661 must coordinate explicit versioning rather than
+reinterpret it. There are no posting-format changes in this codec.
+
+Open validates section extents and index sizes in constant time. Lazy
+block decoding uses an 8 KiB extent-bounded window and validates minimal
+varints, bounded lengths, field IDs, NUL-free lexemes, strict key order,
+exact byte consumption, and skip-count reconciliation. Cursor walks check
+cross-block order. Each decoded first key must match its abbreviation;
+visited directory neighborhoods check abbreviation ordering and field IDs.
+Point lookup searches abbreviations (not hashes) and decodes at
+most 64 candidate terms; ordinal access validates its entire target block.
+Neighboring index entries are read together. Cursors reuse two bounded key
+buffers and decode complete varints directly from the read window, falling
+back to extent-checked streaming only when a varint crosses that window.
+The dump's full cursor walk separates index, compressed text suffix,
+field-prefix and varint bytes. Physical segment page overhead is reported
+separately, not attributed to compressed text.
+
+All writers share one encoder, spooling encoded blocks to a temporary
+BufFile and emitting the small resident index followed by block data.
+The leader spools keys with source references rather than retaining the
+merged vocabulary. Compaction estimates count decoded lexeme bytes even
+for legacy sources and bound output dictionary data by
+`sum(2 + lexeme_length + 15) + ceil(terms / 64) * 16`, with checked arithmetic
+and physical-page rounding.
+
 ## Parallel Index Build
 
 Parallel build workers scan disjoint heap ranges and write current-format
@@ -95,9 +152,10 @@ can therefore produce more than 64 segments per worker without exhausting a
 fixed shared-memory reporting array.
 
 After all workers finish, the leader publishes one final L0 segment. It merges
-source dictionaries one term at a time, using bounded windows for worker
-string offsets and temporary streams for string metadata, exact source
-references, skip entries, and dictionary-entry backpatch data. Posting blocks
+source dictionaries one term at a time, using caller-owned dictionary
+cursors with bounded read windows and temporary streams for field-qualified
+keys, exact source references, skip entries, and encoded dictionary blocks.
+Posting blocks
 are read from worker segments and written directly to the normal WAL-logged
 segment writer; complete output postings are never spooled or reread.
 
@@ -105,15 +163,24 @@ Worker inputs are ordered and disjoint, so the leader assigns each source a
 document-ID base and concatenates its fieldnorm and split CTID sections in the
 same order. It emits the all-live bitmap incrementally. This avoids
 vocabulary-sized merged-term state and corpus-sized document remapping arrays;
-leader working memory is bounded by active inputs, posting blocks, offset
-windows, and fixed-size copy buffers. The output keeps the ordinary segment
-layout, compression, page index, dictionary backpatch, and publication order.
+leader working memory is bounded by active inputs, posting blocks, dictionary
+block indexes, and fixed-size copy buffers. The output keeps the ordinary
+segment layout, compression, page index, and publication order. Only the
+final segment header is patched; no dictionary entries are backpatched.
+
+Dictionary consumers use `tp_dict_lookup`, `tp_dict_lower_bound`, ordinal
+accessors and `TpDictCursor` rather than reading layout-specific arrays.
+A cursor owns its traversal state in the memory context current at open
+and must be closed before that context is reset. Its ordinals remain absolute
+across read-window refills. Returned lexemes are independent `palloc`
+copies owned by the caller; readers do not own a dictionary cache.
 
 Worker batch flushes use the bytes allocated by the batch's dedicated memory
 context, including the arena, dynahash, and document arrays. The worker
 threshold also reserves conservative serialization scratch for sorted terms,
-string offsets, term and dictionary metadata, the geometrically grown skip
-array, temporary CTID arrays, and the alive bitmap. Parallel builds divide the
+the dictionary block index, bounded key and spool/copy buffers, the
+geometrically grown skip array, temporary CTID arrays, and the alive bitmap.
+Parallel builds divide the
 total `maintenance_work_mem` batch budget by the workers actually launched. A
 worker budget that cannot hold the initial context, one 1 MiB arena page, and
 minimum serialization scratch is rejected explicitly rather than being raised
@@ -161,10 +228,9 @@ OIDs. A valid custom OID survives a rename. The first name pair occupies
 the same bytes as on named v9 pages. For v9 pages without names, see the
 [upgrade notes](UPGRADING.md#v170-in-development).
 
-V6 segments sort the dictionary by field, then lexeme. Immediately after
-the field statistics, one `uint32` per field gives its first term ordinal.
-The next start, or the segment's term count, ends the range. Equal bounds
-mean the field has no terms. This avoids tagging every dictionary string.
+V6 segments sort the dictionary by field, then lexeme, using the
+front-coded composite keys described above. Field boundaries are found
+through dictionary lower bounds rather than a separate term-start array.
 V3 through V5 dictionaries belong entirely to field zero.
 
 Each indexed row counts once toward the document count used for IDF, even if

@@ -21,6 +21,9 @@
 
 typedef struct TpSegmentReader TpSegmentReader;
 
+extern void tp_segment_error_corrupted(const char *detail)
+		pg_attribute_noreturn();
+
 /*
  * BufFile segment size (1 GB).  BufFile stores data across
  * multiple 1 GB physical files.  Composite offsets encode both
@@ -140,6 +143,12 @@ extern void tp_batch_get_segment_roots_doc_freq(
  * ERROR-capable work between the final page modification and this call.
  */
 extern void tp_segment_log_dirty_buffer(Relation index, Buffer buffer);
+
+/* Regression scaffolding shared by segment and compaction probes. */
+extern void tp_test_build_legacy_segment(
+		uint32 version, char **bytes_out, uint64 *size_out);
+extern TpSegmentReader *
+tp_test_open_segment_bytes(const char *bytes, uint64 size, BufFile **file_out);
 
 /* Run fn(arg) in a subtransaction; "OK" iff it raises sqlerrcode. */
 extern char *

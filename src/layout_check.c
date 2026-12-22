@@ -46,6 +46,12 @@ struct TpDictEntryAlignProbe
 	TpDictEntry entry;
 };
 
+struct TpDictBlockIndexAlignProbe
+{
+	char				  c;
+	TpDictBlockIndexEntry entry;
+};
+
 /* Posting entry accumulated in memtable arena blocks: packed, 7 bytes */
 StaticAssertDecl(sizeof(TpExpullEntry) == 7, "TpExpullEntry size");
 StaticAssertDecl(offsetof(TpExpullEntry, doc_id) == 0, "TpExpullEntry.doc_id");
@@ -146,6 +152,20 @@ StaticAssertDecl(sizeof(ItemPointerData) == 6, "ItemPointerData size");
 StaticAssertDecl(
 		offsetof(ItemPointerData, ip_posid) == 4, "ItemPointerData.ip_posid");
 StaticAssertDecl(sizeof(TpBlockPosting) == 8, "TpBlockPosting size");
+StaticAssertDecl(
+		sizeof(TpDictBlockIndexEntry) == 16, "TpDictBlockIndexEntry size");
+StaticAssertDecl(
+		offsetof(struct TpDictBlockIndexAlignProbe, entry) == 4,
+		"TpDictBlockIndexEntry alignment");
+StaticAssertDecl(
+		offsetof(TpDictBlockIndexEntry, data_offset) == 0,
+		"TpDictBlockIndexEntry.data_offset");
+StaticAssertDecl(
+		offsetof(TpDictBlockIndexEntry, first_skip_index) == 4,
+		"TpDictBlockIndexEntry.first_skip_index");
+StaticAssertDecl(
+		offsetof(TpDictBlockIndexEntry, abbreviation) == 8,
+		"TpDictBlockIndexEntry.abbreviation");
 StaticAssertDecl(
 		offsetof(TpBlockPosting, doc_id) == 0, "TpBlockPosting.doc_id");
 StaticAssertDecl(

@@ -37,14 +37,6 @@ static int build_term_info_cmp(const void *a, const void *b);
 /* GUC: compression for segments */
 extern bool tp_compress_segments;
 
-typedef struct TpBuildTermBlockInfo
-{
-	uint64 posting_offset;
-	uint32 skip_entry_start;
-	uint32 block_count;
-	uint32 doc_freq;
-} TpBuildTermBlockInfo;
-
 static void
 build_context_initialize(TpBuildContext *ctx)
 {
@@ -73,8 +65,9 @@ build_context_initialize(TpBuildContext *ctx)
 	ctx->ctids		 = palloc(ctx->docs_capacity * sizeof(ItemPointerData));
 	ctx->num_docs	 = 0;
 	ctx->num_terms	 = 0;
-	ctx->posting_blocks = 0;
-	ctx->total_len		= 0;
+	ctx->max_term_length = 0;
+	ctx->posting_blocks	 = 0;
+	ctx->total_len		 = 0;
 }
 
 /*
@@ -253,6 +246,7 @@ tp_build_context_add_document(
 					entry->key = tp_term_key_make(field_id, arena_str, len);
 					tp_expull_init(&entry->expull);
 					ctx->num_terms++;
+					ctx->max_term_length = Max(ctx->max_term_length, len);
 				}
 
 				if (entry->expull.num_entries % TP_BLOCK_SIZE == 0)
@@ -303,14 +297,13 @@ build_context_serialization_scratch(TpBuildContext *ctx)
 	scratch = add_size(
 			scratch,
 			build_scratch_allocation(
-					mul_size(ctx->num_terms, sizeof(uint32))));
+					(Size)tp_dict_index_size(ctx->num_terms)));
 	scratch = add_size(
 			scratch,
 			build_scratch_allocation(
-					mul_size(ctx->num_terms, sizeof(TpBuildTermBlockInfo))));
-	scratch = add_size(
-			scratch,
-			build_scratch_allocation(tp_dictionary_size(ctx->num_terms)));
+					mul_size(3, (Size)ctx->max_term_length + 2 + 15)));
+	/* Spool/copy windows and BufFile bookkeeping replace per-term arrays. */
+	scratch = add_size(scratch, build_scratch_allocation(3 * BLCKSZ));
 
 	skip_capacity = 1024;
 	while ((uint64)skip_capacity < ctx->posting_blocks)
@@ -435,27 +428,12 @@ tp_build_context_get_sorted_terms(TpBuildContext *ctx, uint32 *num_terms)
 static void
 validate_build_terms(TpBuildTermInfo *terms, uint32 num_terms)
 {
-	uint64 string_pos	= 0;
 	uint64 skip_entries = 0;
 	uint32 i;
 
-	if (!tp_dictionary_offsets_fit(num_terms))
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("pg_textsearch: segment dictionary exceeds %u terms",
-						TP_MAX_DICTIONARY_TERMS)));
-
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
-		uint64 blocks	  = tp_posting_block_count(terms[i].doc_freq);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: segment string pool exceeds the "
-							"4 GiB format limit")));
-		string_pos += entry_size;
+		uint64 blocks = tp_posting_block_count(terms[i].doc_freq);
 
 		if (blocks > TP_MAX_GROWABLE_CAPACITY - skip_entries)
 			ereport(ERROR,
@@ -464,6 +442,18 @@ validate_build_terms(TpBuildTermInfo *terms, uint32 num_terms)
 							TP_MAX_GROWABLE_CAPACITY)));
 		skip_entries += blocks;
 	}
+}
+
+static void
+build_dict_write(void *arg, const void *bytes, Size length)
+{
+	tp_segment_writer_write(arg, bytes, length);
+}
+
+static void
+build_dict_write_file(void *arg, const void *bytes, Size length)
+{
+	BufFileWrite(arg, bytes, length);
 }
 
 /*
@@ -476,23 +466,17 @@ validate_build_terms(TpBuildTermInfo *terms, uint32 num_terms)
 BlockNumber
 tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 {
-	TpBuildTermInfo	 *terms;
-	uint32			  num_terms;
-	BlockNumber		  header_block;
-	BlockNumber		  page_index_root;
-	TpSegmentWriter	  writer;
-	TpSegmentHeader	  header;
-	TpDictionary	  dict;
-	TpFieldTermStarts fields = {0};
+	TpBuildTermInfo *terms;
+	uint32			 num_terms;
+	BlockNumber		 header_block;
+	BlockNumber		 page_index_root;
+	TpSegmentWriter	 writer;
+	TpSegmentHeader	 header;
+	TpDictEncoder	*encoder;
 
-	uint32 *string_offsets;
-	uint64	string_pos;
-	uint32	i;
-	Buffer	header_buf;
-	Page	header_page;
-
-	/* Per-term block tracking (same as tp_write_segment). */
-	TpBuildTermBlockInfo *term_blocks;
+	uint32 i;
+	Buffer header_buf;
+	Page   header_page;
 
 	/* Accumulated skip entries */
 	TpSkipEntry *all_skip_entries;
@@ -528,74 +512,11 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	header._field_padding	  = 0;
 	header.field_stats_offset = 0;
 
-	/* Dictionary immediately follows header */
-	header.dictionary_offset = sizeof(TpSegmentHeader);
-
 	/* Write placeholder header */
 	tp_segment_writer_write(&writer, &header, sizeof(TpSegmentHeader));
 
-	/* Write dictionary section */
-	dict.num_terms = num_terms;
-	tp_segment_writer_write(
-			&writer, &dict, offsetof(TpDictionary, string_offsets));
-
-	/* Build string offsets */
-	string_offsets = palloc_extended(
-			num_terms * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-	string_pos = 0;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: segment string pool exceeds the "
-							"4 GiB format limit"),
-					 errhint("The corpus vocabulary is too large for a "
-							 "single segment.")));
-
-		string_offsets[i] = (uint32)string_pos;
-		string_pos += entry_size;
-	}
-
-	/* Write string offsets array */
-	tp_segment_writer_write(
-			&writer, string_offsets, num_terms * sizeof(uint32));
-
-	/* Write string pool */
-	header.strings_offset = writer.current_offset;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint32 length	   = terms[i].key.lexeme_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
-
-		tp_record_field_start(&fields, terms[i].key.field_id, i);
-		tp_segment_writer_write(&writer, &length, sizeof(uint32));
-		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
-		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
-	}
-
-	/* Record entries offset */
-	header.entries_offset = writer.current_offset;
-
-	/* Write placeholder dict entries */
-	{
-		TpDictEntry placeholder;
-
-		memset(&placeholder, 0, sizeof(TpDictEntry));
-		for (i = 0; i < num_terms; i++)
-			tp_segment_writer_write(
-					&writer, &placeholder, sizeof(TpDictEntry));
-	}
-
-	/* Postings start here */
+	encoder				   = tp_dict_encoder_create(num_terms);
 	header.postings_offset = writer.current_offset;
-
-	/* Initialize per-term tracking and skip entry accumulator */
-	term_blocks = palloc_extended(
-			num_terms * sizeof(TpBuildTermBlockInfo),
-			MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 
 	skip_entries_capacity = 1024;
 	skip_entries_count	  = 0;
@@ -611,22 +532,17 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 		uint32		   doc_count;
 		uint32		   block_idx;
 		uint32		   num_blocks;
+		uint32		   skip_start = skip_entries_count;
 
-		/* Record where this term's postings start */
-		term_blocks[i].posting_offset	= writer.current_offset;
-		term_blocks[i].skip_entry_start = skip_entries_count;
-
-		doc_count				= terms[i].expull->num_entries;
-		term_blocks[i].doc_freq = terms[i].doc_freq;
+		doc_count = terms[i].expull->num_entries;
 
 		if (doc_count == 0)
 		{
-			term_blocks[i].block_count = 0;
+			tp_dict_encoder_add(encoder, &terms[i].key, terms[i].doc_freq, 0);
 			continue;
 		}
 
-		num_blocks				   = (uint32)tp_posting_block_count(doc_count);
-		term_blocks[i].block_count = num_blocks;
+		num_blocks = (uint32)tp_posting_block_count(doc_count);
 
 		/* Initialize EXPULL reader for this term */
 		tp_expull_reader_init(&reader, ctx->arena, terms[i].expull);
@@ -705,6 +621,11 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 			}
 			all_skip_entries[skip_entries_count++] = skip;
 		}
+		tp_dict_encoder_add(
+				encoder,
+				&terms[i].key,
+				terms[i].doc_freq,
+				skip_entries_count - skip_start);
 	}
 
 	/* Write skip index */
@@ -715,16 +636,18 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 				all_skip_entries,
 				skip_entries_count * sizeof(TpSkipEntry));
 
+	header.dictionary_offset = writer.current_offset;
+	header.strings_offset	 = header.dictionary_offset +
+							tp_dict_index_size(num_terms);
+	tp_dict_encoder_finish(encoder, build_dict_write, &writer);
+	header.entries_offset = writer.current_offset;
+
 	/* Write per-field statistics */
 	header.field_stats_offset = writer.current_offset;
 	tp_segment_writer_write(
 			&writer,
 			ctx->field_stats,
 			ctx->field_count * sizeof(TpSegmentFieldStats));
-	tp_segment_writer_write(
-			&writer,
-			tp_finish_field_starts(&fields, &header),
-			ctx->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
@@ -795,115 +718,6 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	header.data_size  = writer.current_offset;
 	header.num_pages  = writer.pages_allocated;
 
-	/*
-	 * Write dictionary entries with real skip_index_offset
-	 * values. This must happen BEFORE tp_segment_writer_finish
-	 * so writer.pages is still valid.
-	 *
-	 * Logged as GenericXLog deltas (not full-page images) since
-	 * each batch only mutates a handful of 16-byte dict entries
-	 * in pages that the writer flush already WAL-logged in full.
-	 */
-	{
-		Buffer			  dict_buf	   = InvalidBuffer;
-		Page			  dict_page	   = NULL;
-		GenericXLogState *xlog_state   = NULL;
-		uint32			  current_page = UINT32_MAX;
-
-		for (i = 0; i < num_terms; i++)
-		{
-			TpDictEntry entry;
-			uint64		entry_offset;
-			uint32		logical_page;
-			uint32		page_offset;
-			BlockNumber physical_block;
-
-			entry.skip_index_offset =
-					header.skip_index_offset +
-					((uint64)term_blocks[i].skip_entry_start *
-					 sizeof(TpSkipEntry));
-			entry.block_count = term_blocks[i].block_count;
-			entry.doc_freq	  = term_blocks[i].doc_freq;
-
-			/* Locate this entry in the segment */
-			entry_offset = header.entries_offset +
-						   ((uint64)i * sizeof(TpDictEntry));
-			logical_page = (uint32)(entry_offset / SEGMENT_DATA_PER_PAGE);
-			page_offset	 = (uint32)(entry_offset % SEGMENT_DATA_PER_PAGE);
-
-			if (logical_page >= writer.pages_allocated)
-				elog(ERROR,
-					 "dict entry %u: logical page %u >= "
-					 "pages %u",
-					 i,
-					 logical_page,
-					 writer.pages_allocated);
-
-			/* Read page if different from current */
-			if (logical_page != current_page)
-			{
-				if (current_page != UINT32_MAX)
-				{
-					GenericXLogFinish(xlog_state);
-					UnlockReleaseBuffer(dict_buf);
-				}
-				physical_block = writer.pages[logical_page];
-				dict_buf	   = ReadBuffer(index, physical_block);
-				LockBuffer(dict_buf, BUFFER_LOCK_EXCLUSIVE);
-				xlog_state = GenericXLogStart(index);
-				dict_page = GenericXLogRegisterBuffer(xlog_state, dict_buf, 0);
-				current_page = logical_page;
-			}
-
-			/* Write entry to working copy - handle page boundary spanning */
-			{
-				uint32 bytes_remaining = SEGMENT_DATA_PER_PAGE - page_offset;
-
-				if (bytes_remaining >= sizeof(TpDictEntry))
-				{
-					char *dest = (char *)dict_page + SizeOfPageHeaderData +
-								 page_offset;
-					memcpy(dest, &entry, sizeof(TpDictEntry));
-				}
-				else
-				{
-					char *dest = (char *)dict_page + SizeOfPageHeaderData +
-								 page_offset;
-					char *src = (char *)&entry;
-
-					memcpy(dest, src, bytes_remaining);
-					GenericXLogFinish(xlog_state);
-					UnlockReleaseBuffer(dict_buf);
-
-					logical_page++;
-					if (logical_page >= writer.pages_allocated)
-						elog(ERROR,
-							 "dict entry spans beyond "
-							 "allocated pages");
-
-					physical_block = writer.pages[logical_page];
-					dict_buf	   = ReadBuffer(index, physical_block);
-					LockBuffer(dict_buf, BUFFER_LOCK_EXCLUSIVE);
-					xlog_state = GenericXLogStart(index);
-					dict_page =
-							GenericXLogRegisterBuffer(xlog_state, dict_buf, 0);
-					current_page = logical_page;
-
-					dest = (char *)dict_page + SizeOfPageHeaderData;
-					memcpy(dest,
-						   src + bytes_remaining,
-						   sizeof(TpDictEntry) - bytes_remaining);
-				}
-			}
-		}
-
-		if (current_page != UINT32_MAX)
-		{
-			GenericXLogFinish(xlog_state);
-			UnlockReleaseBuffer(dict_buf);
-		}
-	}
-
 	tp_segment_writer_finish(&writer);
 
 	/* Flush all pages to disk */
@@ -925,6 +739,7 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 		{
 			TpSegmentHeader *hdr = (TpSegmentHeader *)PageGetContents(
 					header_page);
+			hdr->dictionary_offset	 = header.dictionary_offset;
 			hdr->strings_offset		 = header.strings_offset;
 			hdr->entries_offset		 = header.entries_offset;
 			hdr->postings_offset	 = header.postings_offset;
@@ -949,11 +764,7 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	FlushRelationBuffers(index);
 
 	/* Cleanup */
-	if (term_blocks)
-		pfree(term_blocks);
 	pfree(all_skip_entries);
-	if (string_offsets)
-		pfree(string_offsets);
 	if (terms)
 		pfree(terms);
 	if (writer.pages)
@@ -972,11 +783,10 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 uint64
 tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 {
-	TpBuildTermInfo	 *terms;
-	uint32			  num_terms;
-	TpSegmentHeader	  header;
-	TpDictionary	  dict;
-	TpFieldTermStarts fields = {0};
+	TpBuildTermInfo *terms;
+	uint32			 num_terms;
+	TpSegmentHeader	 header;
+	TpDictEncoder	*encoder;
 
 	/*
 	 * BufFile position tracking. BufFile uses (fileno, offset)
@@ -987,15 +797,10 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	int				base_fileno;
 	TpBufFileOffset base_file_offset;
 
-	uint32 *string_offsets;
-	uint64	string_pos;
-	uint32	i;
+	uint32 i;
 
 	/* Current write position in the flat stream */
 	uint64 current_offset;
-
-	/* Per-term block tracking */
-	TpBuildTermBlockInfo *term_blocks;
 
 	/* Accumulated skip entries */
 	TpSkipEntry *all_skip_entries;
@@ -1027,78 +832,12 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	header._field_padding	  = 0;
 	header.field_stats_offset = 0;
 
-	/* Dictionary immediately follows header */
-	header.dictionary_offset = sizeof(TpSegmentHeader);
-
 	/* Write placeholder header */
 	BufFileWrite(file, &header, sizeof(TpSegmentHeader));
 	current_offset += sizeof(TpSegmentHeader);
 
-	/* Write dictionary section */
-	dict.num_terms = num_terms;
-	BufFileWrite(file, &dict, offsetof(TpDictionary, string_offsets));
-	current_offset += offsetof(TpDictionary, string_offsets);
-
-	/* Build string offsets */
-	string_offsets = palloc_extended(
-			num_terms * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-	string_pos = 0;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: segment string pool exceeds the "
-							"4 GiB format limit"),
-					 errhint("The corpus vocabulary is too large for a "
-							 "single segment.")));
-
-		string_offsets[i] = (uint32)string_pos;
-		string_pos += entry_size;
-	}
-
-	/* Write string offsets array */
-	BufFileWrite(file, string_offsets, num_terms * sizeof(uint32));
-	current_offset += num_terms * sizeof(uint32);
-
-	/* Write string pool */
-	header.strings_offset = current_offset;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint32 length	   = terms[i].key.lexeme_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
-
-		tp_record_field_start(&fields, terms[i].key.field_id, i);
-		BufFileWrite(file, &length, sizeof(uint32));
-		BufFileWrite(file, terms[i].key.lexeme, length);
-		BufFileWrite(file, &dict_offset, sizeof(uint32));
-		current_offset += tp_string_pool_entry_size(length);
-	}
-
-	/* Record entries offset */
-	header.entries_offset = current_offset;
-
-	/* Write placeholder dict entries */
-	{
-		TpDictEntry placeholder;
-
-		memset(&placeholder, 0, sizeof(TpDictEntry));
-		for (i = 0; i < num_terms; i++)
-		{
-			BufFileWrite(file, &placeholder, sizeof(TpDictEntry));
-			current_offset += sizeof(TpDictEntry);
-		}
-	}
-
-	/* Postings start here */
+	encoder				   = tp_dict_encoder_create(num_terms);
 	header.postings_offset = current_offset;
-
-	/* Initialize per-term tracking and skip entry accumulator */
-	term_blocks = palloc_extended(
-			num_terms * sizeof(TpBuildTermBlockInfo),
-			MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 
 	skip_entries_capacity = 1024;
 	skip_entries_count	  = 0;
@@ -1111,21 +850,17 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 		uint32		   doc_count;
 		uint32		   block_idx;
 		uint32		   num_blocks;
+		uint32		   skip_start = skip_entries_count;
 
-		term_blocks[i].posting_offset	= current_offset;
-		term_blocks[i].skip_entry_start = skip_entries_count;
-
-		doc_count				= terms[i].expull->num_entries;
-		term_blocks[i].doc_freq = terms[i].doc_freq;
+		doc_count = terms[i].expull->num_entries;
 
 		if (doc_count == 0)
 		{
-			term_blocks[i].block_count = 0;
+			tp_dict_encoder_add(encoder, &terms[i].key, terms[i].doc_freq, 0);
 			continue;
 		}
 
-		num_blocks				   = (uint32)tp_posting_block_count(doc_count);
-		term_blocks[i].block_count = num_blocks;
+		num_blocks = (uint32)tp_posting_block_count(doc_count);
 
 		tp_expull_reader_init(&reader, ctx->arena, terms[i].expull);
 
@@ -1196,6 +931,11 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 			}
 			all_skip_entries[skip_entries_count++] = skip;
 		}
+		tp_dict_encoder_add(
+				encoder,
+				&terms[i].key,
+				terms[i].doc_freq,
+				skip_entries_count - skip_start);
 	}
 
 	/* Write skip index */
@@ -1209,18 +949,20 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 		current_offset += skip_entries_count * sizeof(TpSkipEntry);
 	}
 
+	header.dictionary_offset = current_offset;
+	header.strings_offset	 = header.dictionary_offset +
+							tp_dict_index_size(num_terms);
+	current_offset +=
+			tp_dict_encoder_finish(encoder, build_dict_write_file, file);
+	header.entries_offset = current_offset;
+
 	/* Write per-field statistics */
 	header.field_stats_offset = current_offset;
 	BufFileWrite(
 			file,
 			ctx->field_stats,
 			ctx->field_count * sizeof(TpSegmentFieldStats));
-	BufFileWrite(
-			file,
-			tp_finish_field_starts(&fields, &header),
-			ctx->field_count * sizeof(uint32));
-	current_offset += ctx->field_count *
-					  (sizeof(TpSegmentFieldStats) + sizeof(uint32));
+	current_offset += ctx->field_count * sizeof(TpSegmentFieldStats);
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = current_offset;
@@ -1280,50 +1022,15 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	header.data_size = current_offset;
 
 	/*
-	 * Seek back to write dict entries and header with real offsets.
-	 *
-	 * Save the end position first (BufFileWrite may have crossed a
-	 * 1GB file segment boundary), then seek back to early positions
-	 * within this segment (guaranteed to be in the same 1GB segment
-	 * since the header/dict entries are near the start), then
-	 * restore the end position.
+	 * Patch only the header, preserving the append position even when
+	 * this segment spans multiple BufFile component files.
 	 */
 	{
-		TpDictEntry	   *dict_entries;
 		int				end_fileno;
 		TpBufFileOffset end_file_offset;
 
 		/* Save end position */
 		BufFileTell(file, &end_fileno, &end_file_offset);
-
-		dict_entries = palloc_extended(
-				tp_dictionary_size(num_terms), MCXT_ALLOC_HUGE);
-		for (i = 0; i < num_terms; i++)
-		{
-			dict_entries[i].skip_index_offset =
-					header.skip_index_offset +
-					((uint64)term_blocks[i].skip_entry_start *
-					 sizeof(TpSkipEntry));
-			dict_entries[i].block_count = term_blocks[i].block_count;
-			dict_entries[i].doc_freq	= term_blocks[i].doc_freq;
-		}
-
-		/* Seek back to dict entries position */
-		{
-			uint64 base_abs =
-					tp_buffile_composite_offset(base_fileno, base_file_offset);
-			int				dict_fileno;
-			TpBufFileOffset dict_offset;
-
-			tp_buffile_decompose_offset(
-					base_abs + header.entries_offset,
-					&dict_fileno,
-					&dict_offset);
-			BufFileSeek(file, dict_fileno, dict_offset, SEEK_SET);
-		}
-		BufFileWrite(file, dict_entries, tp_dictionary_size(num_terms));
-		if (dict_entries)
-			pfree(dict_entries);
 
 		/* Seek back to header position */
 		BufFileSeek(file, base_fileno, base_file_offset, SEEK_SET);
@@ -1334,11 +1041,7 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	}
 
 	/* Cleanup */
-	if (term_blocks)
-		pfree(term_blocks);
 	pfree(all_skip_entries);
-	if (string_offsets)
-		pfree(string_offsets);
 	if (terms)
 		pfree(terms);
 

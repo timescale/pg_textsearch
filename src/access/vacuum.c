@@ -290,8 +290,9 @@ tp_vacuum_measure_current_segment_tokens(
 		Relation index, BlockNumber root_block)
 {
 	TpSegmentReader *reader;
-	TpDictionary	 dictionary;
-	uint32			*string_offsets;
+	TpDictCursor	*cursor;
+	TpTermKey		 key;
+	TpDictEntry		 entry;
 	uint64			 total_tokens = 0;
 
 	reader = tp_segment_open_ex(index, root_block, false);
@@ -307,37 +308,18 @@ tp_vacuum_measure_current_segment_tokens(
 		return 0;
 	}
 
-	tp_segment_read(
-			reader,
-			reader->header->dictionary_offset,
-			&dictionary,
-			sizeof(dictionary.num_terms));
-	if (dictionary.num_terms != reader->header->num_terms)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("current segment dictionary count is inconsistent")));
-
-	string_offsets = palloc(sizeof(uint32) * dictionary.num_terms);
-	tp_segment_read(
-			reader,
-			reader->header->dictionary_offset + sizeof(dictionary.num_terms),
-			string_offsets,
-			sizeof(uint32) * dictionary.num_terms);
-
-	for (uint32 i = 0; i < dictionary.num_terms; i++)
+	cursor = tp_dict_cursor_open(reader, 0);
+	while (tp_dict_cursor_next(cursor, &key, &entry))
 	{
 		TpSegmentPostingIterator iterator;
 		TpSegmentPosting		*posting;
-		TpTermKey				 key;
-		char					*term;
-
-		term = tp_segment_read_term_key_at_index(
-				reader, i, &string_offsets[i], &key);
-		if (!tp_segment_posting_iterator_init_field(
-					&iterator, reader, key.field_id, term))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("could not read current segment term")));
+		tp_segment_posting_iterator_init_entry(
+				&iterator,
+				reader,
+				key.lexeme,
+				tp_dict_cursor_ordinal(cursor),
+				&entry,
+				false);
 
 		while (tp_segment_posting_iterator_next(&iterator, &posting))
 		{
@@ -351,10 +333,10 @@ tp_vacuum_measure_current_segment_tokens(
 		}
 
 		tp_segment_posting_iterator_free(&iterator);
-		pfree(term);
+		pfree((char *)key.lexeme);
 	}
 
-	pfree(string_offsets);
+	tp_dict_cursor_close(cursor);
 	tp_segment_close(reader);
 	return total_tokens;
 }

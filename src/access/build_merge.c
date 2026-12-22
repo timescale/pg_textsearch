@@ -21,7 +21,6 @@
 #include "segment/segment.h"
 
 #define TP_BUILD_MERGE_COPY_BUFFER_SIZE (64 * 1024)
-#define TP_BUILD_MERGE_DICT_CHUNK		4096
 
 static void
 build_merge_rewind(BufFile *file)
@@ -74,22 +73,6 @@ build_merge_copy_source(
 }
 
 static void
-build_merge_write_zeros(TpMergeSink *sink, uint64 size, char *buffer)
-{
-	uint64 remaining = size;
-
-	memset(buffer, 0, TP_BUILD_MERGE_COPY_BUFFER_SIZE);
-	while (remaining > 0)
-	{
-		Size chunk = (Size)
-				Min(remaining, (uint64)TP_BUILD_MERGE_COPY_BUFFER_SIZE);
-
-		merge_sink_write(sink, buffer, chunk);
-		remaining -= chunk;
-	}
-}
-
-static void
 build_merge_write_alive(TpMergeSink *sink, uint32 num_docs, char *buffer)
 {
 	uint32 remaining = tp_alive_bitset_size(num_docs);
@@ -124,24 +107,19 @@ tp_write_parallel_build_merge(
 		uint64				 total_tokens,
 		TpSegmentFieldStats *field_stats_out)
 {
-	BufFile			   *string_offsets_file;
-	BufFile			   *strings_file;
 	BufFile			   *refs_file;
 	BufFile			   *skips_file;
-	BufFile			   *dict_entries_file;
+	TpDictEncoder	   *encoder;
 	TpTermSegmentRef   *term_refs;
 	uint32			   *source_doc_bases;
 	char			   *copy_buffer;
 	TpSegmentHeader		header;
 	TpSegmentFieldStats field_stats[INDEX_MAX_KEYS] = {0};
-	TpFieldTermStarts	fields						= {0};
-	TpDictionary		dict;
-	uint64				source_docs		   = 0;
-	uint64				source_tokens	   = 0;
-	uint64				string_pos		   = 0;
-	uint64				skip_entries	   = 0;
-	uint64				skip_bytes_written = 0;
-	uint32				num_terms		   = 0;
+	uint64				source_docs					= 0;
+	uint64				source_tokens				= 0;
+	uint64				skip_entries				= 0;
+	uint64				skip_bytes_written			= 0;
+	uint32				num_terms					= 0;
 	uint16				field_count;
 	uint16				field_id;
 	uint32				i;
@@ -247,13 +225,11 @@ tp_write_parallel_build_merge(
 						 total_docs,
 						 total_tokens)));
 
-	string_offsets_file = BufFileCreateTemp(false);
-	strings_file		= BufFileCreateTemp(false);
-	refs_file			= BufFileCreateTemp(false);
-	skips_file			= BufFileCreateTemp(false);
-	dict_entries_file	= BufFileCreateTemp(false);
-	term_refs			= palloc_extended(
-			  num_sources * sizeof(TpTermSegmentRef), MCXT_ALLOC_HUGE);
+	refs_file  = BufFileCreateTemp(false);
+	skips_file = BufFileCreateTemp(false);
+	term_refs  = palloc_extended(
+			 num_sources * sizeof(TpTermSegmentRef),
+			 MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	copy_buffer = palloc(TP_BUILD_MERGE_COPY_BUFFER_SIZE);
 
 	/*
@@ -268,8 +244,6 @@ tp_write_parallel_build_merge(
 		uint32		num_refs	  = 0;
 		uint64		term_postings = 0;
 		uint64		term_blocks;
-		uint32		dict_offset;
-		uint32		string_offset;
 
 		min_idx = merge_find_min_source(sources, num_sources);
 		if (min_idx < 0)
@@ -289,22 +263,9 @@ tp_write_parallel_build_merge(
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("parallel build worker term has an invalid field "
 							"ID")));
-		if (tp_string_pool_offset_overflows(
-					string_pos, tp_string_pool_entry_size(term_len)))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: merged string pool exceeds 4 "
-							"GiB")));
-
-		string_offset = (uint32)string_pos;
-		dict_offset	  = (uint32)((uint64)num_terms * sizeof(TpDictEntry));
-		BufFileWrite(
-				string_offsets_file, &string_offset, sizeof(string_offset));
-		tp_record_field_start(&fields, field_id, num_terms);
-		BufFileWrite(strings_file, &term_len, sizeof(term_len));
-		BufFileWrite(strings_file, term, term_len);
-		BufFileWrite(strings_file, &dict_offset, sizeof(dict_offset));
-		string_pos += tp_string_pool_entry_size(term_len);
+		BufFileWrite(refs_file, &field_id, sizeof(field_id));
+		BufFileWrite(refs_file, &term_len, sizeof(term_len));
+		BufFileWrite(refs_file, term, term_len);
 
 		for (i = 0; i < num_sources; i++)
 		{
@@ -359,29 +320,16 @@ tp_write_parallel_build_merge(
 	header.field_count	= field_count;
 
 	merge_sink_write(sink, &header, sizeof(header));
-	header.dictionary_offset = sink->current_offset;
-
-	memset(&dict, 0, sizeof(dict));
-	dict.num_terms = num_terms;
-	merge_sink_write(sink, &dict, offsetof(TpDictionary, string_offsets));
-	build_merge_copy_file(
-			string_offsets_file,
-			(uint64)num_terms * sizeof(uint32),
-			sink,
-			copy_buffer);
-
-	header.strings_offset = sink->current_offset;
-	build_merge_copy_file(strings_file, string_pos, sink, copy_buffer);
-
-	header.entries_offset = sink->current_offset;
-	build_merge_write_zeros(sink, tp_dictionary_size(num_terms), copy_buffer);
+	encoder				   = tp_dict_encoder_create(num_terms);
 	header.postings_offset = sink->current_offset;
 
 	build_merge_rewind(refs_file);
 	for (i = 0; i < num_terms; i++)
 	{
 		TpBlockPosting block[TP_BLOCK_SIZE];
-		TpDictEntry	   entry;
+		TpTermKey	   key;
+		uint32		   term_len;
+		char		  *term;
 		uint32		   num_refs;
 		uint32		   block_count	 = 0;
 		uint32		   doc_count	 = 0;
@@ -390,6 +338,16 @@ tp_write_parallel_build_merge(
 		uint32		   ref_idx;
 		int			   previous_source = -1;
 
+		BufFileReadExact(refs_file, &field_id, sizeof(field_id));
+		BufFileReadExact(refs_file, &term_len, sizeof(term_len));
+		if (term_len > TP_MAX_TERM_LENGTH || field_id >= field_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("invalid parallel build spooled dictionary key")));
+		term = palloc((Size)term_len + 1);
+		BufFileReadExact(refs_file, term, term_len);
+		term[term_len] = '\0';
+		key			   = tp_term_key_make(field_id, term, term_len);
 		BufFileReadExact(refs_file, &num_refs, sizeof(num_refs));
 		if (num_refs == 0 || num_refs > num_sources)
 			ereport(ERROR,
@@ -398,8 +356,6 @@ tp_write_parallel_build_merge(
 							num_refs)));
 		BufFileReadExact(
 				refs_file, term_refs, num_refs * sizeof(TpTermSegmentRef));
-
-		entry.skip_index_offset = skip_bytes_written;
 
 		for (ref_idx = 0; ref_idx < num_refs; ref_idx++)
 		{
@@ -472,9 +428,8 @@ tp_write_parallel_build_merge(
 							 expected_docs,
 							 doc_count)));
 
-		entry.block_count = block_count;
-		entry.doc_freq	  = doc_count;
-		BufFileWrite(dict_entries_file, &entry, sizeof(entry));
+		tp_dict_encoder_add(encoder, &key, doc_count, block_count);
+		pfree(term);
 		skip_bytes_written += (uint64)block_count * sizeof(TpSkipEntry);
 		if ((i % 1000) == 0)
 			CHECK_FOR_INTERRUPTS();
@@ -488,13 +443,15 @@ tp_write_parallel_build_merge(
 	build_merge_copy_file(
 			skips_file, skip_entries * sizeof(TpSkipEntry), sink, copy_buffer);
 
+	header.dictionary_offset = sink->current_offset;
+	header.strings_offset	 = header.dictionary_offset +
+							tp_dict_index_size(num_terms);
+	tp_dict_encoder_finish(encoder, merge_sink_dict_write, sink);
+	header.entries_offset = sink->current_offset;
+
 	header.field_stats_offset = sink->current_offset;
 	merge_sink_write(
 			sink, field_stats, field_count * sizeof(TpSegmentFieldStats));
-	merge_sink_write(
-			sink,
-			tp_finish_field_starts(&fields, &header),
-			field_count * sizeof(uint32));
 
 	/* Preserve the document-base mapping within each field's norm block. */
 	header.fieldnorm_offset = sink->current_offset;
@@ -541,43 +498,13 @@ tp_write_parallel_build_merge(
 	tp_segment_writer_flush(&sink->writer);
 	sink->writer.buffer_pos = SizeOfPageHeaderData;
 
-	build_merge_rewind(dict_entries_file);
-	for (i = 0; i < num_terms;)
-	{
-		TpDictEntry entries[TP_BUILD_MERGE_DICT_CHUNK];
-		uint32		count = Min(TP_BUILD_MERGE_DICT_CHUNK, num_terms - i);
-		uint32		j;
-
-		BufFileReadExact(
-				dict_entries_file, entries, count * sizeof(TpDictEntry));
-		for (j = 0; j < count; j++)
-		{
-			if (pg_add_u64_overflow(
-						header.skip_index_offset,
-						entries[j].skip_index_offset,
-						&entries[j].skip_index_offset))
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("pg_textsearch: skip index offset overflow")));
-		}
-		merge_sink_write_at(
-				sink,
-				header.entries_offset + (uint64)i * sizeof(TpDictEntry),
-				entries,
-				count * sizeof(TpDictEntry));
-		i += count;
-	}
-
 	merge_sink_finish(sink, &header);
 	memcpy(field_stats_out,
 		   field_stats,
 		   field_count * sizeof(TpSegmentFieldStats));
 
-	BufFileClose(string_offsets_file);
-	BufFileClose(strings_file);
 	BufFileClose(refs_file);
 	BufFileClose(skips_file);
-	BufFileClose(dict_entries_file);
 	pfree(copy_buffer);
 	pfree(term_refs);
 	pfree(source_doc_bases);

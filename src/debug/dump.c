@@ -1239,6 +1239,18 @@ classify_segment_page(
 	{
 		entry->page_type = PAGE_SEG_HDR;
 	}
+	else if (reader->segment_version >= TP_SEGMENT_FORMAT_VERSION_6)
+	{
+		entry->page_type = PAGE_SEG_DATA;
+		if (page_start_offset < reader->header->skip_index_offset)
+			entry->data_region = DATA_POSTING;
+		else if (page_start_offset < tp_dict_index_offset(reader->header))
+			entry->data_region = DATA_SKIP;
+		else if (page_start_offset < tp_dict_data_end(reader->header))
+			entry->data_region = DATA_DICTIONARY;
+		else
+			entry->data_region = DATA_DOCMAP;
+	}
 	else if (page_start_offset < reader->header->postings_offset)
 	{
 		entry->page_type   = PAGE_SEG_DATA;

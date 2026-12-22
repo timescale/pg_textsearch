@@ -17,66 +17,18 @@
 
 /* Shared overflow guards for segment writers. */
 
-/* uint32 length, term bytes, and uint32 dictionary offset. */
-static inline uint64
-tp_string_pool_entry_size(uint32 term_len)
-{
-	return (uint64)sizeof(TpStringEntry) + term_len + sizeof(uint32);
-}
+#define TP_MAX_DICT_DATA_BYTES ((uint64)PG_UINT32_MAX + 1)
 
-/* Fill skipped fields at the same ordinal as the next nonempty field. */
-typedef struct TpFieldTermStarts
-{
-	uint32 start[INDEX_MAX_KEYS];
-	uint16 next;
-} TpFieldTermStarts;
-
-static inline void
-tp_record_field_start(
-		TpFieldTermStarts *fields, TpFieldId field, uint32 ordinal)
-{
-	if (field >= INDEX_MAX_KEYS || field + 1 < fields->next)
-		elog(ERROR,
-			 "invalid segment dictionary field order at term %u",
-			 ordinal);
-	while (fields->next <= field)
-		fields->start[fields->next++] = ordinal;
-}
-
-static inline uint32 *
-tp_finish_field_starts(
-		TpFieldTermStarts *fields, const TpSegmentHeader *header)
-{
-	/* Trailing empty fields, including a completely empty dictionary. */
-	tp_record_field_start(fields, header->field_count - 1, header->num_terms);
-	return fields->start;
-}
-
-#define TP_MAX_STRING_POOL_BYTES ((uint64)PG_UINT32_MAX + 1)
-
-/* uint32 offsets can address every byte in a 4 GiB string pool. */
+/* Block starts have uint32 offsets; the final byte may be at UINT32_MAX. */
 static inline bool
-tp_string_pool_offset_overflows(uint64 string_pos, uint64 entry_size)
+tp_dictionary_data_overflows(uint64 position, uint64 size)
 {
-	return string_pos > (uint64)PG_UINT32_MAX ||
-		   entry_size > TP_MAX_STRING_POOL_BYTES - string_pos;
+	return position > (uint64)PG_UINT32_MAX ||
+		   size > TP_MAX_DICT_DATA_BYTES - position;
 }
 
-#define TP_MAX_DICTIONARY_TERMS \
-	((uint32)((uint64)PG_UINT32_MAX / sizeof(TpDictEntry) + 1))
+#define TP_MAX_DICTIONARY_TERMS	 PG_UINT32_MAX
 #define TP_MAX_GROWABLE_CAPACITY (PG_UINT32_MAX - 1)
-
-static inline bool
-tp_dictionary_offsets_fit(uint32 num_terms)
-{
-	return num_terms <= TP_MAX_DICTIONARY_TERMS;
-}
-
-static inline uint64
-tp_dictionary_size(uint32 num_terms)
-{
-	return (uint64)num_terms * sizeof(TpDictEntry);
-}
 
 static inline bool
 tp_document_count_fits(uint64 num_docs)
@@ -126,7 +78,6 @@ typedef struct TpSegmentReader
 	/* Cached header */
 	TpSegmentHeader *header;
 	Buffer			 header_buffer;
-	uint32			 field_term_start[INDEX_MAX_KEYS + 1]; /* incl. end */
 
 	/* Cached page map loaded from page index */
 	BlockNumber *page_map;
@@ -161,6 +112,7 @@ typedef struct TpSegmentReader
 	/* BufFile-backed reading (for temp file segments, NULL for normal) */
 	BufFile *buffile;
 	uint64	 buffile_base; /* Base byte offset of segment in BufFile */
+
 } TpSegmentReader;
 
 /*
@@ -326,6 +278,13 @@ typedef struct TpSegmentPrefixCandidates
 } TpSegmentPrefixCandidates;
 
 /* Segment posting iterator functions */
+extern void tp_segment_posting_iterator_init_entry(
+		TpSegmentPostingIterator *iter,
+		TpSegmentReader			 *reader,
+		const char				 *term,
+		uint32					  ordinal,
+		const TpDictEntry		 *entry,
+		bool					  force_copy);
 extern bool tp_segment_posting_iterator_init(
 		TpSegmentPostingIterator *iter,
 		TpSegmentReader			 *reader,

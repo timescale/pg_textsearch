@@ -323,6 +323,8 @@ BEGIN
         RAISE EXCEPTION 'single L1 layout was not constructed: %',
                         single_summary;
     END IF;
+    -- Dictionary compression keeps this L1 within the last spill's
+    -- factor-of-two window, so the complete cascade can consolidate.
     IF regexp_count(deep_summary, 'L[0-7] Segment [0-9]+:') <> 1
        OR deep_summary !~ E'L1 Segment 1: [^\n]*, docs=256\n'
        OR bm25_needs_compaction('force_tier_deep_idx'::regclass) THEN
@@ -549,7 +551,7 @@ BEGIN
         SELECT batch,
                'lowfrequency ' ||
                string_agg(format('lf%sx%s', batch, term), ' ' ORDER BY term)
-        FROM generate_series(1, 9000) term;
+        FROM generate_series(1, 12000) term;
         PERFORM bm25_spill_index('force_low_frequency_idx');
     END LOOP;
 END
@@ -601,7 +603,8 @@ BEGIN
     FOR batch IN 0..3 LOOP
         INSERT INTO force_bounded
         SELECT batch * 2000 + gs,
-               'common ' || repeat(md5((batch * 2000 + gs)::text), 4)
+               'common ' || repeat('prefix', 16) ||
+               md5((batch * 2000 + gs)::text)
         FROM generate_series(1, 2000) gs;
         PERFORM bm25_spill_index('force_bounded_idx');
     END LOOP;

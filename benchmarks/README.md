@@ -331,6 +331,31 @@ python3 -m unittest discover -s benchmarks/runner -v
 
 ## Datasets
 
+### Dictionary Size Model (No Database Required)
+
+From the repository root:
+
+```bash
+python3 benchmarks/dictionary_size.py terms.csv
+python3 test/scripts/dictionary_size_test.py
+```
+
+The input is headerless UTF-8 CSV: `field_id,lexeme,doc_freq`, strictly
+ordered by the two-byte big-endian field ID and lexeme bytes. Export actual
+PostgreSQL lexemes, not raw document words. Zero-frequency terms are retained.
+The model compares front-coded blocks of 16, 32, 64 and 128 terms with two
+unreleased V6 baselines: `interim_v6` includes per-term field tags;
+`field_ranges_v6` removes them and stores field boundaries outside the
+dictionary. The implemented format uses fixed 64-term blocks; the other
+sizes are measurement comparisons, not format settings.
+
+Output separates suffix text, surviving field-prefix bytes, metadata
+varints and the 16-byte-per-block index, including ordered signposts.
+Totals exclude postings, skips, segment headers, the baseline's separate
+field-boundary array, and physical page overhead; measure those separately
+from the actual index. This is an exact byte model, not an observed index
+size or a latency prediction.
+
 ### Multi-Field SQL Gold Set (No Download)
 
 Five queries over eight documents check field weights, stemming, empty

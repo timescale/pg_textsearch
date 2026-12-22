@@ -36,8 +36,8 @@ extern bool tp_compress_segments;
 
 /*
  * Types TpMergeSource, TpTermSegmentRef, TpMergedTerm,
- * TpMergePostingInfo, TpPostingMergeSource, TpMergeDocMapping,
- * and MergeTermBlockInfo are defined in merge_internal.h.
+ * TpMergePostingInfo, TpPostingMergeSource and TpMergeDocMapping
+ * are defined in merge_internal.h.
  */
 
 /* ----------------------------------------------------------------
@@ -104,6 +104,12 @@ merge_sink_write(TpMergeSink *sink, const void *data, Size size)
 {
 	tp_segment_writer_write(&sink->writer, data, size);
 	sink->current_offset = sink->writer.current_offset;
+}
+
+void
+merge_sink_dict_write(void *sink, const void *data, Size size)
+{
+	merge_sink_write(sink, data, size);
 }
 
 /*
@@ -223,30 +229,6 @@ merge_sink_write_posting_block(
  * ----------------------------------------------------------------
  */
 
-#define TP_MERGE_STRING_OFFSETS_WINDOW 1024
-
-static void
-merge_source_refill_string_offsets(TpMergeSource *source)
-{
-	TpSegmentHeader *header = source->reader->header;
-	uint32			 count;
-
-	Assert(source->reader->buffile != NULL);
-	Assert(source->current_idx < source->num_terms);
-
-	count =
-			Min(TP_MERGE_STRING_OFFSETS_WINDOW,
-				source->num_terms - source->current_idx);
-	tp_segment_read(
-			source->reader,
-			header->dictionary_offset + sizeof(uint32) +
-					(uint64)source->current_idx * sizeof(uint32),
-			source->string_offsets,
-			count * sizeof(uint32));
-	source->string_offsets_start = source->current_idx;
-	source->string_offsets_count = count;
-}
-
 /*
  * Advance a merge source to its next term.
  * Returns false if source is exhausted.
@@ -254,8 +236,7 @@ merge_source_refill_string_offsets(TpMergeSource *source)
 bool
 merge_source_advance(TpMergeSource *source)
 {
-	TpSegmentHeader *header;
-	TpTermKey		 key;
+	TpTermKey key;
 
 	if (source->exhausted)
 		return false;
@@ -267,36 +248,15 @@ merge_source_advance(TpMergeSource *source)
 		source->current_term = NULL;
 	}
 
-	source->current_idx++;
-
-	if (source->current_idx >= source->num_terms)
+	if (!tp_dict_cursor_next(source->cursor, &key, &source->current_entry))
 	{
 		source->exhausted = true;
 		return false;
 	}
 
-	header = source->reader->header;
-
-	if (source->current_idx < source->string_offsets_start ||
-		source->current_idx >=
-				source->string_offsets_start + source->string_offsets_count)
-		merge_source_refill_string_offsets(source);
-
-	/* Read the term at current index */
-	source->current_term = tp_segment_read_term_key_at_index(
-			source->reader,
-			source->current_idx,
-			&source->string_offsets
-					 [source->current_idx - source->string_offsets_start],
-			&key);
-	source->field_id = key.field_id;
-
-	/* Read the dictionary entry (version-aware) */
-	tp_segment_read_dict_entry(
-			source->reader,
-			header,
-			source->current_idx,
-			&source->current_entry);
+	source->current_idx	 = tp_dict_cursor_ordinal(source->cursor);
+	source->current_term = (char *)key.lexeme;
+	source->field_id	 = key.field_id;
 
 	return true;
 }
@@ -310,7 +270,6 @@ bool
 merge_source_init(TpMergeSource *source, Relation index, BlockNumber root)
 {
 	TpSegmentHeader *header;
-	TpDictionary	 dict_header;
 
 	memset(source, 0, sizeof(TpMergeSource));
 	source->exhausted = true; /* Assume failure */
@@ -328,26 +287,10 @@ merge_source_init(TpMergeSource *source, Relation index, BlockNumber root)
 
 	source->num_terms = header->num_terms;
 
-	/* Read dictionary header */
-	tp_segment_read(
-			source->reader,
-			header->dictionary_offset,
-			&dict_header,
-			sizeof(dict_header.num_terms));
+	source->cursor = tp_dict_cursor_open(source->reader, 0);
 
-	/* Cache all string offsets for this segment */
-	source->string_offsets = palloc_extended(
-			sizeof(uint32) * source->num_terms, MCXT_ALLOC_HUGE);
-	tp_segment_read(
-			source->reader,
-			header->dictionary_offset + sizeof(dict_header.num_terms),
-			source->string_offsets,
-			sizeof(uint32) * source->num_terms);
-	source->string_offsets_start = 0;
-	source->string_offsets_count = source->num_terms;
-
-	/* Position before first term (advance will move to index 0) */
-	source->current_idx	 = UINT32_MAX; /* Will wrap to 0 on advance */
+	/* The cursor supplies absolute ordinals, including the first term. */
+	source->current_idx	 = UINT32_MAX;
 	source->exhausted	 = false;
 	source->current_term = NULL;
 
@@ -356,8 +299,8 @@ merge_source_init(TpMergeSource *source, Relation index, BlockNumber root)
 	{
 		tp_segment_close(source->reader);
 		source->reader = NULL;
-		pfree(source->string_offsets);
-		source->string_offsets = NULL;
+		tp_dict_cursor_close(source->cursor);
+		source->cursor = NULL;
 		return false;
 	}
 
@@ -373,7 +316,6 @@ bool
 merge_source_init_from_reader(TpMergeSource *source, TpSegmentReader *reader)
 {
 	TpSegmentHeader *header;
-	TpDictionary	 dict_header;
 
 	memset(source, 0, sizeof(TpMergeSource));
 	source->exhausted = true; /* Assume failure */
@@ -389,20 +331,7 @@ merge_source_init_from_reader(TpMergeSource *source, TpSegmentReader *reader)
 
 	source->num_terms = header->num_terms;
 
-	/* Read dictionary header */
-	tp_segment_read(
-			source->reader,
-			header->dictionary_offset,
-			&dict_header,
-			sizeof(dict_header.num_terms));
-
-	/* Cache a bounded string-offset window for the BufFile source. */
-	source->string_offsets = palloc_extended(
-			sizeof(uint32) *
-					Min(TP_MERGE_STRING_OFFSETS_WINDOW, source->num_terms),
-			MCXT_ALLOC_HUGE);
-	source->string_offsets_start = 0;
-	source->string_offsets_count = 0;
+	source->cursor = tp_dict_cursor_open(source->reader, 0);
 
 	/* Position before first term */
 	source->current_idx	 = UINT32_MAX;
@@ -412,9 +341,9 @@ merge_source_init_from_reader(TpMergeSource *source, TpSegmentReader *reader)
 	/* Advance to first term */
 	if (!merge_source_advance(source))
 	{
-		pfree(source->string_offsets);
-		source->string_offsets = NULL;
-		source->reader		   = NULL; /* Don't close, caller owns it */
+		tp_dict_cursor_close(source->cursor);
+		source->cursor = NULL;
+		source->reader = NULL; /* Don't close, caller owns it */
 		return false;
 	}
 
@@ -432,10 +361,10 @@ merge_source_close(TpMergeSource *source)
 		pfree(source->current_term);
 		source->current_term = NULL;
 	}
-	if (source->string_offsets)
+	if (source->cursor)
 	{
-		pfree(source->string_offsets);
-		source->string_offsets = NULL;
+		tp_dict_cursor_close(source->cursor);
+		source->cursor = NULL;
 	}
 	if (source->reader)
 	{
@@ -1218,8 +1147,6 @@ free_term_posting_sources(TpPostingMergeSource *psources, int num_psources)
 	pfree(psources);
 }
 
-/* MergeTermBlockInfo is defined in merge_internal.h */
-
 /* ----------------------------------------------------------------
  * Unified merged segment writer
  * ----------------------------------------------------------------
@@ -1228,29 +1155,14 @@ free_term_posting_sources(TpPostingMergeSource *psources, int num_psources)
 void
 tp_validate_merged_terms(TpMergedTerm *terms, uint32 num_terms)
 {
-	uint64 string_pos	= 0;
 	uint64 skip_entries = 0;
 	uint32 i;
 
-	if (!tp_dictionary_offsets_fit(num_terms))
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("pg_textsearch: segment dictionary exceeds %u terms",
-						TP_MAX_DICTIONARY_TERMS)));
-
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size	 = tp_string_pool_entry_size(terms[i].term_len);
 		uint64 term_postings = 0;
 		uint64 blocks;
 		uint32 ref;
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: merged string pool exceeds 4 "
-							"GiB")));
-		string_pos += entry_size;
 
 		for (ref = 0; ref < terms[i].num_segment_refs; ref++)
 		{
@@ -1301,26 +1213,16 @@ write_merged_segment_to_sink(
 		BlockNumber			 next_segment,
 		TpSegmentFieldStats *field_stats_out)
 {
-	TpSegmentHeader		header;
-	TpDictionary		dict;
-	TpFieldTermStarts	fields = {0};
-	TpDocMapBuilder	   *docmap;
-	TpMergeDocMapping	doc_mapping;
-	MergeTermBlockInfo *term_blocks;
-	uint32			   *string_offsets;
-	uint64				string_pos;
-	uint32				i;
+	TpSegmentHeader	  header;
+	TpDictEncoder	 *encoder;
+	TpDocMapBuilder	 *docmap;
+	TpMergeDocMapping doc_mapping;
+	uint32			  i;
 
 	/* Accumulated skip entries for all terms */
 	TpSkipEntry *all_skip_entries;
 	uint32		 skip_entries_count;
 	uint32		 skip_entries_capacity;
-
-	if (!tp_dictionary_offsets_fit(num_terms))
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("pg_textsearch: segment dictionary exceeds %u terms",
-						TP_MAX_DICTIONARY_TERMS)));
 
 	/* Build docmap and direct mapping arrays from source segments */
 	docmap = build_merged_docmap(
@@ -1353,68 +1255,8 @@ write_merged_segment_to_sink(
 	/* Write placeholder header */
 	merge_sink_write(sink, &header, sizeof(TpSegmentHeader));
 
-	/* Dictionary immediately follows header */
-	header.dictionary_offset = sink->current_offset;
-
-	/* Write dictionary header */
-	memset(&dict, 0, sizeof(dict));
-	dict.num_terms = num_terms;
-	merge_sink_write(sink, &dict, offsetof(TpDictionary, string_offsets));
-
-	/* Calculate string offsets */
-	string_offsets = palloc_extended(
-			num_terms * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-	string_pos = 0;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].term_len);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: merged segment string pool "
-							"exceeds the 4 GiB format limit"),
-					 errhint("The corpus vocabulary is too large for a "
-							 "single segment.")));
-
-		string_offsets[i] = (uint32)string_pos;
-		string_pos += entry_size;
-	}
-
-	/* Write string offsets array */
-	merge_sink_write(sink, string_offsets, num_terms * sizeof(uint32));
-
-	/* Write string pool */
-	header.strings_offset = sink->current_offset;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint32 length	   = terms[i].term_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
-
-		tp_record_field_start(&fields, terms[i].field_id, i);
-		merge_sink_write(sink, &length, sizeof(uint32));
-		merge_sink_write(sink, terms[i].term, length);
-		merge_sink_write(sink, &dict_offset, sizeof(uint32));
-	}
-
-	/* Record entries offset - dict entries written after postings */
-	header.entries_offset = sink->current_offset;
-
-	/* Write placeholder dict entries */
-	{
-		TpDictEntry placeholder;
-		memset(&placeholder, 0, sizeof(TpDictEntry));
-		for (i = 0; i < num_terms; i++)
-			merge_sink_write(sink, &placeholder, sizeof(TpDictEntry));
-	}
-
-	/* Postings start here */
+	encoder				   = tp_dict_encoder_create(num_terms);
 	header.postings_offset = sink->current_offset;
-
-	/* Initialize per-term tracking and skip entry accumulator */
-	term_blocks = palloc_extended(
-			num_terms * sizeof(MergeTermBlockInfo),
-			MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 
 	skip_entries_capacity = 1024;
 	skip_entries_count	  = 0;
@@ -1461,15 +1303,12 @@ write_merged_segment_to_sink(
 		uint32				  block_count = 0;
 		uint32				  doc_count	  = 0;
 		uint32				  num_blocks  = 0;
-
-		/* Record where this term's postings start */
-		term_blocks[i].posting_offset	= sink->current_offset;
-		term_blocks[i].skip_entry_start = skip_entries_count;
+		TpTermKey			  key		  = tp_term_key_make(
+				terms[i].field_id, terms[i].term, terms[i].term_len);
 
 		if (terms[i].num_segment_refs == 0)
 		{
-			term_blocks[i].doc_freq	   = 0;
-			term_blocks[i].block_count = 0;
+			tp_dict_encoder_add(encoder, &key, 0, 0);
 			continue;
 		}
 
@@ -1568,8 +1407,7 @@ write_merged_segment_to_sink(
 		if (block_count > 0)
 			FLUSH_BLOCK(block_buf, block_count, num_blocks);
 
-		term_blocks[i].doc_freq	   = doc_count;
-		term_blocks[i].block_count = num_blocks;
+		tp_dict_encoder_add(encoder, &key, doc_count, num_blocks);
 
 		free_term_posting_sources(psources, num_psources);
 
@@ -1594,16 +1432,18 @@ write_merged_segment_to_sink(
 
 	pfree(all_skip_entries);
 
+	header.dictionary_offset = sink->current_offset;
+	header.strings_offset	 = header.dictionary_offset +
+							tp_dict_index_size(num_terms);
+	tp_dict_encoder_finish(encoder, merge_sink_dict_write, sink);
+	header.entries_offset = sink->current_offset;
+
 	/* Write per-field statistics (one entry per field, field-major order) */
 	header.field_stats_offset = sink->current_offset;
 	merge_sink_write(
 			sink,
 			docmap->field_stats,
 			docmap->field_count * sizeof(TpSegmentFieldStats));
-	merge_sink_write(
-			sink,
-			tp_finish_field_starts(&fields, &header),
-			docmap->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table (field-major: one num_docs-byte block/field) */
 	header.fieldnorm_offset = sink->current_offset;
@@ -1653,34 +1493,9 @@ write_merged_segment_to_sink(
 	/* Finalize data_size */
 	header.data_size = sink->current_offset;
 
-	/* Flush writer before dictionary and header backpatching. */
+	/* Flush writer before the final header patch. */
 	tp_segment_writer_flush(&sink->writer);
 	sink->writer.buffer_pos = SizeOfPageHeaderData;
-
-	/* Backpatch dict entries */
-	{
-		TpDictEntry *dict_entries;
-
-		dict_entries = palloc_extended(
-				tp_dictionary_size(num_terms), MCXT_ALLOC_HUGE);
-		for (i = 0; i < num_terms; i++)
-		{
-			dict_entries[i].skip_index_offset =
-					header.skip_index_offset +
-					((uint64)term_blocks[i].skip_entry_start *
-					 sizeof(TpSkipEntry));
-			dict_entries[i].block_count = term_blocks[i].block_count;
-			dict_entries[i].doc_freq	= term_blocks[i].doc_freq;
-		}
-
-		merge_sink_write_at(
-				sink,
-				header.entries_offset,
-				dict_entries,
-				tp_dictionary_size(num_terms));
-		if (dict_entries)
-			pfree(dict_entries);
-	}
 
 	merge_sink_finish(sink, &header);
 
@@ -1689,10 +1504,6 @@ write_merged_segment_to_sink(
 		   docmap->field_count * sizeof(TpSegmentFieldStats));
 
 	/* Cleanup */
-	if (string_offsets)
-		pfree(string_offsets);
-	if (term_blocks)
-		pfree(term_blocks);
 	free_merge_doc_mapping(&doc_mapping);
 	tp_docmap_destroy(docmap);
 }

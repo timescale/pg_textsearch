@@ -15,12 +15,13 @@
 #include "segment/io.h"
 #include "segment/segment.h"
 
-static void
-tp_segment_posting_iterator_init_at(
+void
+tp_segment_posting_iterator_init_entry(
 		TpSegmentPostingIterator *iter,
 		TpSegmentReader			 *reader,
 		const char				 *term,
 		uint32					  dict_entry_idx,
+		const TpDictEntry		 *entry,
 		bool					  force_copy)
 {
 	memset(iter, 0, sizeof(*iter));
@@ -28,10 +29,9 @@ tp_segment_posting_iterator_init_at(
 	iter->term			 = term;
 	iter->dict_entry_idx = dict_entry_idx;
 	iter->force_copy	 = force_copy;
-	tp_segment_read_dict_entry(
-			reader, reader->header, dict_entry_idx, &iter->dict_entry);
-	iter->initialized = true;
-	iter->finished	  = (iter->dict_entry.block_count == 0);
+	iter->dict_entry	 = *entry;
+	iter->initialized	 = true;
+	iter->finished		 = (iter->dict_entry.block_count == 0);
 }
 
 /*
@@ -85,6 +85,7 @@ tp_segment_posting_iterator_init_field(
 {
 	TpSegmentHeader *header;
 	uint32			 dict_entry_idx;
+	TpDictEntry		 entry;
 
 	if (!reader || !reader->header)
 		return false;
@@ -99,12 +100,12 @@ tp_segment_posting_iterator_init_field(
 	if (field_id >= header->field_count)
 		return false;
 
-	if (!tp_segment_lookup_term(
-				reader, header, field_id, term, &dict_entry_idx, NULL))
+	if (!tp_dict_lookup(
+				reader, field_id, term, strlen(term), &dict_entry_idx, &entry))
 		return false;
 
-	tp_segment_posting_iterator_init_at(
-			iter, reader, term, dict_entry_idx, false);
+	tp_segment_posting_iterator_init_entry(
+			iter, reader, term, dict_entry_idx, &entry, false);
 	return true;
 }
 
@@ -121,10 +122,44 @@ tp_segment_posting_iterator_init(
 	return tp_segment_posting_iterator_init_field(iter, reader, 0, term);
 }
 
+static void
+prefix_add_postings(
+		TpSegmentPostingIterator  *iter,
+		TpSegmentPrefixCandidates *candidates,
+		uint32					  *postings_since_interrupt)
+{
+	TpSegmentPosting *posting;
+
+	while (tp_segment_posting_iterator_next(iter, &posting))
+	{
+		uint8 *byte;
+		uint8  mask;
+
+		if (posting->doc_id >= iter->reader->header->num_docs)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("corrupt segment: posting document ID %u "
+							"exceeds document count %u",
+							posting->doc_id,
+							iter->reader->header->num_docs)));
+		if (++*postings_since_interrupt == 4096)
+		{
+			CHECK_FOR_INTERRUPTS();
+			*postings_since_interrupt = 0;
+		}
+		byte = &candidates->doc_bitmap[posting->doc_id >> 3];
+		mask = (uint8)(1 << (posting->doc_id & 7));
+		if ((*byte & mask) == 0)
+		{
+			*byte |= mask;
+			candidates->estimate++;
+		}
+	}
+}
+
 /*
- * Build candidates for dictionary terms with the prefix. Small expansions
- * return one iterator per term for ordered merging. Broad expansions consume
- * one iterator at a time into a document bitmap, bounding simultaneous pins.
+ * Small prefixes retain at most max_iterators. Broader prefixes turn the
+ * retained entries into a bitmap and continue the same dictionary cursor.
  */
 void
 tp_segment_prefix_candidates_init(
@@ -135,131 +170,75 @@ tp_segment_prefix_candidates_init(
 		uint32					   max_iterators,
 		TpSegmentPrefixCandidates *candidates)
 {
-	TpSegmentHeader *header;
-	TpDictionary	 dict_header;
-	char			*prefix_string;
-	uint32			 first;
-	uint32			 end;
-	uint32			 left;
-	uint32			 postings_since_interrupt = 0;
-	uint32			 right;
+	TpDictCursor *cursor;
+	TpTermKey	  key;
+	TpDictEntry	  entry;
+	uint32		  first;
+	uint32		  postings_since_interrupt = 0;
 
 	memset(candidates, 0, sizeof(*candidates));
 	if (!reader || !reader->header || prefix_length <= 0)
 		return;
-
-	header = reader->header;
-	if (header->num_terms == 0 || header->dictionary_offset == 0)
-		return;
-
-	tp_segment_read(
-			reader,
-			header->dictionary_offset,
-			&dict_header,
-			sizeof(dict_header.num_terms));
-
-	if (dict_header.num_terms != header->num_terms)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("corrupt segment: dictionary term count %u "
-						"does not match segment term count %u",
-						dict_header.num_terms,
-						header->num_terms)));
-
-	tp_segment_check_field_id(header, field_id);
-
-	prefix_string = pnstrdup(prefix, prefix_length);
-
-	left  = reader->field_term_start[field_id];
-	right = reader->field_term_start[field_id + 1];
-	while (left < right)
+	first  = tp_dict_lower_bound(reader, field_id, prefix, prefix_length);
+	cursor = tp_dict_cursor_open(reader, first);
+	while (tp_dict_cursor_next(cursor, &key, &entry))
 	{
-		uint32 mid = left + (right - left) / 2;
-		char  *lexeme =
-				tp_segment_read_term_key_at_index(reader, mid, NULL, NULL);
-		int cmp = strcmp(lexeme, prefix_string);
+		uint32 ordinal = tp_dict_cursor_ordinal(cursor);
+		bool   matches = key.field_id == field_id &&
+					   key.lexeme_len >= (uint32)prefix_length &&
+					   memcmp(key.lexeme, prefix, prefix_length) == 0;
 
-		pfree(lexeme);
-		if (cmp < 0)
-			left = mid + 1;
-		else
-			right = mid;
-	}
-
-	first = left;
-	end	  = first;
-	while (end < reader->field_term_start[field_id + 1])
-	{
-		char *lexeme =
-				tp_segment_read_term_key_at_index(reader, end, NULL, NULL);
-		int cmp = strncmp(lexeme, prefix_string, prefix_length);
-
-		pfree(lexeme);
-		if (cmp != 0)
+		pfree((char *)key.lexeme);
+		if (!matches)
 			break;
-		end++;
-	}
-	pfree(prefix_string);
-
-	if (end - first <= max_iterators)
-	{
-		candidates->iterator_count = end - first;
-		if (candidates->iterator_count == 0)
-			return;
-
-		candidates->iterators = palloc_array(
-				TpSegmentPostingIterator, candidates->iterator_count);
-		for (uint32 i = 0; i < candidates->iterator_count; i++)
-		{
-			TpSegmentPostingIterator *iter = &candidates->iterators[i];
-
-			tp_segment_posting_iterator_init_at(
-					iter, reader, NULL, first + i, true);
-			candidates->estimate =
-					Min((uint64)header->num_docs,
-						candidates->estimate + iter->dict_entry.doc_freq);
-		}
-		return;
-	}
-
-	candidates->doc_bitmap = palloc0(((Size)header->num_docs + 7) / 8);
-	for (uint32 i = first; i < end; i++)
-	{
-		TpSegmentPostingIterator iter;
-		TpSegmentPosting		*posting;
-
 		CHECK_FOR_INTERRUPTS();
-		tp_segment_posting_iterator_init_at(&iter, reader, NULL, i, false);
-		while (tp_segment_posting_iterator_next(&iter, &posting))
+		if (candidates->doc_bitmap == NULL &&
+			candidates->iterator_count < max_iterators)
 		{
-			uint8 *byte;
-			uint8  mask;
-
-			if (posting->doc_id >= header->num_docs)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("corrupt segment: posting document ID %u "
-								"exceeds document count %u",
-								posting->doc_id,
-								header->num_docs)));
-
-			if (++postings_since_interrupt == 4096)
-			{
-				CHECK_FOR_INTERRUPTS();
-				postings_since_interrupt = 0;
-			}
-
-			byte = &candidates->doc_bitmap[posting->doc_id >> 3];
-			mask = (uint8)(1 << (posting->doc_id & 7));
-
-			if ((*byte & mask) == 0)
-			{
-				*byte |= mask;
-				candidates->estimate++;
-			}
+			if (candidates->iterators == NULL)
+				candidates->iterators = palloc_array(
+						TpSegmentPostingIterator,
+						Min(max_iterators, reader->header->num_terms - first));
+			tp_segment_posting_iterator_init_entry(
+					&candidates->iterators[candidates->iterator_count++],
+					reader,
+					NULL,
+					ordinal,
+					&entry,
+					true);
+			candidates->estimate =
+					Min((uint64)reader->header->num_docs,
+						candidates->estimate + entry.doc_freq);
+			continue;
 		}
-		tp_segment_posting_iterator_free(&iter);
+		if (candidates->doc_bitmap == NULL)
+		{
+			candidates->doc_bitmap = palloc0(
+					((Size)reader->header->num_docs + 7) / 8);
+			candidates->estimate = 0;
+			for (uint32 i = 0; i < candidates->iterator_count; i++)
+			{
+				prefix_add_postings(
+						&candidates->iterators[i],
+						candidates,
+						&postings_since_interrupt);
+				tp_segment_posting_iterator_free(&candidates->iterators[i]);
+			}
+			if (candidates->iterators != NULL)
+				pfree(candidates->iterators);
+			candidates->iterators	   = NULL;
+			candidates->iterator_count = 0;
+		}
+		{
+			TpSegmentPostingIterator iter;
+
+			tp_segment_posting_iterator_init_entry(
+					&iter, reader, NULL, ordinal, &entry, false);
+			prefix_add_postings(&iter, candidates, &postings_since_interrupt);
+			tp_segment_posting_iterator_free(&iter);
+		}
 	}
+	tp_dict_cursor_close(cursor);
 }
 
 /*
@@ -714,8 +693,7 @@ tp_segment_roots_get_doc_freq(
 
 	for (uint32 root_idx = 0; root_idx < root_count; root_idx++)
 	{
-		TpSegmentHeader *header;
-		TpDictEntry		 dict_entry;
+		TpDictEntry dict_entry;
 
 		reader = tp_segment_open(index, roots[root_idx]);
 		if (!reader)
@@ -724,9 +702,8 @@ tp_segment_roots_get_doc_freq(
 					 errmsg("could not open BM25 segment %u",
 							roots[root_idx])));
 
-		header = reader->header;
-		if (tp_segment_lookup_term(
-					reader, header, field_id, term, NULL, &dict_entry))
+		if (tp_dict_lookup(
+					reader, field_id, term, strlen(term), NULL, &dict_entry))
 			doc_freq += dict_entry.doc_freq;
 
 		tp_segment_close(reader);
@@ -769,8 +746,7 @@ tp_batch_get_segment_roots_doc_freq(
 
 		header = reader->header;
 
-		if (header->num_terms == 0 || header->dictionary_offset == 0 ||
-			field_id >= header->field_count)
+		if (header->num_terms == 0 || field_id >= header->field_count)
 		{
 			tp_segment_close(reader);
 			continue;
@@ -781,11 +757,11 @@ tp_batch_get_segment_roots_doc_freq(
 		{
 			TpDictEntry dict_entry;
 
-			if (tp_segment_lookup_term(
+			if (tp_dict_lookup(
 						reader,
-						header,
 						field_id,
 						terms[term_idx],
+						strlen(terms[term_idx]),
 						NULL,
 						&dict_entry))
 				doc_freqs[term_idx] += dict_entry.doc_freq;
