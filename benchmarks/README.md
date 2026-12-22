@@ -341,6 +341,37 @@ roll back their changes.
 
 ### MS MARCO v2 Title/Body (Optional Multi-Field)
 
+For a **separate** revision comparison, use the `compare` suite above.
+Both upstream revisions must support `bm25_query` and `bm25_field`.
+`all` never includes this workload. The only accepted size is `10K`:
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=10K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+```
+
+The common harness downloads a hash-pinned 40 MiB archive prefix, takes
+the first 10,001 documents except ordinal 3,543 (embedded NUL), and uses
+the first 100 dev1 queries. Both prepared CSV hashes are pinned and checked
+before each arm. This is a biased first-shard sample, **not** the full
+corpus or the passage workload. Do not compare their timings.
+
+The `revision-comparison-multi-field-*` artifact records both builds,
+settings, plans and hits. The same runner starts a fresh cluster per arm,
+base first. Each query warms once, then runs three times (not the five
+in the local example below). Report the median of the three mean server
+execution times across queries, including EXPLAIN ANALYZE overhead.
+Every timed plan must execute the ordered title/body index scan and
+return the warmup row count. Both arms check the fixed SQL gold set and
+must agree exactly on ordered warmup top-10 IDs and scores, including
+empty results. This can reject reordered ties and cannot detect errors
+shared by both revisions. There is no independent dev1 relevance or
+top-10 oracle. Automatic comments require the updated workflow and
+reporter on `main`; use `dry_run=true` for a branch trial.
+
+#### Standalone run
+
 Use the [MS MARCO v2 document corpus][msmarco-v2] (32.3 GiB) and its
 dev1 queries. This example takes the first 1,000 documents and 100 queries.
 Run it from the repository root on the database server with Python 3.10+,

@@ -1,0 +1,167 @@
+"""Fixed MS MARCO v2 title/body protocol for the revision comparison."""
+
+import csv
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+
+
+BENCH = Path(__file__).resolve().parents[1]
+SOURCE = BENCH / "datasets" / "msmarco-v2"
+sys.path.insert(0, str(SOURCE))
+from multi_field import digest, prepare as convert, workload
+
+
+DATA = SOURCE / "data"
+GOLD = BENCH / "sql" / "multi_field_gold.sql"
+FILES = [Path(__file__), SOURCE / "multi_field.py", GOLD,
+         BENCH / "expected" / "multi_field_gold.csv",
+         BENCH.parent / "test" / "sql" / "validation.sql"]
+URL = "https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking"
+PREFIX_SHA = "52577957d79b8981fb1a20de6c7f0a8ce495d91a8bf9f3e618d8a733a0928bde"
+CORPUS = {
+    "dataset": "multi-field", "requested_size": "10K", "documents": 10000,
+    "queries": 100, "excluded_nul_ordinals": [3543], "corpus_bytes": 70797784,
+    "corpus_sha256":
+        "fa3c1e671a3440ffa38ed81529c91e23beb2fcb65bbac94467a6d925c4c76d8d",
+    "queries_sha256":
+        "79c81f246925772829cd5a791f2f5cf31df0f140fe7a2de7e404e3170de8046e",
+}
+PROTOCOL = {"protocol": 3, "top_k": 10, "title_weight": 2, "body_weight": 1,
+            "warmups": 1, "repetitions": 3, "text_config": "english",
+            "k1": 1.2, "b": 0.75}
+DESCRIPTION = (
+    "MS MARCO v2 documents, title 2 / body 1 (not passages). First 10,001 "
+    "records excluding ordinal 3543 (NUL): 10,000 documents, first 100 dev1 "
+    "queries. One warmup per query, then three EXPLAIN ANALYZE index scans. "
+    "Median "
+    "of the three repetition means, excluding planning. Both arms passed "
+    "the fixed SQL gold set and matched ordered top-10 IDs and scores on "
+    "warmup; no independent oracle or relevance judgments for dev1."
+)
+
+
+def prepare(output, command):
+    DATA.mkdir()
+    prefix = DATA / "prefix.tar"
+    queries = DATA / "docv2_dev_queries.tsv"
+    curl = ["curl", "-fsSL", "--retry", "3"]
+    limit = 40 * 1024**2
+    command(curl + ["--range", f"0-{limit - 1}", "--max-filesize", str(limit),
+                    "-o", str(prefix), f"{URL}/msmarco_v2_doc.tar"],
+            output / "download.log")
+    command(curl + ["--max-filesize", "1000000", "-o", str(queries),
+                    f"{URL}/{queries.name}"], output / "download.log")
+    if digest(prefix) != PREFIX_SHA:
+        raise ValueError("Unexpected MS MARCO v2 40 MiB archive prefix")
+    convert(SimpleNamespace(
+        corpus=prefix, queries=queries, output=DATA / "csv", label=URL,
+        limit=CORPUS["documents"], query_limit=CORPUS["queries"]),
+        exclude_nul_at=3543)
+    manifest = DATA / "csv" / "manifest.json"
+    (output / "manifest.json").write_bytes(manifest.read_bytes())
+    m = json.loads(manifest.read_bytes())
+    if (any(m[k] != CORPUS[k] for k in
+            ("documents", "queries", "excluded_nul_ordinals"))
+            or m["sha256"]["documents.csv"] != CORPUS["corpus_sha256"]
+            or m["sha256"]["queries.csv"] != CORPUS["queries_sha256"]):
+        raise ValueError("Expected pinned 10K documents and 100 dev1 queries")
+    return CORPUS, FILES
+
+
+def execution_ms(plan, rows):
+    if not isinstance(plan, list) or len(plan) != 1:
+        raise ValueError("Expected one timed multi-field plan")
+    root = plan[0]["Plan"]
+    scans = root.get("Plans", [])
+    if (root["Node Type"] != "Limit" or len(scans) != 1
+            or scans[0].get("Node Type") != "Index Scan"
+            or scans[0].get("Index Name") != "documents_bm25"
+            or type(scans[0].get("Actual Loops")) is not int
+            or scans[0]["Actual Loops"] != 1
+            or type(scans[0].get("Actual Rows")) is not int
+            or scans[0]["Actual Rows"] != rows
+            or "bm25_query(" not in scans[0].get("Order By", "")):
+        raise ValueError("Expected an executed ordered documents_bm25 scan")
+    ms = plan[0]["Execution Time"]
+    if type(ms) not in (int, float) or not 0 < ms <= 4_500_000:
+        raise ValueError("Invalid execution time")
+    return ms
+
+
+def run(psql, env, output, sha, command):
+    log = output / "queries.log"
+    supported = command(psql, log, env=env, capture=True, sql="""
+        SELECT CASE WHEN to_regtype('bm25field') IS NOT NULL THEN
+            to_regprocedure('bm25_field(text,text,anycompatible)') IS NOT NULL
+            AND to_regprocedure('bm25_query(text,bm25field[])') IS NOT NULL
+            AND to_regtype('bm25rowquery') IS NOT NULL END;
+    """)
+    if supported != "t":
+        raise ValueError(f"{sha} lacks the multi-field API "
+                         "(bm25_query and bm25_field required)")
+    gold = command(psql + ["-f", str(GOLD)], log, env=env, capture=True)
+    data = DATA / "csv"
+    if (digest(data / "documents.csv") != CORPUS["corpus_sha256"]
+            or digest(data / "queries.csv") != CORPUS["queries_sha256"]):
+        raise ValueError("Unexpected MS MARCO v2 document or query hash")
+    script = output / "run.sql"
+    script.write_text(workload(SimpleNamespace(data=data, output=output,
+                                               **PROTOCOL)))
+    command(psql + ["-f", str(script)], log, env=env)
+
+    def rows(name):
+        with (output / name).open(encoding="utf-8", newline="") as f:
+            yield from csv.DictReader(f)
+
+    settings = {r["name"]: r["setting"] for r in rows("settings.csv")
+                if r["name"] != "pg_textsearch.library_version"}
+    version = next(rows("versions.csv"))
+    hits = {r["query_id"]: json.loads(r["hits"]) for r in rows("results.csv")}
+    samples = {q: [None] * PROTOCOL["repetitions"] for q in hits}
+    for row in rows("samples.csv"):
+        trials = samples[row["query_id"]]
+        i = int(row["repetition"]) - 1
+        if not 0 <= i < len(trials) or trials[i] is not None:
+            raise ValueError("Invalid or duplicate multi-field repetition")
+        trials[i] = json.loads(row["plan"])
+    return {"compatibility": {**PROTOCOL, "pg_version": version["server"],
+                              "settings": settings},
+            "extension_version": version["extversion"], "gold": gold,
+            "rankings": hits, "samples": samples}
+
+
+def validate(base, head):
+    if base["compatibility"] != head["compatibility"]:
+        raise ValueError("Incompatible multi-field inputs or settings")
+    hits = base["rankings"]
+    if (len(hits) != CORPUS["queries"] or not any(hits.values())
+            or hits != head["rankings"]):
+        raise ValueError("Incomplete or different multi-field top-10 results")
+    for ranking in hits.values():
+        if (not isinstance(ranking, list) or len(ranking) > PROTOCOL["top_k"]
+                or len({r["docid"] for r in ranking}) != len(ranking)
+                or ranking != sorted(ranking, key=lambda r: r["score"])
+                or any(not isinstance(r["docid"], str) or not r["docid"]
+                       or type(r["score"]) not in (float, int)
+                       or not -1e100 < r["score"] < 0 for r in ranking)):
+            raise ValueError("Invalid multi-field hits")
+    values = []
+    for arm in (base, head):
+        identity = arm["compatibility"]
+        for k, v in {**CORPUS, **PROTOCOL}.items():
+            if identity[k] != v or type(identity[k]) is not type(v):
+                raise ValueError(f"Unexpected multi-field {k}")
+        samples = arm["samples"]
+        if (arm["gold"] != "SQL gold and public multi-field ranking agree"
+                or samples.keys() != hits.keys()
+                or any(len(v) != PROTOCOL["repetitions"]
+                       for v in samples.values())):
+            raise ValueError("Missing SQL gold check or timed plans")
+        values.append([
+            sum(execution_ms(v[i], len(hits[q]))
+                for q, v in samples.items()) / len(hits)
+            for i in range(PROTOCOL["repetitions"])
+        ])
+    return values

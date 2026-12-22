@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+import compare_multi_field as mf
+
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -31,6 +33,10 @@ def comparison_matrix(dataset="all", size="100K"):
 
 
 def comparison_target(dataset, size):
+    if dataset == "multi-field":
+        if size != "10K":
+            raise ValueError("multi-field requires wikipedia_size=10K")
+        return dataset, 10000
     if dataset == "cranfield":
         return "cranfield", 1400
     sizes = {"10K": 10000, "100K": 100000}
@@ -55,6 +61,8 @@ def require_disk(path, needed):
 
 
 def prepare_data(dataset, size, documents, output):
+    if dataset == "multi-field":
+        return mf.prepare(output, command)
     if dataset == "cranfield":
         return {"dataset": dataset, "documents": documents}, []
     directory = HERE.parent / "datasets" / dataset
@@ -139,6 +147,8 @@ def validate_rankings(rankings, allow_empty=False):
 
 
 def compare(base, head):
+    if base["compatibility"].get("dataset") == "multi-field":
+        return summarize(base, head, mf.validate(base, head))
     for arm in (base, head):
         large = arm["compatibility"].get("dataset", "cranfield") != "cranfield"
         queries = 800 if large else 225
@@ -170,6 +180,10 @@ def compare(base, head):
         [s["total_ms"] / s["queries"] for s in arm["samples"]]
         for arm in (base, head)
     ]
+    return summarize(base, head, values)
+
+
+def summarize(base, head, values):
     medians = [statistics.median(v) for v in values]
     return {
         "status": "complete",
@@ -262,6 +276,15 @@ def run_arm(name, sha, work, results, corpus, workload_files):
                 output / "load.log", env=env)
         started = time.monotonic()
         dataset = corpus["dataset"]
+        if dataset == "multi-field":
+            raw = mf.run(psql, env, output, sha, command)
+            raw.update(sha=sha, binary_sha256=binary_hash,
+                       elapsed_seconds=time.monotonic() - started)
+            raw["compatibility"].update(
+                **corpus, hashes={f.name: mf.digest(f)
+                                  for f in [Path(__file__), *workload_files]})
+            write_json(output / "result.json", raw)
+            return raw
         large = dataset != "cranfield"
         directory = HERE.parent / "datasets" / dataset if large else CRANFIELD
         command(psql + ["-f", str(directory / ("load.sql" if large
@@ -378,7 +401,8 @@ def main():
     parser.add_argument("base_sha")
     parser.add_argument("head_sha")
     parser.add_argument("--dataset", choices=("cranfield", "msmarco",
-                                             "wikipedia"), required=True)
+                                             "wikipedia", "multi-field"),
+                        required=True)
     parser.add_argument("--size", choices=("10K", "100K", "1M", "full"),
                         default="100K")
     parser.add_argument("--output", type=Path, default=REPO / "comparison-results")
@@ -435,17 +459,22 @@ def main():
     summary = (
         f"## {args.dataset} comparison: {report['status']}\n\n"
         f"Base: `{args.base_sha}`; head: `{args.head_sha}`.\n\n"
-        "Report-only: warm, sequential queries; three passes, not independent "
+        "Report-only: warm, sequential queries; three trials, not independent "
         "builds. Base runs first; host/cache/order noise is not calibrated.\n\n"
     )
     if report["status"] == "complete":
+        if dataset == "multi-field":
+            summary += mf.DESCRIPTION + "\n\n"
+        else:
+            summary += (
+                f"Corpus: **{dataset}**, **{corpus['documents']:,} documents**; "
+                f"**{800 if dataset != 'cranfield' else 225} queries/pass**.\n\n"
+                "Larger corpora: full standalone oracle for one fixed query per "
+                "bucket (8 total); all returned document scores and all "
+                "base/head ranked scores checked. Cranfield: full oracle for "
+                "all 225 queries. Empty results are checked, not dropped.\n\n"
+            )
         summary += (
-            f"Corpus: **{dataset}**, **{corpus['documents']:,} documents**; "
-            f"**{800 if dataset != 'cranfield' else 225} queries/pass**.\n\n"
-            "Larger corpora: full standalone oracle for one fixed query per "
-            "bucket (8 total); all returned document scores and all "
-            "base/head ranked scores checked. Cranfield: full oracle for "
-            "all 225 queries. Empty results are checked, not dropped.\n\n"
             "| Metric | Base | Head | Change |\n|---|---:|---:|---:|\n"
             f"| Median ms/query | {report['base_median']:.4f} | "
             f"{report['head_median']:.4f} | {report['delta_pct']:+.2f}% |\n\n"

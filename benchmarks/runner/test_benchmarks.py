@@ -9,7 +9,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from compare_cranfield import (
     compare, comparison_matrix, comparison_target, prepare_data, require_disk,
@@ -60,6 +60,35 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_missing_row_api_stops_before_loading(self):
+        from compare_multi_field import run
+        command = Mock(return_value="")
+        with self.assertRaisesRegex(ValueError, "base lacks the multi-field"):
+            run(["psql"], {}, RUNNER, "base", command)
+        self.assertEqual(command.call_count, 1)
+
+    def test_multi_field_is_opt_in_and_never_resizes(self):
+        self.assertEqual(comparison_matrix("multi-field", "10K"), {
+            "include": [{"dataset": "multi-field", "size": "10K"}]})
+        for size in ("100K", "1M", "full"):
+            with self.assertRaisesRegex(ValueError, "10K"):
+                comparison_matrix("multi-field", size)
+
+    def test_multi_field_requires_executed_ordered_scan(self):
+        from compare_multi_field import execution_ms
+        scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
+                "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
+                "Actual Rows": 10}
+        plan = [{"Plan": {"Node Type": "Limit", "Plans": [scan]},
+                 "Execution Time": 0.123}]
+        self.assertEqual(execution_ms(plan, 10), 0.123)
+        for change in ({"Index Name": "other"}, {"Actual Loops": 0},
+                       {"Order By": ""}, {"Node Type": "Seq Scan"},
+                       {"Actual Rows": 9}):
+            plan[0]["Plan"]["Plans"] = [{**scan, **change}]
+            with self.assertRaises(ValueError):
+                execution_ms(plan, 10)
+
     def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
         base, head = arm(), arm()
         settings = {"shared_buffers": "16384",

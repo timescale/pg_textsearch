@@ -22,6 +22,7 @@ on:
   pull_request:
     paths:
       - 'benchmarks/runner/**'
+      - 'benchmarks/datasets/msmarco-v2/multi_field.py'
       - '.github/workflows/benchmark.yml'
       - '.github/workflows/benchmark-report.yml'
 
@@ -41,6 +42,7 @@ on:
           - cranfield
           - msmarco
           - wikipedia
+          - multi-field
           - all
       wikipedia_size:
         description: 'Individual comparison size; all fixes MS MARCO=full, Wikipedia=100K; 10K deprecated'
@@ -78,7 +80,7 @@ on:
         default: false
         type: boolean
       benchmark_suite:
-        description: 'Which benchmark suite(s) to run (manual dispatch only). Scheduled runs always execute everything.'
+        description: 'Use compare and size 10K for multi-field (MS MARCO v2 title/body).'
         required: false
         default: 'all'
         type: choice

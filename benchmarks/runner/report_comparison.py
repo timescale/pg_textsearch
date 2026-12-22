@@ -20,6 +20,7 @@ import urllib.request
 import zipfile
 
 from compare_cranfield import compare, comparison_matrix, comparison_target
+import compare_multi_field as mf
 
 
 REPOSITORY = "timescale/pg_textsearch"
@@ -84,7 +85,7 @@ def publication_request(title):
     if not title.startswith(PREFIX):
         return None
     match = re.fullmatch(
-        re.escape(PREFIX) + r"(all|cranfield|msmarco|wikipedia) "
+        re.escape(PREFIX) + r"(all|cranfield|msmarco|wikipedia|multi-field) "
         r"(10K|100K|1M|full) ([0-9a-f]{40}) ([0-9a-f]{40})", title)
     require(match is not None)
     request = Request(*match.groups())
@@ -136,10 +137,16 @@ def read_archive(blob, digest, run, request, dataset, size):
         require(provenance["run_url"] ==
                 f"https://github.com/{REPOSITORY}/actions/runs/{run['id']}")
         queries = 225 if dataset == "cranfield" else 800
+        multi = dataset == "multi-field"
+        if multi:
+            require(corpus == mf.CORPUS)
+            queries = integer(corpus["queries"])
+            for key in ("cpu", "machine", "memory", "image"):
+                require(isinstance(provenance[key], str) and provenance[key])
         for arm, sha in ((base, request.base), (head, request.head)):
             require(arm["sha"] == sha)
             identity = arm["compatibility"]
-            require(identity["protocol"] == 2)
+            require(identity["protocol"] == (3 if multi else 2))
             for key in ("dataset", "documents"):
                 require(identity[key] == corpus[key])
             if dataset != "cranfield":
@@ -149,8 +156,22 @@ def read_archive(blob, digest, run, request, dataset, size):
                     == "on")
             require(all(isinstance(value, str) and HASH.fullmatch(value)
                         for value in identity["hashes"].values()))
-            for key in ("compare_cranfield.py", "compare_cranfield.sql"):
-                require(HASH.fullmatch(identity["hashes"][key]) is not None)
+            require("compare_cranfield.py" in identity["hashes"])
+            if multi:
+                require(HASH.fullmatch(arm["binary_sha256"]) is not None)
+                require(isinstance(identity["pg_version"], str)
+                        and identity["pg_version"].startswith("PostgreSQL 17."))
+                require(all(isinstance(v, str)
+                            for v in identity["settings"].values()))
+                require(identity["settings"]["jit"] == "off"
+                        and identity["settings"]["enable_seqscan"] == "off"
+                        and identity["settings"]["shared_buffers"] == "16384"
+                        and identity["settings"]["maintenance_work_mem"] == "65536"
+                        and identity["settings"]["max_parallel_maintenance_workers"]
+                        == "0")
+                require(all(f.name in identity["hashes"] for f in mf.FILES))
+                continue  # compare() checks every executed plan and warmup.
+            require("compare_cranfield.sql" in identity["hashes"])
             require(sum(r["full_oracle"] is True
                         for r in arm["rankings"].values()) ==
                     (225 if dataset == "cranfield" else 8))
@@ -168,7 +189,8 @@ def read_archive(blob, digest, run, request, dataset, size):
                     for k in ("base_median", "head_median", "delta_pct")))
         return {"dataset": dataset, "documents": documents, "queries": queries,
                 "report": report}
-    except (ValueError, KeyError, TypeError, UnicodeError, RecursionError,
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError,
+            UnicodeError, RecursionError,
             OverflowError, zipfile.BadZipFile):
         # Do not echo attacker-controlled query IDs or JSON into workflow logs.
         raise ValueError("Invalid comparison artifact") from None
@@ -182,6 +204,7 @@ def render(run, request, rows):
     marker = (f"{MARKER} run={run['id']} number={run['run_number']} "
               f"attempt={run['run_attempt']} -->")
     labels = {"cranfield": "Cranfield", "msmarco": "MS MARCO",
+              "multi-field": "MS MARCO v2 title/body",
               "wikipedia": "Wikipedia"}
     lines = [
         marker, "### Benchmark comparison", "",
@@ -200,8 +223,10 @@ def render(run, request, rows):
             f"{row['queries']} | {report['base_median']:.6f} | "
             f"{report['head_median']:.6f} | {report['delta_pct']:+.2f}% |")
     lines.extend([
-        "", "Lower is faster. Median of three warm server-side query loops; "
-        "isolated base then candidate on the same runner per workload.",
+        "", "Lower is faster. Isolated base then candidate on the same "
+        "runner per workload.",
+        mf.DESCRIPTION if request.dataset == "multi-field" else
+        "Median of three warm server-side query loops. "
         "Correctness: all 225 Cranfield queries use standalone top-10 oracles. "
         "Larger workloads use eight full-corpus oracles, standalone score "
         "checks for returned documents and all-query base/candidate parity; "
@@ -299,8 +324,8 @@ def publish(api, run_id, trusted_workflow, *, event=None):
         name = artifact["name"]
         if name not in expected:
             previous = re.fullmatch(
-                rf"revision-comparison-(cranfield|msmarco|wikipedia)-{run_id}"
-                r"-([1-9][0-9]*)", name)
+                r"revision-comparison-(cranfield|msmarco|wikipedia|multi-field)"
+                rf"-{run_id}-([1-9][0-9]*)", name)
             require(previous is not None
                     and 0 < int(previous[2]) < run["run_attempt"])
             continue  # Retained artifacts from earlier attempts are not read.
