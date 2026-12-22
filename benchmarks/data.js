@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797922584328,
+  "lastUpdate": 1797922589345,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -249156,6 +249156,98 @@ window.BENCHMARK_DATA = {
           {
             "name": "wikipedia_insert (0 docs) - Weighted Throughput (avg ms/query)",
             "value": 0.66,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Index Size",
+            "value": 401.68,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1ff4a442ad4a0a797fd1045d04abe837b43e0334",
+          "message": "Stabilize the higher-level compaction regression (#672)\n\nThe [PG18.1 sanitizer\njob](https://github.com/timescale/pg_textsearch/actions/runs/50910048710/job/157152118302)\nfailed in the `merge` regression, without a sanitizer report from\npg_textsearch. I reproduced the same segment layout by pausing the final\ninsert halfway through: autovacuum spilled the first half, and the\nexplicit spill left a second small L0 segment. Compaction correctly\nmerged that L0 pair instead of advancing to L1.\n\nDisable autovacuum for the fixture table, assert the intended\nfive-L0/four-L1 setup, and verify that one step merges L1 without\nchanging L0. No production code changes.\n\nVerified the mid-insert reproduction before and after the fix, all 96\nPostgreSQL 18.4 SQL regressions, and `merge` and `compaction` on\nPostgreSQL 18.1 with ASan/UBSan and randomized allocations (Clang 18's\nadditional function-type check was suppressed).",
+          "timestamp": "2026-12-21T23:35:55Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/1ff4a442ad4a0a797fd1045d04abe837b43e0334"
+        },
+        "date": 1797922588614,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "wikipedia_insert (0 docs) - Index Build Time",
+            "value": 1.135,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Insert Time",
+            "value": 25464.192,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 1 Token Query (p50)",
+            "value": 0.27,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 2 Token Query (p50)",
+            "value": 0.46,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 3 Token Query (p50)",
+            "value": 0.65,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 4 Token Query (p50)",
+            "value": 0.76,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 5 Token Query (p50)",
+            "value": 0.89,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 6 Token Query (p50)",
+            "value": 1.12,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 7 Token Query (p50)",
+            "value": 1.32,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - 8+ Token Query (p50)",
+            "value": 1.77,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Throughput (avg ms/query)",
+            "value": 0.86,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Weighted Latency (p50, ms)",
+            "value": 0.73,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_insert (0 docs) - Weighted Throughput (avg ms/query)",
+            "value": 0.75,
             "unit": "ms"
           },
           {
