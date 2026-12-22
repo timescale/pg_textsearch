@@ -414,6 +414,21 @@ The runner requires 12 GiB free before downloading; it fails rather than
 substituting a smaller corpus. This admission budget is not a resource
 guarantee for arbitrary candidate revisions.
 
+The [100K paired run](https://github.com/timescale/pg_textsearch/actions/runs/51024572356)
+passed on PostgreSQL 17.12: base
+`1ff4a442ad4a0a797fd1045d04abe837b43e0334` versus candidate/harness
+`394c0dc8a386819d5db1e7a880cfe437799d5ffe`.
+The job took **8m14s**, including a **5m39s comparison step**.
+Median execution was **1.12772 / 1.13078 ms/query** (+0.27%, no performance
+verdict). Both arms passed SQL gold, matched all 100 ordered warmups
+(942 hits, four empty queries) and executed all 600 timed index scans.
+Each index was 623,771,648 bytes; index build took 94.11s / 93.68s.
+The four-vCPU Intel Xeon 6975P-C runner exposed 16,078,384 KiB RAM;
+67 samples retained at least 9,234,100 KiB free, with no swapping.
+Both archive digest and metrics were independently verified. This is
+artifacts-only evidence for that exact revision, not live automatic posting
+or an exhaustive independent top-10 oracle on the 100 dev1 queries.
+
 The `revision-comparison-multi-field-*` artifact records both builds,
 settings, plans and hits. The same runner starts a fresh cluster per arm,
 base first. Each query warms once, then runs three times (not the five
