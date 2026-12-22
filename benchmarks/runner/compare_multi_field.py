@@ -31,6 +31,22 @@ CORPUS = {
 PROTOCOL = {"protocol": 3, "top_k": 10, "title_weight": 2, "body_weight": 1,
             "warmups": 1, "repetitions": 3, "text_config": "english",
             "k1": 1.2, "b": 0.75}
+# PG17 settings.csv pairs: setting and unit (empty for unitless values).
+FIXED_SETTINGS = {
+    "block_size": ["8192", ""],
+    "default_text_search_config": ["pg_catalog.english", ""],
+    "effective_cache_size": ["524288", "8kB"],
+    "enable_seqscan": ["off", ""],
+    "jit": ["off", ""],
+    "maintenance_work_mem": ["65536", "kB"],
+    "max_parallel_maintenance_workers": ["0", ""],
+    "max_parallel_workers": ["8", ""],
+    "max_worker_processes": ["8", ""],
+    "pg_textsearch.compress_segments": ["on", ""],
+    "server_encoding": ["UTF8", ""],
+    "shared_buffers": ["16384", "8kB"],
+    "work_mem": ["4096", "kB"],
+}
 DESCRIPTION = (
     "MS MARCO v2 documents, title 2 / body 1 (not passages). First 10,001 "
     "records excluding ordinal 3543 (NUL): 10,000 documents, first 100 dev1 "
@@ -86,18 +102,18 @@ def execution_ms(plan, rows):
     root = plan[0]["Plan"]
     scans = root.get("Plans", [])
     if (root["Node Type"] != "Limit" or len(scans) != 1
-            or type(root.get("Actual Rows")) is not int
-            or root["Actual Rows"] != rows
             or scans[0].get("Node Type") != "Index Scan"
+            or scans[0].get("Relation Name") != "documents"
             or scans[0].get("Index Name") != "documents_bm25"
-            or type(scans[0].get("Actual Loops")) is not int
-            or scans[0]["Actual Loops"] != 1
-            or type(scans[0].get("Actual Rows")) is not int
-            or scans[0]["Actual Rows"] != rows
+            or any(type(node.get("Actual Loops")) is not int
+                   or node["Actual Loops"] != 1
+                   or type(node.get("Actual Rows")) is not int
+                   or node["Actual Rows"] != rows for node in (root, scans[0]))
             or "bm25_query(" not in scans[0].get("Order By", "")):
         raise ValueError("Expected an executed ordered documents_bm25 scan")
     ms = plan[0]["Execution Time"]
-    if type(ms) not in (int, float) or not 0 < ms <= 4_500_000:
+    if (type(ms) not in (int, float) or not 0.001 <= ms <= 4_500_000
+            or round(ms, 3) != ms):
         raise ValueError("Invalid execution time")
     return ms
 
@@ -128,7 +144,8 @@ def run(psql, env, output, sha, command):
         with (output / name).open(encoding="utf-8", newline="") as f:
             yield from csv.DictReader(f)
 
-    settings = {r["name"]: r["setting"] for r in rows("settings.csv")
+    settings = {r["name"]: [r["setting"], r["unit"]]
+                for r in rows("settings.csv")
                 if r["name"] != "pg_textsearch.library_version"}
     version = next(rows("versions.csv"))
     hits = {r["query_id"]: json.loads(r["hits"]) for r in rows("results.csv")}
@@ -148,6 +165,13 @@ def run(psql, env, output, sha, command):
 def validate(base, head):
     if base["compatibility"] != head["compatibility"]:
         raise ValueError("Incompatible multi-field inputs or settings")
+    settings = base["compatibility"].get("settings")
+    if (not isinstance(settings, dict)
+            or any(settings.get(k) != v for k, v in FIXED_SETTINGS.items())
+            or any(not isinstance(pair, list) or len(pair) != 2
+                   or not all(isinstance(v, str) for v in pair)
+                   for pair in settings.values())):
+        raise ValueError("Missing or invalid multi-field settings or units")
     hits = base["rankings"]
     if (len(hits) != CORPUS["queries"] or not any(hits.values())
             or hits != head["rankings"]):

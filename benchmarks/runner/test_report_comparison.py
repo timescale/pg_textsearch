@@ -62,9 +62,7 @@ def documents(dataset="cranfield", size="10K"):
         for result in (base, head):
             result["compatibility"].update(**corpus, **mf.PROTOCOL)
             result["compatibility"]["pg_version"] = "PostgreSQL 17.11"
-            result["compatibility"]["settings"].update(
-                jit="off", enable_seqscan="off", shared_buffers="16384",
-                maintenance_work_mem="65536", max_parallel_maintenance_workers="0")
+            result["compatibility"]["settings"] = mf.FIXED_SETTINGS.copy()
             result["compatibility"]["hashes"].update(
                 {f.name: "d" * 64 for f in mf.FILES})
             result["binary_sha256"] = "a" * 64
@@ -72,11 +70,12 @@ def documents(dataset="cranfield", size="10K"):
             result["rankings"] = {
                 str(i): [{"docid": "abc", "score": -1}] for i in range(100)}
             scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
-                    "Actual Loops": 1, "Order By": ORDER,
+                    "Relation Name": "documents", "Actual Loops": 1,
+                    "Order By": ORDER,
                     "Actual Rows": 1}
             result["samples"] = {q: [
                 [{"Plan": {"Node Type": "Limit", "Plans": [scan],
-                           "Actual Rows": 1},
+                           "Actual Loops": 1, "Actual Rows": 1},
                   "Execution Time": ms}] for ms in (1, 3, 2)]
                 for q in result["rankings"]}
     from compare_cranfield import compare
@@ -114,6 +113,28 @@ class ArchiveTest(unittest.TestCase):
                 self.assertEqual(row["report"]["delta_pct"], 0)
                 self.assertEqual(row["queries"], 225 if dataset == "cranfield"
                                  else 800)
+
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
+    def test_multi_field_requires_complete_settings_with_units(self):
+        for name in ("work_mem", "server_encoding", "block_size",
+                     "pg_textsearch.compress_segments"):
+            files = documents("multi-field")
+            for arm in ("base", "head"):
+                identity = files[f"{arm}/result.json"]["compatibility"]
+                del identity["settings"][name]
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                self.check(files, "multi-field")
+
+        for name, value, base_unit, head_unit in (
+            ("work_mem", "4096", "MB", "MB"),
+            ("pg_textsearch.max_segment_size", "4095", "MB", "kB"),
+        ):
+            files = documents("multi-field")
+            for arm, unit in (("base", base_unit), ("head", head_unit)):
+                identity = files[f"{arm}/result.json"]["compatibility"]
+                identity["settings"][name] = [value, unit]
+            with self.subTest(units=name), self.assertRaises(ValueError):
+                self.check(files, "multi-field")
 
     @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
     def test_multi_field_rechecks_plans_gold_inputs_hits_and_trial_means(self):

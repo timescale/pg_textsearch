@@ -362,12 +362,14 @@ settings, plans and hits. The same runner starts a fresh cluster per arm,
 base first. Each query warms once, then runs three times (not the five
 in the local example below). Report the median of the three mean server
 execution times across queries, including EXPLAIN ANALYZE overhead.
-Every timed plan must execute the ordered title/body index scan and
-return the warmup row count. A digest of the dev1 IDs and PostgreSQL 17
-`Order By` expressions checks both clauses, weights and query text. A
+Every timed plan must execute one `Limit` over the ordered title/body
+index scan on `documents`, return the warmup row count and report positive
+execution time in 0.001 ms increments. A digest of the dev1 IDs and
+PostgreSQL 17 `Order By` expressions checks both clauses, weights and text. A
 change to EXPLAIN formatting requires reviewing that digest. Unlike the
-scalar comparisons, all captured settings except the library version
-must match. Both arms check the fixed SQL gold set and
+scalar comparisons, both arms must include the fixed PostgreSQL 17 settings,
+and all captured settings and units except the library version must match.
+Both arms check the fixed SQL gold set and
 must agree exactly on ordered warmup top-10 IDs and scores, including
 empty results. This can reject reordered ties and cannot detect errors
 shared by both revisions. There is no independent dev1 relevance or

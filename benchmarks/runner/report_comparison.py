@@ -152,8 +152,6 @@ def read_archive(blob, digest, run, request, dataset, size):
             if dataset != "cranfield":
                 for key in ("requested_size", "corpus_bytes", "corpus_sha256"):
                     require(identity[key] == corpus[key])
-            require(identity["settings"]["pg_textsearch.compress_segments"]
-                    == "on")
             require(all(isinstance(value, str) and HASH.fullmatch(value)
                         for value in identity["hashes"].values()))
             require("compare_cranfield.py" in identity["hashes"])
@@ -161,16 +159,10 @@ def read_archive(blob, digest, run, request, dataset, size):
                 require(HASH.fullmatch(arm["binary_sha256"]) is not None)
                 require(isinstance(identity["pg_version"], str)
                         and identity["pg_version"].startswith("PostgreSQL 17."))
-                require(all(isinstance(v, str)
-                            for v in identity["settings"].values()))
-                require(identity["settings"]["jit"] == "off"
-                        and identity["settings"]["enable_seqscan"] == "off"
-                        and identity["settings"]["shared_buffers"] == "16384"
-                        and identity["settings"]["maintenance_work_mem"] == "65536"
-                        and identity["settings"]["max_parallel_maintenance_workers"]
-                        == "0")
                 require(all(f.name in identity["hashes"] for f in mf.FILES))
-                continue  # compare() checks every executed plan and warmup.
+                continue  # compare() checks settings, plans and warmups.
+            require(identity["settings"]["pg_textsearch.compress_segments"]
+                    == "on")
             require("compare_cranfield.sql" in identity["hashes"])
             require(sum(r["full_oracle"] is True
                         for r in arm["rankings"].values()) ==

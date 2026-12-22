@@ -77,21 +77,28 @@ class ComparisonTest(unittest.TestCase):
     def test_multi_field_requires_executed_ordered_scan(self):
         from compare_multi_field import execution_ms
         scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
+                "Relation Name": "documents",
                 "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
                 "Actual Rows": 10}
-        plan = [{"Plan": {"Node Type": "Limit", "Plans": [scan],
-                          "Actual Rows": 10},
-                 "Execution Time": 0.123}]
-        self.assertEqual(execution_ms(plan, 10), 0.123)
+        root = {"Node Type": "Limit", "Plans": [scan], "Actual Loops": 1,
+                "Actual Rows": 10}
+        for ms in (0.001, 0.123, 1.001):
+            plan = [{"Plan": root, "Execution Time": ms}]
+            self.assertEqual(execution_ms(plan, 10), ms)
+        for ms in (0, 1e-10, 0.1234, True):
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": ms}], 10)
+        for change in ({"Actual Rows": 1}, {"Actual Loops": 0},
+                       {"Actual Loops": True}):
+            with self.subTest(root=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": {**root, **change},
+                               "Execution Time": 0.123}], 10)
         for change in ({"Index Name": "other"}, {"Actual Loops": 0},
                        {"Order By": ""}, {"Node Type": "Seq Scan"},
-                       {"Actual Rows": 9}):
-            plan[0]["Plan"]["Plans"] = [{**scan, **change}]
-            with self.assertRaises(ValueError):
-                execution_ms(plan, 10)
-        plan[0]["Plan"].update({"Plans": [scan], "Actual Rows": 1})
-        with self.assertRaises(ValueError):
-            execution_ms(plan, 10)
+                       {"Relation Name": "other"}, {"Actual Rows": 9}):
+            root["Plans"] = [{**scan, **change}]
+            with self.subTest(scan=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": 0.123}], 10)
 
     def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
         base, head = arm(), arm()
