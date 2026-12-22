@@ -21,8 +21,12 @@
 
 typedef struct TpSegmentReader TpSegmentReader;
 
+#if PG_VERSION_NUM >= 180000
+pg_noreturn extern void tp_segment_error_corrupted(const char *detail);
+#else
 extern void tp_segment_error_corrupted(const char *detail)
 		pg_attribute_noreturn();
+#endif
 
 /*
  * BufFile segment size (1 GB).  BufFile stores data across

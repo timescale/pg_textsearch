@@ -333,35 +333,22 @@ python3 -m unittest discover -s benchmarks/runner -v
 
 ### Dictionary size model (no database required)
 
-Use Python 3 to compare dictionary encodings without building an index.
-From the repository root, create a small input and run the model:
+From the repository root, use Python 3 to estimate dictionary bytes:
 
 ```bash
 terms="$(mktemp)"
 printf '0,cat,12\n0,cats,3\n1,cat,0\n' > "$terms"
 python3 benchmarks/dictionary_size.py "$terms"
-python3 test/scripts/dictionary_size_test.py
 rm "$terms"
 ```
 
-The JSON reports bytes for each encoding, not measured index size or latency.
-No database, extension installation or external dataset is needed for this
-example.
-
-The input is headerless UTF-8 CSV: `field_id,lexeme,doc_freq`, strictly
-ordered by the two-byte big-endian field ID and lexeme bytes. Export actual
-PostgreSQL lexemes, not raw document words. Document frequencies must fit
-uint32; zero-frequency terms are retained. The model compares 16-, 32-, 64-
-and 128-term blocks with two earlier development V6 layouts. `interim_v6`
-includes per-term field tags; `field_ranges_v6` has no such tags and stores
-field boundaries outside the dictionary. Only the 64-term block size is
-implemented; the other sizes are model comparisons, not format settings.
-
-Output separates suffix text, surviving field-prefix bytes, metadata
-varints and the 16-byte-per-block index, including ordered signposts.
-Totals exclude postings, skips, segment headers, the baseline's separate
-field-boundary array, and physical page overhead; measure those separately
-from the actual index.
+Input is headerless UTF-8 CSV: `field_id,lexeme,doc_freq`. Use PostgreSQL
+lexemes, sorted uniquely by two-byte big-endian field ID and lexeme bytes;
+field IDs must fit uint16 and frequencies uint32. Zero frequencies are kept.
+The JSON separates text from metadata. It estimates dictionary bytes only,
+excluding the baseline's separate field boundaries and physical page
+overhead; it doesn't measure a whole index or latency. Only 64-term blocks
+are implemented. Other encodings and block sizes are comparisons.
 
 ### Multi-Field SQL Gold Set (No Download)
 

@@ -1,0 +1,25 @@
+--- a/test/expected/compression.out
++++ b/test/expected/compression.out
+@@ -223,7 +223,7 @@
+ SELECT bm25_spill_index('mixed_idx');
+  bm25_spill_index 
+ ------------------
+-               13
++               12
+ (1 row)
+ 
+ -- Now we have: compressed segment, uncompressed segment, compressed segment
+--- a/test/sql/force_merge.sql
++++ b/test/sql/force_merge.sql
+@@ -508,3 +508,3 @@
+                string_agg(format('lf%sx%s', batch, term), ' ' ORDER BY term)
+-        FROM generate_series(1, 9000) term;
++        FROM generate_series(1, 12000) term;
+         PERFORM bm25_spill_index('force_low_frequency_idx');
+--- a/test/expected/force_merge.out
++++ b/test/expected/force_merge.out
+@@ -565,3 +565,3 @@
+                string_agg(format('lf%sx%s', batch, term), ' ' ORDER BY term)
+-        FROM generate_series(1, 9000) term;
++        FROM generate_series(1, 12000) term;
+         PERFORM bm25_spill_index('force_low_frequency_idx');
