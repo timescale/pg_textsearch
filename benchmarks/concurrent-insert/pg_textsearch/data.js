@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797837751621,
+  "lastUpdate": 1797924024608,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (pg_textsearch)": [
@@ -16248,6 +16248,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "pg_textsearch INSERT latency (c=8)",
             "value": 0.694,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "1ff4a442ad4a0a797fd1045d04abe837b43e0334",
+          "message": "Stabilize the higher-level compaction regression (#672)\n\nThe [PG18.1 sanitizer\njob](https://github.com/timescale/pg_textsearch/actions/runs/50910048710/job/157152118302)\nfailed in the `merge` regression, without a sanitizer report from\npg_textsearch. I reproduced the same segment layout by pausing the final\ninsert halfway through: autovacuum spilled the first half, and the\nexplicit spill left a second small L0 segment. Compaction correctly\nmerged that L0 pair instead of advancing to L1.\n\nDisable autovacuum for the fixture table, assert the intended\nfive-L0/four-L1 setup, and verify that one step merges L1 without\nchanging L0. No production code changes.\n\nVerified the mid-insert reproduction before and after the fix, all 96\nPostgreSQL 18.4 SQL regressions, and `merge` and `compaction` on\nPostgreSQL 18.1 with ASan/UBSan and randomized allocations (Clang 18's\nadditional function-type check was suppressed).",
+          "timestamp": "2026-12-21T23:35:55Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/1ff4a442ad4a0a797fd1045d04abe837b43e0334"
+        },
+        "date": 1797923937723,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "pg_textsearch INSERT TPS (c=1)",
+            "value": 2533.807025,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=1)",
+            "value": 0.395,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=2)",
+            "value": 4556.87441,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=2)",
+            "value": 0.439,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=4)",
+            "value": 7302.388426,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=4)",
+            "value": 0.548,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=8)",
+            "value": 10609.147682,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=8)",
+            "value": 0.754,
             "unit": "ms"
           }
         ]
