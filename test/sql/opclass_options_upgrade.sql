@@ -8,7 +8,7 @@
 -- only the upgrade scripts, so the same registration has to exist
 -- there too.
 --
--- A true 1.6.0 -> 1.7.0-dev update cannot run from the source tree
+-- A true 1.6.0 -> 1.7.0 update cannot run from the source tree
 -- (no 1.6.0 base script and no 1.6.0 binary), so this models the
 -- pre-upgrade state exactly: an operator class built WITHOUT support
 -- function 10, which is what a 1.6.0 installation's bm25 opclass is.
@@ -65,7 +65,7 @@ CREATE INDEX opt_upg_stale_idx ON opt_upg_docs USING bm25 (
     title probe_stale_ops (text_config = 'english'),
     body  text_bm25_ops   (text_config = 'simple'));
 
--- This is exactly what sql/pg_textsearch--1.6.1--1.7.0-dev.sql
+-- This is exactly what sql/pg_textsearch--1.6.1--1.7.0.sql
 -- applies to each shipped family, with the family name changed.
 ALTER OPERATOR FAMILY probe_upgraded_ops USING bm25
     ADD FUNCTION 10 (text) tp_opclass_options(internal);
@@ -109,11 +109,11 @@ FROM bm25_test_score_fields_bmw('opt_upg_idx', '1:1.0:running', 10);
 -- =========================================================================
 -- The weighted multi-field query surface must survive an upgrade too
 --
--- bm25field, bm25_field and bm25_query are new in 1.7.0-dev and are
+-- bm25field, bm25_field and bm25_query are new in 1.7.0 and are
 -- the only way to build a weighted multi-field bm25rowquery. An upgraded
 -- installation runs only the upgrade scripts,
 -- so it gets this surface solely from
--- sql/pg_textsearch--1.6.1--1.7.0-dev.sql; without it the bm25rowquery
+-- sql/pg_textsearch--1.6.1--1.7.0.sql; without it the bm25rowquery
 -- type exists but no weighted value can be constructed.
 --
 -- As above, the pre-upgrade state is modelled rather than reached: the

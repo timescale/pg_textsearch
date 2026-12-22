@@ -55,7 +55,7 @@ for OUTCOME in term error; do
 	mkdir -p "$TEST_ROOT"/{bin,lib,old-source,share/extension}
 	printf "default_version = '1.6.1'\n" \
 		> "$TEST_ROOT/old-source/pg_textsearch.control"
-	printf "default_version = '1.7.0-dev'\n" > "$TEST_ROOT/control"
+	printf "default_version = '1.7.0'\n" > "$TEST_ROOT/control"
 	echo 'current binary' > "$TEST_ROOT/library"
 	echo 'original SQL' > "$TEST_ROOT/catalog"
 	EXTENSION_DIR="$TEST_ROOT/share/extension"
