@@ -59,7 +59,7 @@ def documents(dataset="cranfield", size="10K"):
               **({"requested_size": size, "corpus_bytes": 1000,
                   "corpus_sha256": "f" * 64} if large else {})}
     if dataset == "multi-field":
-        corpus = mf.CORPUS.copy()
+        corpus = mf.CORPORA[size].copy()
         for result in (base, head):
             result["compatibility"].update(**corpus, **mf.PROTOCOL)
             result["compatibility"]["pg_version"] = "PostgreSQL 17.11"
@@ -102,10 +102,24 @@ def archive(files):
 
 
 class ArchiveTest(unittest.TestCase):
-    def check(self, files=None, dataset="cranfield"):
-        blob, digest = archive(files or documents(dataset))
+    def check(self, files=None, dataset="cranfield", size="10K"):
+        blob, digest = archive(files or documents(dataset, size))
         return read_archive(blob, digest, source_run(),
-                            Request(dataset, "10K", BASE, HEAD), dataset, "10K")
+                            Request(dataset, size, BASE, HEAD), dataset, size)
+
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
+    def test_multi_field_larger_scale_is_pinned_and_cannot_be_substituted(self):
+        files = documents("multi-field", "100K")
+        row = self.check(files, "multi-field", "100K")
+        self.assertEqual(row["documents"], 100000)
+        self.assertEqual(row["report"]["base_median"], 2)
+        with self.assertRaises(ValueError):
+            self.check(documents("multi-field"), "multi-field", "100K")
+        for key in ("corpus_sha256", "excluded_nul_ordinals", "corpus_bytes"):
+            bad = copy.deepcopy(files)
+            bad["dataset.json"][key] = mf.CORPUS[key]
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                self.check(bad, "multi-field", "100K")
 
     def test_complete_reports_recompute_for_both_protocols(self):
         for dataset in ("cranfield", "msmarco", "wikipedia"):
@@ -246,7 +260,7 @@ class ArchiveTest(unittest.TestCase):
 
 
 class FakeGitHub:
-    def __init__(self, dataset="all", writable=True):
+    def __init__(self, dataset="all", writable=True, size="10K"):
         import base64
         self.writable = writable
         self.workflow = b"name: Benchmarks\n"
@@ -256,7 +270,7 @@ class FakeGitHub:
                     "head_branch": "harness", "event": "workflow_dispatch",
                     "path": WORKFLOW, "status": "completed",
                     "conclusion": "success",
-                    "display_title": f"{PREFIX}{dataset} 10K {BASE} {HEAD}"}
+                    "display_title": f"{PREFIX}{dataset} {size} {BASE} {HEAD}"}
         self.pr = {
             "number": 659, "state": "open", "merged_at": None,
             "head": {"sha": HEAD, "repo": repo},
@@ -280,9 +294,9 @@ class FakeGitHub:
                          *(f"compare ({d})" for d in datasets))]
         self.artifacts, self.blobs = [], {}
         for i, name in enumerate(datasets, 1):
-            size = ({"msmarco": "1M", "wikipedia": "100K"}[name]
-                    if dataset == "all" else "10K")
-            files = documents(name, size)
+            target_size = ({"msmarco": "1M", "wikipedia": "100K"}[name]
+                           if dataset == "all" else size)
+            files = documents(name, target_size)
             files["summary.md"] = "::error::DO NOT EXECUTE $(touch /tmp/bad)"
             blob, digest = archive(files)
             self.blobs[i] = blob
@@ -337,12 +351,13 @@ class PublicationTest(unittest.TestCase):
 
     @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
     def test_multi_field_uses_only_the_document_protocol(self):
-        body = self.publish(FakeGitHub("multi-field"))
-        self.assertIn("MS MARCO v2", body)
-        self.assertIn("small, biased sample", body)
-        self.assertIn("10,000 | 100 |", body)
-        self.assertIn("EXPLAIN ANALYZE", body)
-        self.assertNotIn("800 queries", body)
+        for size, count in (("10K", "10,000"), ("100K", "100,000")):
+            body = self.publish(FakeGitHub("multi-field", size=size))
+            self.assertIn("MS MARCO v2", body)
+            self.assertIn("biased archive-order sample", body)
+            self.assertIn(f"{count} | 100 |", body)
+            self.assertIn("EXPLAIN ANALYZE", body)
+            self.assertNotIn("800 queries", body)
 
     def test_create_update_and_idempotent_bot_only_comment(self):
         api = FakeGitHub()

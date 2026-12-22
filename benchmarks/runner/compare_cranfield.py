@@ -35,9 +35,9 @@ def comparison_matrix(dataset="all", size="100K"):
 
 def comparison_target(dataset, size):
     if dataset == "multi-field":
-        if size != "10K":
-            raise ValueError("multi-field requires wikipedia_size=10K")
-        return dataset, 10000
+        if size not in mf.CORPORA:
+            raise ValueError("multi-field requires wikipedia_size=10K or 100K")
+        return dataset, mf.CORPORA[size]["documents"]
     if dataset == "cranfield":
         return "cranfield", 1400
     sizes = {"10K": 10000, "100K": 100000}
@@ -63,7 +63,8 @@ def require_disk(path, needed):
 
 def prepare_data(dataset, size, documents, output):
     if dataset == "multi-field":
-        return mf.prepare(output, command)
+        require_disk(mf.SOURCE, 12 * 1024**3)
+        return mf.prepare(output, command, size)
     if dataset == "cranfield":
         return {"dataset": dataset, "documents": documents}, []
     directory = HERE.parent / "datasets" / dataset
@@ -315,7 +316,7 @@ def run_arm(name, sha, work, results, corpus, workload_files):
         started = time.monotonic()
         dataset = corpus["dataset"]
         if dataset == "multi-field":
-            raw = mf.run(psql, env, output, sha, command)
+            raw = mf.run(psql, env, output, sha, command, corpus)
             raw.update(sha=sha, binary_sha256=binary_hash,
                        elapsed_seconds=time.monotonic() - started)
             raw["compatibility"].update(
@@ -506,7 +507,9 @@ def main():
     )
     if report["status"] == "complete":
         if dataset == "multi-field":
-            summary += mf.DESCRIPTION + "\n\n"
+            summary += (f"Corpus: **{corpus['documents']:,} documents**; "
+                        f"**{corpus['queries']} queries**.\n\n"
+                        + mf.DESCRIPTION + "\n\n")
         else:
             summary += (
                 f"Corpus: **{dataset}**, **{corpus['documents']:,} documents**; "

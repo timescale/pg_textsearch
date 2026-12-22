@@ -45,7 +45,7 @@ on:
           - multi-field
           - all
       wikipedia_size:
-        description: 'Individual size; multi-field requires 10K (small, biased sample); all ignores size'
+        description: 'Individual size; multi-field accepts 10K or 100K (biased samples); all ignores size'
         required: false
         default: '100K'
         type: choice
@@ -114,7 +114,7 @@ jobs:
     - name: Reject multi-field outside the comparison suite
       if: inputs.dataset == 'multi-field' && inputs.benchmark_suite != 'compare'
       run: |
-        echo "::error::Use benchmark_suite=compare and wikipedia_size=10K"
+        echo "::error::Use benchmark_suite=compare and wikipedia_size=10K or 100K"
         exit 1
     - uses: actions/checkout@v4
       with:

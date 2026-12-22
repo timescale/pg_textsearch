@@ -389,19 +389,30 @@ roll back their changes.
 
 For a **separate** revision comparison, use the `compare` suite above.
 Both upstream revisions must support `bm25_query` and `bm25_field`.
-`all` never includes this workload. The only accepted size is `10K`:
+`all` never includes this workload. Use `100K` for the larger comparison;
+`10K` remains an explicit pipeline smoke check:
 
 ```bash
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
-  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=10K \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 ```
 
-The common harness downloads a hash-pinned 40 MiB archive prefix, takes
-the first 10,001 documents except ordinal 3,543 (embedded NUL), and uses
-the first 100 dev1 queries. Both prepared CSV hashes are pinned and checked
-before each arm. This is a **small, biased sample** from the first shard,
-not large-scale performance evidence. Do not compare it to passage timings.
+The common harness pins the downloaded archive prefix and prepared CSVs:
+
+| Size | Archive prefix | Source records | Excluded NUL ordinals | Prepared document CSV |
+|---|---:|---:|---|---:|
+| `10K` | 40 MiB | 10,001 | 3,543 | 70,797,784 bytes |
+| `100K` | 400 MiB | 100,002 | 3,543 and 22,181 | 772,696,455 bytes |
+
+Both use the first 100 dev1 queries, unchanged across sizes, and check both
+CSV hashes before each arm. No other invalid records are skipped. The
+100K corpus has ten times the documents and about eleven times the text
+of the smoke set, but remains a **biased first-shard sample**, not full-corpus
+or relevance evidence. Do not compare it to passage timings.
+The runner requires 12 GiB free before downloading; it fails rather than
+substituting a smaller corpus. This admission budget is not a resource
+guarantee for arbitrary candidate revisions.
 
 The `revision-comparison-multi-field-*` artifact records both builds,
 settings, plans and hits. The same runner starts a fresh cluster per arm,
@@ -421,6 +432,29 @@ empty results. This can reject reordered ties and cannot detect errors
 shared by both revisions. There is no independent dev1 relevance or
 top-10 oracle. Automatic comments require the updated workflow and
 reporter on `main`; use `dry_run=true` for a branch trial.
+
+#### Post-merge automatic publication check
+
+This cannot run against an unmerged reporter safely. After the updated
+workflow and reporter reach `main`, choose an **open upstream PR** whose
+exact head and current main base both support the multi-field API:
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=100K \
+  -f compare_base=<current-main-SHA> -f compare_head=<open-PR-head-SHA> \
+  -f publish_comparison=true
+```
+
+Verify that the source comparison and trusted `workflow_run` reporter
+succeed, and that the uniquely marked `github-actions[bot]` comment names
+those exact SHAs, 100,000 documents and 100 queries. Rerun the same source
+run without advancing the PR or base, then verify the same comment ID is
+updated to the new attempt, with no duplicate. A merged/closed PR, stale
+head/base, or source workflow differing from trusted main must not publish.
+Keep this live check **pending until observed**; local reporter tests and
+branch artifacts do not establish automatic publication of the new scale.
+No token or permission change is needed in candidate jobs.
 
 #### Standalone run
 

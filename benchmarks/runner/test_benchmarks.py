@@ -1,12 +1,15 @@
 """Focused benchmark checks: python3 -m unittest discover -s benchmarks/runner."""
 
 import copy
+import gzip
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from types import SimpleNamespace
@@ -107,18 +110,45 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_multi_field_excludes_only_pinned_source_ordinals(self):
+        from compare_multi_field import runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "docs.tar"
+            queries = root / "queries.tsv"
+            queries.write_text("1\talpha\n")
+            docs = [{"docid": str(i), "title": "alpha",
+                     "body": "\0" if i in (2, 4) else "body"}
+                    for i in range(1, 6)]
+            payload = gzip.compress("\n".join(map(json.dumps, docs)).encode())
+            with tarfile.open(corpus, "w") as archive:
+                member = tarfile.TarInfo("docs.gz")
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
+            args = SimpleNamespace(
+                corpus=corpus, queries=queries, output=root / "good",
+                label="synthetic", limit=3, query_limit=1)
+            runner().prepare(args, exclude_nul_ordinals=(2, 4))
+            manifest = json.loads((args.output / "manifest.json").read_text())
+            self.assertEqual(manifest["documents"], 3)
+            self.assertEqual(manifest["excluded_nul_ordinals"], [2, 4])
+            args.output = root / "bad"
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                runner().prepare(args, exclude_nul_ordinals=(2,))
+
     def test_missing_row_api_stops_before_loading(self):
-        from compare_multi_field import run
+        from compare_multi_field import CORPUS, run
         command = Mock(return_value="")
         with self.assertRaisesRegex(ValueError, "base lacks the multi-field"):
-            run(["psql"], {}, RUNNER, "base", command)
+            run(["psql"], {}, RUNNER, "base", command, CORPUS)
         self.assertEqual(command.call_count, 1)
 
     def test_multi_field_is_opt_in_and_never_resizes(self):
-        self.assertEqual(comparison_matrix("multi-field", "10K"), {
-            "include": [{"dataset": "multi-field", "size": "10K"}]})
-        for size in ("100K", "1M", "full"):
-            with self.assertRaisesRegex(ValueError, "10K"):
+        for size in ("10K", "100K"):
+            self.assertEqual(comparison_matrix("multi-field", size), {
+                "include": [{"dataset": "multi-field", "size": size}]})
+        for size in ("1M", "full"):
+            with self.assertRaisesRegex(ValueError, "multi-field"):
                 comparison_matrix("multi-field", size)
 
     def test_multi_field_requires_executed_ordered_scan(self):

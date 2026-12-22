@@ -31,7 +31,7 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def prepare(args, *, exclude_nul_at=None):
+def prepare(args, *, exclude_nul_ordinals=()):
     args.output.mkdir(parents=True, exist_ok=False)
     count = 0
     excluded = []
@@ -57,8 +57,9 @@ def prepare(args, *, exclude_nul_at=None):
                             "expected document docid/title/body strings"
                         )
                     nul = any("\0" in doc[k] for k in fields)
-                    if nul and not excluded and count + 1 == exclude_nul_at:
-                        excluded.append(exclude_nul_at)
+                    ordinal = count + len(excluded) + 1
+                    if nul and ordinal in exclude_nul_ordinals:
+                        excluded.append(ordinal)
                         continue
                     if not doc["docid"] or nul:
                         raise ValueError("empty docid or NUL in document")

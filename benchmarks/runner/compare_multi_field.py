@@ -17,6 +17,11 @@ FILES = [Path(__file__), SOURCE / "multi_field.py", GOLD,
          BENCH.parent / "test" / "sql" / "validation.sql"]
 URL = "https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking"
 PREFIX_SHA = "52577957d79b8981fb1a20de6c7f0a8ce495d91a8bf9f3e618d8a733a0928bde"
+PREFIXES = {
+    "10K": (40 * 1024**2, PREFIX_SHA),
+    "100K": (400 * 1024**2,
+             "7f253ea448e60e3bc06fdbe550ccb272090614afd4276235490c6aa7c25f3cce"),
+}
 # Sorted (dev1 ID, PG17 Index Scan Order By) pairs bind the measured
 # expressions to both field names, query strings and weights.
 ORDERS_SHA = "e5f574f1e82ceac0bd20fe25c2e40d8fd9883f847cafab3014d29827ad5e2634"
@@ -27,6 +32,15 @@ CORPUS = {
         "fa3c1e671a3440ffa38ed81529c91e23beb2fcb65bbac94467a6d925c4c76d8d",
     "queries_sha256":
         "79c81f246925772829cd5a791f2f5cf31df0f140fe7a2de7e404e3170de8046e",
+}
+CORPORA = {
+    "10K": CORPUS,
+    "100K": {
+        **CORPUS, "requested_size": "100K", "documents": 100000,
+        "excluded_nul_ordinals": [3543, 22181], "corpus_bytes": 772696455,
+        "corpus_sha256":
+            "fb3b9067c33c6bf6fb8086f0b2a2261ed0d3051c146a059a389f3c725dde1c32",
+    },
 }
 PROTOCOL = {"protocol": 3, "top_k": 10, "title_weight": 2, "body_weight": 1,
             "warmups": 1, "repetitions": 3, "text_config": "english",
@@ -49,8 +63,8 @@ FIXED_SETTINGS = {
 }
 DESCRIPTION = (
     "MS MARCO v2 documents, title 2 / body 1 (not passages). This is a "
-    "small, biased sample, not large-scale performance evidence. First 10,001 "
-    "records excluding ordinal 3543 (NUL): 10,000 documents, first 100 dev1 "
+    "biased archive-order sample, not full-corpus performance evidence. "
+    "Pinned NUL-containing records are excluded; first 100 dev1 "
     "queries. One warmup per query, then three EXPLAIN ANALYZE index scans. "
     "Median of the three repetition means, excluding planning. Both arms passed "
     "the fixed SQL gold set and matched ordered top-10 IDs and scores on "
@@ -68,33 +82,34 @@ def runner():
         sys.path.pop(0)
 
 
-def prepare(output, command):
+def prepare(output, command, size):
+    corpus = CORPORA[size]
     DATA.mkdir()
     prefix = DATA / "prefix.tar"
     queries = DATA / "docv2_dev_queries.tsv"
     curl = ["curl", "-fsSL", "--retry", "3"]
-    limit = 40 * 1024**2
+    limit, expected_hash = PREFIXES[size]
     command(curl + ["--range", f"0-{limit - 1}", "--max-filesize", str(limit),
                     "-o", str(prefix), f"{URL}/msmarco_v2_doc.tar"],
             output / "download.log")
     command(curl + ["--max-filesize", "1000000", "-o", str(queries),
                     f"{URL}/{queries.name}"], output / "download.log")
     mf = runner()
-    if mf.digest(prefix) != PREFIX_SHA:
-        raise ValueError("Unexpected MS MARCO v2 40 MiB archive prefix")
+    if mf.digest(prefix) != expected_hash:
+        raise ValueError("Unexpected MS MARCO v2 archive prefix")
     mf.prepare(SimpleNamespace(
         corpus=prefix, queries=queries, output=DATA / "csv", label=URL,
-        limit=CORPUS["documents"], query_limit=CORPUS["queries"]),
-        exclude_nul_at=3543)
+        limit=corpus["documents"], query_limit=corpus["queries"]),
+        exclude_nul_ordinals=corpus["excluded_nul_ordinals"])
     manifest = DATA / "csv" / "manifest.json"
     (output / "manifest.json").write_bytes(manifest.read_bytes())
     m = json.loads(manifest.read_bytes())
-    if (any(m[k] != CORPUS[k] for k in
+    if (any(m[k] != corpus[k] for k in
             ("documents", "queries", "excluded_nul_ordinals"))
-            or m["sha256"]["documents.csv"] != CORPUS["corpus_sha256"]
-            or m["sha256"]["queries.csv"] != CORPUS["queries_sha256"]):
-        raise ValueError("Expected pinned 10K documents and 100 dev1 queries")
-    return CORPUS, FILES
+            or m["sha256"]["documents.csv"] != corpus["corpus_sha256"]
+            or m["sha256"]["queries.csv"] != corpus["queries_sha256"]):
+        raise ValueError("Expected pinned documents and 100 dev1 queries")
+    return corpus, FILES
 
 
 def execution_ms(plan, rows):
@@ -119,7 +134,7 @@ def execution_ms(plan, rows):
     return ms
 
 
-def run(psql, env, output, sha, command):
+def run(psql, env, output, sha, command, corpus):
     log = output / "queries.log"
     supported = command(psql, log, env=env, capture=True, sql="""
         SELECT CASE WHEN to_regtype('bm25field') IS NOT NULL THEN
@@ -133,8 +148,8 @@ def run(psql, env, output, sha, command):
     gold = command(psql + ["-f", str(GOLD)], log, env=env, capture=True)
     data = DATA / "csv"
     mf = runner()
-    if (mf.digest(data / "documents.csv") != CORPUS["corpus_sha256"]
-            or mf.digest(data / "queries.csv") != CORPUS["queries_sha256"]):
+    if (mf.digest(data / "documents.csv") != corpus["corpus_sha256"]
+            or mf.digest(data / "queries.csv") != corpus["queries_sha256"]):
         raise ValueError("Unexpected MS MARCO v2 document or query hash")
     script = output / "run.sql"
     script.write_text(mf.workload(SimpleNamespace(
@@ -166,6 +181,7 @@ def run(psql, env, output, sha, command):
 def validate(base, head):
     if base["compatibility"] != head["compatibility"]:
         raise ValueError("Incompatible multi-field inputs or settings")
+    corpus = CORPORA[base["compatibility"]["requested_size"]]
     settings = base["compatibility"].get("settings")
     if (not isinstance(settings, dict)
             or any(settings.get(k) != v for k, v in FIXED_SETTINGS.items())
@@ -174,7 +190,7 @@ def validate(base, head):
                    for pair in settings.values())):
         raise ValueError("Missing or invalid multi-field settings or units")
     hits = base["rankings"]
-    if (len(hits) != CORPUS["queries"] or not any(hits.values())
+    if (len(hits) != corpus["queries"] or not any(hits.values())
             or hits != head["rankings"]):
         raise ValueError("Incomplete or different multi-field top-10 results")
     for ranking in hits.values():
@@ -188,7 +204,7 @@ def validate(base, head):
     values = []
     for arm in (base, head):
         identity = arm["compatibility"]
-        for k, v in {**CORPUS, **PROTOCOL}.items():
+        for k, v in {**corpus, **PROTOCOL}.items():
             if identity[k] != v or type(identity[k]) is not type(v):
                 raise ValueError(f"Unexpected multi-field {k}")
         samples = arm["samples"]

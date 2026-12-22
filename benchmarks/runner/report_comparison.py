@@ -139,7 +139,7 @@ def read_archive(blob, digest, run, request, dataset, size):
         queries = 225 if dataset == "cranfield" else 800
         multi = dataset == "multi-field"
         if multi:
-            require(corpus == mf.CORPUS)
+            require(corpus == mf.CORPORA[size])
             queries = integer(corpus["queries"])
             for key in ("cpu", "machine", "memory", "image"):
                 require(isinstance(provenance[key], str) and provenance[key])
