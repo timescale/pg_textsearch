@@ -28,8 +28,11 @@ python3 run_build_memory.py
 ## Comparing a PR against its base
 
 The **Benchmarks** GitHub Actions workflow has a manual `compare` suite.
-By default it runs **full MS MARCO (8,841,823 passages) and Simple Wikipedia
-(100,000 articles)**, matching the existing nightly corpora.
+Leave the dataset and size at their defaults to compare 1M MS MARCO passages
+and 100K Simple Wikipedia articles. Run the full passage collection or the
+[title/body comparison](#ms-marco-v2-titlebody-optional-multi-field)
+separately. Nightly runs are unchanged.
+
 Each dataset builds two reviewed, full upstream commit SHAs on its own
 disposable Ubuntu runner using PostgreSQL 17. It does not publish to Pages;
 PR comments require explicit opt-in and an activated trusted reporter.
@@ -53,12 +56,17 @@ gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
 # Optional individual runs; explicitly select dataset and size.
-# The existing wikipedia_size input is reused for BOTH comparison datasets.
+# Use wikipedia_size for either dataset, even MS MARCO.
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=100K \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
   -f benchmark_suite=compare -f dataset=wikipedia -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+
+# Compare all 8,841,823 MS MARCO passages.
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=msmarco -f wikipedia_size=full \
   -f compare_base=<base-SHA> -f compare_head=<head-SHA>
 
 # Deprecated correctness/debug smoke only, not a performance benchmark
@@ -76,7 +84,14 @@ logs. Invalid or interrupted runs do not produce a successful comparison;
 available diagnostics are uploaded even on failure. No comparison results
 are written to the historical dashboard.
 
-Compatibility fixes the common PostgreSQL settings and
+If a run takes longer than expected, check the command logs for start and
+end times, even for failed commands. For single-field queries, `queries.log`
+marks the correctness checks, warmup and each timed pass. Match the UTC
+timestamps to `resources.log` to see CPU, memory, swap and disk I/O for the
+whole host. Five-second samples can miss a short pass or include other
+processes. If `vmstat` exits early, the log records a warning.
+
+Single-field comparisons use the same PostgreSQL settings and
 `pg_textsearch.compress_segments=on`. Other extension GUCs are recorded
 separately as `extension_settings` provenance, not required to match:
 adding/removing a GUC or retuning a default is part of the revision being
@@ -165,14 +180,11 @@ Until activated and verified, any maintainer-posted measurements must be
 explicitly labeled manual. A benchmark-pipeline change is not a product
 optimization; small movements do not establish a speedup or regression.
 
-### Workload sizes, validation and resource limits
+### Single-field workload sizes, validation and resource limits
 
-`dataset=all` selects full MS MARCO and 100K Simple Wikipedia,
-independently of `wikipedia_size`. These are the largest existing corpora
-that fit the standard runner admission budgets: full MS MARCO needs
-28 GiB free; full English Wikipedia needs 160 GiB and is normally
-infeasible. Simple Wikipedia does not provide a million eligible articles.
-Choose an individual dataset to change its size.
+`dataset=all` ignores `wikipedia_size`. To change the size, choose one
+dataset. For example, `dataset=msmarco` with `wikipedia_size=full` needs
+28 GiB of free disk space.
 
 **Cranfield and 10K subsets are deprecated as performance benchmarks.**
 They remain explicitly selectable only for correctness/debug smoke tests,
@@ -252,7 +264,7 @@ builds/loads twice and runs standalone oracles absent from nightly timing.
 The longer limits accommodate those checks. Larger corpora alone do not
 eliminate noise.
 
-The [paired default validation](https://github.com/timescale/pg_textsearch/actions/runs/49771625695)
+The [full MS MARCO and 100K Wikipedia comparison][full-run]
 passed on PostgreSQL 17.12: full MS MARCO **2h10m34s**, 100K Wikipedia
 **13m20s**, **2h10m49s** overall. This is a deliberate manual, longer-running
 comparison, not an automatic per-PR benchmark. Base was
@@ -270,6 +282,18 @@ Wikipedia's 100K TSV was 110,670,990 bytes; databases were about 149.7 MB,
 with over 88.5 GB free after loading. These observations establish feasibility
 on those runners, not arbitrary-candidate resource guarantees or calibrated
 performance-regression thresholds.
+
+Checking results took about five minutes per revision on
+[1M passages][passages] and 92 seconds on [100K articles][wiki-run].
+Both runs spent far less time on the timed queries. That's why the default
+uses fewer passages and keeps all eight full-corpus checks. The runs used
+base `868746173a59775c3d09607b9289a91efcbe6801` and head
+`dcd7c2aac5a5fa2fd002d49ea3fe3d4ddd66a948`.
+
+[full-run]: https://github.com/timescale/pg_textsearch/actions/runs/49771625695
+[passages]: https://github.com/timescale/pg_textsearch/actions/runs/50725153587
+[wiki-run]:
+https://github.com/timescale/pg_textsearch/actions/runs/50725157503/attempts/1
 
 Historical deprecated smoke checks on PostgreSQL 17.12 (December 2026):
 
@@ -298,7 +322,8 @@ protocol. This common comparison timing loop is not identical to the legacy
 nightly percentile/weighted reports. Full nightly suites remain separate.
 
 Run the lightweight parser/comparison checks locally (Bash, Python 3 and
-`bc` required), from the repository root:
+`bc` required) from the repository root. The live sampling test runs
+only if you have procps `vmstat` with `-w -t -y` support:
 
 ```bash
 python3 -m unittest discover -s benchmarks/runner -v
@@ -340,6 +365,79 @@ roll back their changes.
 - **Time:** Index build may take 30+ minutes depending on hardware
 
 ### MS MARCO v2 Title/Body (Optional Multi-Field)
+
+Use `dataset=multi-field` to compare searches over 100K documents.
+Title matches count twice as much as body matches. Both revisions need
+`bm25_query()` and `bm25_field()`. For a quick smoke test only, change
+`wikipedia_size` to `10K`. Neither size runs with `dataset=all`.
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=100K \
+  -f compare_base=<base-SHA> -f compare_head=<head-SHA>
+```
+
+Both sizes use the first 100 dev1 queries and a biased sample from the
+first shard of the archive. The runner skips only the listed records with
+NUL characters. It checks the downloaded prefix against a fixed hash and
+verifies the pinned document and query CSV hashes before each revision.
+
+| Size | Archive prefix | Records read | Skipped (counting from 1) |
+|---|---:|---:|---|
+| `100K` | 400 MiB | 100,002 | 3,543 and 22,181 |
+| `10K` | 40 MiB | 10,001 | 3,543 |
+
+With less than 12 GiB free, the job fails before downloading. It never
+switches to a smaller sample.
+
+Open the `revision-comparison-multi-field-*` artifact to compare plans and
+results. Each revision runs in a fresh cluster on the same host, base first.
+Both must pass the [SQL gold set][gold]. All recorded PostgreSQL 17 settings
+and units must match except for the library version.
+
+The warmup checks that both revisions return identical top 10 document IDs
+and scores in order, including empty results. Reordering ties can fail the
+check. But there's no independent answer key for dev1, so shared errors can
+pass. The sample doesn't measure relevance or predict full-corpus performance.
+
+After one warmup, each query runs three times (five in the local example
+below). The [runner](runner/compare_multi_field.py) checks that each timed
+query used the index to rank matches by the weighted title and body scores
+and returned as many rows as the warmup. The report gives the median of
+three averages across the 100 queries. Server execution time includes
+`EXPLAIN ANALYZE` overhead and excludes planning. Don't compare it with
+passage timings.
+
+In this [100K run][titles], all 600 timed scans used the index.
+Base `1ff4a442ad4a0a797fd1045d04abe837b43e0334` and head
+`394c0dc8a386819d5db1e7a880cfe437799d5ffe` agreed on all 100 queries,
+including four with no hits.
+
+[gold]: #multi-field-sql-gold-set-no-download
+[titles]: https://github.com/timescale/pg_textsearch/actions/runs/51024572356
+
+#### Post-merge automatic publication check
+
+For a branch trial, add `-f dry_run=true` to skip publication. To test
+[PR comments](#posting-comparison-results-to-a-pr), wait until the updated
+workflow and trusted reporter are on `main`. Use the full 40-character
+SHAs of current `main` and an open upstream PR that targets it. Both
+must support multi-field queries.
+
+```bash
+gh workflow run benchmark.yml --repo timescale/pg_textsearch --ref main \
+  -f benchmark_suite=compare -f dataset=multi-field -f wikipedia_size=100K \
+  -f compare_base=<current-main-SHA> -f compare_head=<open-PR-head-SHA> \
+  -f publish_comparison=true
+```
+
+Check that both workflows succeed and `github-actions[bot]` posts one
+comment with both SHAs, 100,000 documents and 100 queries. Rerun the same
+comparison without moving either branch. The attempt number should change
+on the same comment ID, with no duplicate. Artifacts alone don't verify
+publication. Only the trusted reporter on `main` can write to the PR.
+
+#### Standalone run
 
 Use the [MS MARCO v2 document corpus][msmarco-v2] (32.3 GiB) and its
 dev1 queries. This example takes the first 1,000 documents and 100 queries.
@@ -612,7 +710,7 @@ The existing workflow provides:
 - **On relevant PR changes:** lightweight benchmark-helper tests, not timings.
 - **Nightly:** existing full MS MARCO / 100K Wikipedia suites and retained
   legacy Cranfield series.
-- **Manual `compare`:** paired full MS MARCO / 100K Wikipedia by default;
+- **Manual `compare`:** paired 1M MS MARCO / 100K Wikipedia by default;
   deprecated tiny workloads are explicit correctness/debug smoke only.
 
 See `.github/workflows/benchmark.yml` for configuration.

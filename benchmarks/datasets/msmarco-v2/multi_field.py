@@ -31,9 +31,10 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
-def prepare(args):
+def prepare(args, *, exclude_nul_ordinals=()):
     args.output.mkdir(parents=True, exist_ok=False)
     count = 0
+    excluded = []
     members = []
     with (args.output / "documents.csv").open(
         "w", newline="", encoding="utf-8"
@@ -55,7 +56,12 @@ def prepare(args):
                         raise ValueError(
                             "expected document docid/title/body strings"
                         )
-                    if not doc["docid"] or any("\0" in doc[k] for k in fields):
+                    nul = any("\0" in doc[k] for k in fields)
+                    ordinal = count + len(excluded) + 1
+                    if nul and ordinal in exclude_nul_ordinals:
+                        excluded.append(ordinal)
+                        continue
+                    if not doc["docid"] or nul:
                         raise ValueError("empty docid or NUL in document")
                     writer.writerow([doc[key] for key in fields])
                     count += 1
@@ -84,6 +90,7 @@ def prepare(args):
         "queries_file": args.queries.name,
         "queries_sha256": digest(args.queries),
         "selection": "archive-order prefix" if args.limit else "all documents",
+        "excluded_nul_ordinals": excluded,
         "document_limit": args.limit, "documents": count,
         "members": members, "queries": query_count,
         "query_selection": "input-order prefix",

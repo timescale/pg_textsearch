@@ -1,22 +1,72 @@
 """Focused benchmark checks: python3 -m unittest discover -s benchmarks/runner."""
 
 import copy
+import gzip
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from compare_cranfield import (
     compare, comparison_matrix, comparison_target, prepare_data, require_disk,
-    validate_rankings, split_settings,
+    validate_rankings, split_settings, command, monitor_resources,
 )
 
 RUNNER = Path(__file__).resolve().parent
+
+
+class ResourceTest(unittest.TestCase):
+    def test_command_records_duration_even_when_work_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "phase.log"
+            with self.assertRaises(subprocess.CalledProcessError):
+                command([sys.executable, "-c", "raise SystemExit(7)"], log)
+            events = [json.loads(line) for line in log.read_text().splitlines()
+                      if line.startswith('{"event":')]
+            self.assertEqual([e["event"] for e in events],
+                             ["command_start", "command_end"])
+            self.assertGreater(events[1]["elapsed_seconds"], 0)
+            self.assertIn("+00:00", events[0]["at"])
+
+    @patch("subprocess.Popen")
+    def test_sampler_exit_does_not_replace_comparison_outcome(self, popen):
+        popen.return_value.poll.return_value = 7
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "resources.log"
+            with monitor_resources(log):
+                pass
+            self.assertIn("warning: vmstat exited with status 7",
+                          log.read_text())
+            with self.assertRaisesRegex(RuntimeError, "build failed"):
+                with monitor_resources(log):
+                    raise RuntimeError("build failed")
+
+    def test_live_resource_sampler_stops_and_keeps_interval_data(self):
+        if not shutil.which("vmstat") or subprocess.run(
+            ["vmstat", "-w", "-t", "-y", "1", "1"], capture_output=True
+        ).returncode:
+            self.skipTest("requires procps vmstat with -w -t -y")
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "resources.log"
+            with monitor_resources(log) as process:
+                # vmstat omits its since-boot row; wait for a real interval.
+                time.sleep(6)
+                self.assertIsNone(process.poll())
+            self.assertIsNotNone(process.poll())
+            lines = log.read_text().splitlines()
+            self.assertTrue(any("swpd" in line and " wa " in line
+                                for line in lines))
+            self.assertTrue(any("UTC" in line for line in lines))
+            self.assertRegex(lines[-1], r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")
 
 
 class MetricsTest(unittest.TestCase):
@@ -60,6 +110,73 @@ def arm():
 
 
 class ComparisonTest(unittest.TestCase):
+    def test_multi_field_excludes_only_pinned_source_ordinals(self):
+        from compare_multi_field import runner
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "docs.tar"
+            queries = root / "queries.tsv"
+            queries.write_text("1\talpha\n")
+            docs = [{"docid": str(i), "title": "alpha",
+                     "body": "\0" if i in (2, 4) else "body"}
+                    for i in range(1, 6)]
+            payload = gzip.compress("\n".join(map(json.dumps, docs)).encode())
+            with tarfile.open(corpus, "w") as archive:
+                member = tarfile.TarInfo("docs.gz")
+                member.size = len(payload)
+                archive.addfile(member, io.BytesIO(payload))
+            args = SimpleNamespace(
+                corpus=corpus, queries=queries, output=root / "good",
+                label="synthetic", limit=3, query_limit=1)
+            runner().prepare(args, exclude_nul_ordinals=(2, 4))
+            manifest = json.loads((args.output / "manifest.json").read_text())
+            self.assertEqual(manifest["documents"], 3)
+            self.assertEqual(manifest["excluded_nul_ordinals"], [2, 4])
+            args.output = root / "bad"
+            with self.assertRaisesRegex(ValueError, "NUL"):
+                runner().prepare(args, exclude_nul_ordinals=(2,))
+
+    def test_missing_row_api_stops_before_loading(self):
+        from compare_multi_field import CORPUS, run
+        command = Mock(return_value="")
+        with self.assertRaisesRegex(ValueError, "base lacks the multi-field"):
+            run(["psql"], {}, RUNNER, "base", command, CORPUS)
+        self.assertEqual(command.call_count, 1)
+
+    def test_multi_field_is_opt_in_and_never_resizes(self):
+        for size in ("10K", "100K"):
+            self.assertEqual(comparison_matrix("multi-field", size), {
+                "include": [{"dataset": "multi-field", "size": size}]})
+        for size in ("1M", "full"):
+            with self.assertRaisesRegex(ValueError, "multi-field"):
+                comparison_matrix("multi-field", size)
+
+    def test_multi_field_requires_executed_ordered_scan(self):
+        from compare_multi_field import execution_ms
+        scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
+                "Relation Name": "documents",
+                "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
+                "Actual Rows": 10}
+        root = {"Node Type": "Limit", "Plans": [scan], "Actual Loops": 1,
+                "Actual Rows": 10}
+        for ms in (0.001, 0.123, 1.001):
+            plan = [{"Plan": root, "Execution Time": ms}]
+            self.assertEqual(execution_ms(plan, 10), ms)
+        for ms in (0, 1e-10, 0.1234, True):
+            with self.subTest(ms=ms), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": ms}], 10)
+        for change in ({"Actual Rows": 1}, {"Actual Loops": 0},
+                       {"Actual Loops": True}):
+            with self.subTest(root=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": {**root, **change},
+                               "Execution Time": 0.123}], 10)
+        for change in ({"Index Name": "other"}, {"Actual Loops": 0},
+                       {"Order By": ""}, {"Node Type": "Seq Scan"},
+                       {"Relation Name": "other"}, {"Actual Rows": 9}):
+            root["Plans"] = [{**scan, **change}]
+            with self.subTest(scan=change), self.assertRaises(ValueError):
+                execution_ms([{"Plan": root, "Execution Time": 0.123}], 10)
+
     def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
         base, head = arm(), arm()
         settings = {"shared_buffers": "16384",
@@ -78,9 +195,9 @@ class ComparisonTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare(base, head)
 
-    def test_default_matrix_matches_feasible_nightly_corpora(self):
+    def test_default_matrix_uses_measured_routine_scale(self):
         expected = {"include": [
-            {"dataset": "msmarco", "size": "full"},
+            {"dataset": "msmarco", "size": "1M"},
             {"dataset": "wikipedia", "size": "100K"},
         ]}
         self.assertEqual(comparison_matrix(), expected)

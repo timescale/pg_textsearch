@@ -22,6 +22,7 @@ on:
   pull_request:
     paths:
       - 'benchmarks/runner/**'
+      - 'benchmarks/datasets/msmarco-v2/multi_field.py'
       - '.github/workflows/benchmark.yml'
       - '.github/workflows/benchmark-report.yml'
 
@@ -33,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       dataset:
-        description: 'Compare all: full MS MARCO + 100K Wikipedia; Cranfield deprecated'
+        description: 'Compare all: 1M MS MARCO + 100K Wikipedia; full MS MARCO is opt-in'
         required: true
         default: 'all'
         type: choice
@@ -41,9 +42,10 @@ on:
           - cranfield
           - msmarco
           - wikipedia
+          - multi-field
           - all
       wikipedia_size:
-        description: 'Individual comparison size; all fixes MS MARCO=full, Wikipedia=100K; 10K deprecated'
+        description: 'Individual size; multi-field accepts 10K or 100K (biased samples); all ignores size'
         required: false
         default: '100K'
         type: choice
@@ -78,7 +80,7 @@ on:
         default: false
         type: boolean
       benchmark_suite:
-        description: 'Which benchmark suite(s) to run (manual dispatch only). Scheduled runs always execute everything.'
+        description: 'Manual suite; multi-field is compare only. Scheduled runs are unchanged.'
         required: false
         default: 'all'
         type: choice
@@ -109,6 +111,11 @@ jobs:
     permissions:
       contents: read
     steps:
+    - name: Reject multi-field outside the comparison suite
+      if: inputs.dataset == 'multi-field' && inputs.benchmark_suite != 'compare'
+      run: |
+        echo "::error::Use benchmark_suite=compare and wikipedia_size=10K or 100K"
+        exit 1
     - uses: actions/checkout@v4
       with:
         persist-credentials: false
@@ -198,7 +205,9 @@ jobs:
   profile:
     runs-on: ubuntu-latest
     timeout-minutes: 120  # Allow 2 hours for full dataset profiling
-    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_suite != 'compare' && github.event.inputs.enable_profile == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.dataset != 'multi-field'
+      && inputs.benchmark_suite != 'compare' && inputs.enable_profile
 
     steps:
     - uses: actions/checkout@v4
@@ -661,7 +670,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     # Run for any dataset selection or scheduled runs
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'paradedb' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'paradedb' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -1201,7 +1213,10 @@ jobs:
   full-benchmark:
     runs-on: ubuntu-latest  # Standard runner (2-4 vCPUs)
     timeout-minutes: 360  # 6 hours max for full Wikipedia
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'full' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'full' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -1788,7 +1803,10 @@ jobs:
   insert-benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'insert' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'insert' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -2467,7 +2485,10 @@ jobs:
   baseline-benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'baseline' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'baseline' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -2934,7 +2955,9 @@ jobs:
   validate-compression:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_suite != 'compare' && github.event.inputs.validate_compression == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.dataset != 'multi-field'
+      && inputs.benchmark_suite != 'compare' && inputs.validate_compression
 
     steps:
     - uses: actions/checkout@v4
