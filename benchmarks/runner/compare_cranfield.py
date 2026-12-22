@@ -2,6 +2,7 @@
 """Manual, same-host corpus comparison of two reviewed upstream SHAs."""
 
 import argparse
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -16,6 +17,8 @@ import sys
 import tempfile
 import time
 
+import compare_multi_field as mf
+
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
@@ -24,13 +27,17 @@ CRANFIELD = HERE.parent / "sql" / "cranfield"
 
 def comparison_matrix(dataset="all", size="100K"):
     if dataset == "all":
-        return {"include": [{"dataset": "msmarco", "size": "full"},
+        return {"include": [{"dataset": "msmarco", "size": "1M"},
                             {"dataset": "wikipedia", "size": "100K"}]}
     comparison_target(dataset, size)
     return {"include": [{"dataset": dataset, "size": size}]}
 
 
 def comparison_target(dataset, size):
+    if dataset == "multi-field":
+        if size not in mf.CORPORA:
+            raise ValueError("multi-field requires wikipedia_size=10K or 100K")
+        return dataset, mf.CORPORA[size]["documents"]
     if dataset == "cranfield":
         return "cranfield", 1400
     sizes = {"10K": 10000, "100K": 100000}
@@ -55,6 +62,9 @@ def require_disk(path, needed):
 
 
 def prepare_data(dataset, size, documents, output):
+    if dataset == "multi-field":
+        require_disk(mf.SOURCE, 12 * 1024**3)
+        return mf.prepare(output, command, size)
     if dataset == "cranfield":
         return {"dataset": dataset, "documents": documents}, []
     directory = HERE.parent / "datasets" / dataset
@@ -139,6 +149,8 @@ def validate_rankings(rankings, allow_empty=False):
 
 
 def compare(base, head):
+    if base["compatibility"].get("dataset") == "multi-field":
+        return summarize(base, head, mf.validate(base, head))
     for arm in (base, head):
         large = arm["compatibility"].get("dataset", "cranfield") != "cranfield"
         queries = 800 if large else 225
@@ -170,6 +182,10 @@ def compare(base, head):
         [s["total_ms"] / s["queries"] for s in arm["samples"]]
         for arm in (base, head)
     ]
+    return summarize(base, head, values)
+
+
+def summarize(base, head, values):
     medians = [statistics.median(v) for v in values]
     return {
         "status": "complete",
@@ -186,16 +202,53 @@ def compare(base, head):
 def command(args, log, *, cwd=REPO, env=None, capture=False, sql=None):
     with log.open("a") as output:
         output.write(f"\n$ {args!r}\n")
+        started = time.monotonic()
+        output.write(json.dumps({"event": "command_start",
+                                "at": datetime.now(timezone.utc).isoformat()})
+                     + "\n")
         output.flush()
-        result = subprocess.run(
-            args, cwd=cwd, env=env, input=sql, text=True,
-            stdout=subprocess.PIPE if capture else output, stderr=output,
-            check=True, timeout=75 * 60,
-        )
+        try:
+            result = subprocess.run(
+                args, cwd=cwd, env=env, input=sql, text=True,
+                stdout=subprocess.PIPE if capture else output, stderr=output,
+                check=True, timeout=75 * 60,
+            )
+        finally:
+            output.write(json.dumps({
+                "event": "command_end",
+                "at": datetime.now(timezone.utc).isoformat(),
+                "elapsed_seconds": time.monotonic() - started,
+            }) + "\n")
         if capture:
             output.write(result.stdout)
             return result.stdout.strip()
     return None
+
+
+@contextmanager
+def monitor_resources(log):
+    # Native procps sampler: host-wide CPU, memory, swap and block I/O.
+    # -y excludes the misleading first row averaged since boot.
+    with log.open("w") as output:
+        process = subprocess.Popen(
+            ["vmstat", "-w", "-t", "-y", "5"], stdout=output,
+            stderr=subprocess.STDOUT, env=dict(os.environ, TZ="UTC"),
+        )
+        try:
+            yield process
+        finally:
+            status = process.poll()
+            if status is not None:
+                print(f"warning: vmstat exited with status {status}",
+                      file=output)
+            else:
+                process.terminate()
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    print("warning: vmstat did not stop in time", file=output)
 
 
 def write_json(path, value):
@@ -262,6 +315,16 @@ def run_arm(name, sha, work, results, corpus, workload_files):
                 output / "load.log", env=env)
         started = time.monotonic()
         dataset = corpus["dataset"]
+        if dataset == "multi-field":
+            raw = mf.run(psql, env, output, sha, command, corpus)
+            raw.update(sha=sha, binary_sha256=binary_hash,
+                       elapsed_seconds=time.monotonic() - started)
+            raw["compatibility"].update(
+                **corpus, hashes={
+                    f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                    for f in [Path(__file__), *workload_files]})
+            write_json(output / "result.json", raw)
+            return raw
         large = dataset != "cranfield"
         directory = HERE.parent / "datasets" / dataset if large else CRANFIELD
         command(psql + ["-f", str(directory / ("load.sql" if large
@@ -378,7 +441,8 @@ def main():
     parser.add_argument("base_sha")
     parser.add_argument("head_sha")
     parser.add_argument("--dataset", choices=("cranfield", "msmarco",
-                                             "wikipedia"), required=True)
+                                             "wikipedia", "multi-field"),
+                        required=True)
     parser.add_argument("--size", choices=("10K", "100K", "1M", "full"),
                         default="100K")
     parser.add_argument("--output", type=Path, default=REPO / "comparison-results")
@@ -411,10 +475,13 @@ def main():
             "free_disk_bytes": shutil.disk_usage(REPO).free,
         }
         write_json(output / "provenance.json", provenance)
-        corpus, workload_files = prepare_data(dataset, args.size, documents,
-                                              output)
-        write_json(output / "dataset.json", corpus)
-        with tempfile.TemporaryDirectory(prefix="pgts-compare-") as directory:
+        with (
+            monitor_resources(output / "resources.log"),
+            tempfile.TemporaryDirectory(prefix="pgts-compare-") as directory,
+        ):
+            corpus, workload_files = prepare_data(
+                dataset, args.size, documents, output)
+            write_json(output / "dataset.json", corpus)
             work = Path(directory)
             try:
                 base = run_arm("base", args.base_sha, work, output, corpus,
@@ -435,17 +502,24 @@ def main():
     summary = (
         f"## {args.dataset} comparison: {report['status']}\n\n"
         f"Base: `{args.base_sha}`; head: `{args.head_sha}`.\n\n"
-        "Report-only: warm, sequential queries; three passes, not independent "
+        "Report-only: warm, sequential queries; three trials, not independent "
         "builds. Base runs first; host/cache/order noise is not calibrated.\n\n"
     )
     if report["status"] == "complete":
+        if dataset == "multi-field":
+            summary += (f"Corpus: **{corpus['documents']:,} documents**; "
+                        f"**{corpus['queries']} queries**.\n\n"
+                        + mf.DESCRIPTION + "\n\n")
+        else:
+            summary += (
+                f"Corpus: **{dataset}**, **{corpus['documents']:,} documents**; "
+                f"**{800 if dataset != 'cranfield' else 225} queries/pass**.\n\n"
+                "Larger corpora: full standalone oracle for one fixed query per "
+                "bucket (8 total); all returned document scores and all "
+                "base/head ranked scores checked. Cranfield: full oracle for "
+                "all 225 queries. Empty results are checked, not dropped.\n\n"
+            )
         summary += (
-            f"Corpus: **{dataset}**, **{corpus['documents']:,} documents**; "
-            f"**{800 if dataset != 'cranfield' else 225} queries/pass**.\n\n"
-            "Larger corpora: full standalone oracle for one fixed query per "
-            "bucket (8 total); all returned document scores and all "
-            "base/head ranked scores checked. Cranfield: full oracle for "
-            "all 225 queries. Empty results are checked, not dropped.\n\n"
             "| Metric | Base | Head | Change |\n|---|---:|---:|---:|\n"
             f"| Median ms/query | {report['base_median']:.4f} | "
             f"{report['head_median']:.4f} | {report['delta_pct']:+.2f}% |\n\n"

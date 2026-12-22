@@ -28,6 +28,8 @@ BEGIN
         RAISE EXCEPTION 'Unexpected corpus/query count';
     END IF;
 
+    RAISE NOTICE 'comparison_phase=correctness at=%',
+        clock_timestamp() AT TIME ZONE 'UTC';
     FOR q IN SELECT * FROM comparison_queries ORDER BY query_id LOOP
         TRUNCATE oracle, indexed;
         EXECUTE 'EXPLAIN (FORMAT JSON) SELECT count(*) FROM (
@@ -98,6 +100,8 @@ BEGIN
     END LOOP;
 
     -- Same deterministic full-query warmup for each arm, outside timings.
+    RAISE NOTICE 'comparison_phase=warmup at=%',
+        clock_timestamp() AT TIME ZONE 'UTC';
     FOR q IN SELECT * FROM comparison_queries ORDER BY query_id LOOP
         EXECUTE 'SELECT doc_id FROM comparison_documents
             ORDER BY full_text <@> to_bm25query($1, $2) LIMIT 10'
@@ -105,6 +109,8 @@ BEGIN
     END LOOP;
 
     FOR trial IN 1..3 LOOP
+        RAISE NOTICE 'comparison_phase=timing trial=% at=%', trial,
+            clock_timestamp() AT TIME ZONE 'UTC';
         total_results := 0;
         started := clock_timestamp();
         FOR q IN SELECT * FROM comparison_queries ORDER BY query_id LOOP
@@ -119,6 +125,8 @@ BEGIN
             'total_ms', elapsed, 'queries', (SELECT queries FROM protocol),
             'results', total_results));
     END LOOP;
+    RAISE NOTICE 'comparison_phase=complete at=%',
+        clock_timestamp() AT TIME ZONE 'UTC';
 END;
 $$;
 
