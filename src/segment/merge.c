@@ -36,7 +36,7 @@ extern bool tp_compress_segments;
 
 /*
  * Types TpMergeSource, TpTermSegmentRef, TpMergedTerm,
- * TpMergePostingInfo, TpPostingMergeSource, TpMergeDocMapping,
+ * TpPostingMergeSource, TpMergeDocMapping,
  * and MergeTermBlockInfo are defined in merge_internal.h.
  */
 
@@ -576,85 +576,10 @@ posting_source_load_block(TpPostingMergeSource *ps)
 }
 
 /*
- * Convert current block posting to output format.
- */
-static void
-posting_source_convert_current(TpPostingMergeSource *ps)
-{
-	TpBlockPosting *bp = &ps->block_postings[ps->current_in_block];
-	BlockNumber		page;
-	OffsetNumber	offset;
-
-	/*
-	 * Look up CTID from split arrays (needed for N-way merge ordering).
-	 * Use cached arrays if available, otherwise read from segment.
-	 */
-	if (ps->reader->cached_ctid_pages != NULL &&
-		bp->doc_id < ps->reader->cached_num_docs)
-	{
-		page   = ps->reader->cached_ctid_pages[bp->doc_id];
-		offset = ps->reader->cached_ctid_offsets[bp->doc_id];
-	}
-	else
-	{
-		TpSegmentHeader *header = ps->reader->header;
-
-		tp_segment_read(
-				ps->reader,
-				header->ctid_pages_offset + (bp->doc_id * sizeof(BlockNumber)),
-				&page,
-				sizeof(BlockNumber));
-		tp_segment_read(
-				ps->reader,
-				header->ctid_offsets_offset +
-						(bp->doc_id * sizeof(OffsetNumber)),
-				&offset,
-				sizeof(OffsetNumber));
-	}
-
-	/* Build output posting info */
-	ItemPointerSet(&ps->current.ctid, page, offset);
-	ps->current.old_doc_id = bp->doc_id;
-	ps->current.frequency  = bp->frequency;
-	ps->current.fieldnorm  = bp->fieldnorm;
-}
-
-/*
  * Initialize a posting merge source for streaming.
  */
 void
 posting_source_init(
-		TpPostingMergeSource *ps, TpSegmentReader *reader, TpDictEntry *entry)
-{
-	memset(ps, 0, sizeof(TpPostingMergeSource));
-	ps->reader			  = reader;
-	ps->skip_index_offset = entry->skip_index_offset;
-	ps->block_count		  = entry->block_count;
-	ps->current_block	  = 0;
-	ps->current_in_block  = 0;
-	ps->block_postings	  = NULL;
-	ps->block_capacity	  = 0;
-	ps->exhausted		  = (entry->block_count == 0);
-
-	if (!ps->exhausted)
-	{
-		if (posting_source_load_block(ps))
-		{
-			posting_source_convert_current(ps);
-		}
-		else
-		{
-			ps->exhausted = true;
-		}
-	}
-}
-
-/*
- * Initialize a posting merge source for fast streaming (disjoint mode).
- * Skips posting_source_convert_current since CTID lookups are not needed.
- */
-void
-posting_source_init_fast(
 		TpPostingMergeSource *ps, TpSegmentReader *reader, TpDictEntry *entry)
 {
 	memset(ps, 0, sizeof(TpPostingMergeSource));
@@ -714,39 +639,6 @@ posting_source_advance(TpPostingMergeSource *ps)
 		}
 	}
 
-	posting_source_convert_current(ps);
-	return true;
-}
-
-/*
- * Advance a posting merge source without CTID conversion (disjoint mode).
- * Reads doc_id, frequency, fieldnorm directly from the block posting
- * array, skipping the expensive CTID lookups in convert_current.
- */
-bool
-posting_source_advance_fast(TpPostingMergeSource *ps)
-{
-	if (ps->exhausted)
-		return false;
-
-	ps->current_in_block++;
-
-	/* Move to next block if current exhausted */
-	while (ps->current_in_block >= ps->skip_entry.doc_count)
-	{
-		ps->current_block++;
-		if (ps->current_block >= ps->block_count)
-		{
-			ps->exhausted = true;
-			return false;
-		}
-		if (!posting_source_load_block(ps))
-		{
-			ps->exhausted = true;
-			return false;
-		}
-	}
-
 	return true;
 }
 
@@ -766,13 +658,13 @@ typedef struct TpDocmapMergeSource
 } TpDocmapMergeSource;
 
 /*
- * Build merged docmap using streaming N-way merge of sorted CTID arrays.
+ * Build the merged docmap by streaming source arrays in doc ID order.
  * Also builds direct mapping arrays for fast old->new doc_id lookup.
  *
- * Each source segment maintains the invariant that doc_ids are in CTID
- * order. An N-way merge of these sorted streams produces the global
- * CTID order without needing a hash table, reducing memory from ~5.5GB
- * to ~2.5GB for 138M documents across 24 segments.
+ * Comparing source heads by CTID preserves heap locality but does not
+ * guarantee global CTID order (e.g. serial builds over HOT chains).
+ * The old-to-new mapping is strictly increasing for live docs within
+ * each source, regardless of its CTID order.
  */
 TpDocMapBuilder *
 build_merged_docmap(
@@ -922,9 +814,8 @@ build_merged_docmap(
 	else
 	{
 		/*
-		 * N-way merge: each source's docs are already in CTID
-		 * order. Find the source with smallest current CTID via
-		 * linear scan (N is small, typically <= 24).
+		 * Pick the smallest current CTID via linear scan
+		 * (N is small, typically <= 24).
 		 */
 		while (new_doc_id < total_docs)
 		{
@@ -1129,7 +1020,7 @@ free_merge_doc_mapping(TpMergeDocMapping *mapping)
  * Initialize N-way merge posting sources for a term.
  * Returns the number of sources initialized.
  */
-TpPostingMergeSource *
+static TpPostingMergeSource *
 init_term_posting_sources(
 		TpMergedTerm *term, TpMergeSource *sources, int *num_psources)
 {
@@ -1145,30 +1036,6 @@ init_term_posting_sources(
 		TpMergeSource	 *source = &sources[ref->segment_idx];
 
 		posting_source_init(&psources[i], source->reader, &ref->entry);
-	}
-
-	return psources;
-}
-
-/*
- * Initialize posting sources in fast/disjoint mode (no CTID conversion).
- */
-TpPostingMergeSource *
-init_term_posting_sources_fast(
-		TpMergedTerm *term, TpMergeSource *sources, int *num_psources)
-{
-	TpPostingMergeSource *psources;
-	uint32				  i;
-
-	*num_psources = term->num_segment_refs;
-	psources = palloc(sizeof(TpPostingMergeSource) * term->num_segment_refs);
-
-	for (i = 0; i < term->num_segment_refs; i++)
-	{
-		TpTermSegmentRef *ref	 = &term->segment_refs[i];
-		TpMergeSource	 *source = &sources[ref->segment_idx];
-
-		posting_source_init_fast(&psources[i], source->reader, &ref->entry);
 	}
 
 	return psources;
@@ -1419,8 +1286,8 @@ write_merged_segment_to_sink(
 	 * time and write immediately.
 	 *
 	 * When disjoint_sources is true, drain sources sequentially
-	 * (source 0 fully, then source 1, etc.) without CTID lookups.
-	 * Otherwise, use N-way CTID-comparison merge.
+	 * (source 0 fully, then source 1, etc.).
+	 * Otherwise, merge the sources by their remapped doc IDs.
 	 */
 	for (i = 0; i < num_terms; i++)
 	{
@@ -1442,17 +1309,14 @@ write_merged_segment_to_sink(
 			continue;
 		}
 
+		psources =
+				init_term_posting_sources(&terms[i], sources, &num_psources);
 		if (disjoint_sources)
 		{
 			/*
 			 * Fast path: sequential drain. Sources have disjoint
 			 * CTID ranges, so drain source 0, then 1, etc.
-			 * Reads doc_id/frequency/fieldnorm directly from
-			 * the block posting array, skipping CTID lookups.
 			 */
-			psources = init_term_posting_sources_fast(
-					&terms[i], sources, &num_psources);
-
 			for (int src = 0; src < num_psources; src++)
 			{
 				while (!psources[src].exhausted)
@@ -1466,7 +1330,7 @@ write_merged_segment_to_sink(
 
 					if (new_id == TP_MERGE_DOC_DEAD)
 					{
-						posting_source_advance_fast(&psources[src]);
+						posting_source_advance(&psources[src]);
 						continue;
 					}
 
@@ -1477,7 +1341,7 @@ write_merged_segment_to_sink(
 					block_count++;
 					doc_count++;
 
-					posting_source_advance_fast(&psources[src]);
+					posting_source_advance(&psources[src]);
 
 					if (block_count == TP_BLOCK_SIZE)
 					{
@@ -1490,39 +1354,34 @@ write_merged_segment_to_sink(
 		else
 		{
 			/*
-			 * Standard N-way merge, ordered by merged doc ID.  Within one
-			 * source, build_merged_docmap assigns increasing IDs in that
-			 * source's doc ID order, and no two sources share an ID, so this
-			 * order is sorted even when a source's doc IDs are not in CTID
-			 * order, as after a serial build over HOT chains whose root line
-			 * pointer comes after the live tuple.
+			 * Each source's live postings stay sorted after remapping,
+			 * even when its doc IDs are not in CTID order.
 			 */
-			psources = init_term_posting_sources(
-					&terms[i], sources, &num_psources);
-
 			while (true)
 			{
-				int	   min_idx = -1;
-				uint32 min_id  = TP_MERGE_DOC_DEAD;
+				const TpBlockPosting *posting;
+				int					  min_idx = -1;
+				uint32				  min_id  = TP_MERGE_DOC_DEAD;
 
 				for (int src = 0; src < num_psources; src++)
 				{
-					uint32 *old_to_new =
-							doc_mapping.old_to_new[terms[i].segment_refs[src]
-														   .segment_idx];
-					uint32 new_id = TP_MERGE_DOC_DEAD;
+					TpPostingMergeSource *ps = &psources[src];
+					int seg_idx = terms[i].segment_refs[src].segment_idx;
+					const uint32 *old_to_new = doc_mapping.old_to_new[seg_idx];
+					uint32		  new_id	 = TP_MERGE_DOC_DEAD;
 
 					/* Skip the postings of deleted documents. */
-					while (!psources[src].exhausted)
+					while (!ps->exhausted)
 					{
-						new_id = old_to_new[psources[src].current.old_doc_id];
+						new_id = old_to_new
+								[ps->block_postings[ps->current_in_block]
+										 .doc_id];
 						if (new_id != TP_MERGE_DOC_DEAD)
 							break;
-						posting_source_advance(&psources[src]);
+						posting_source_advance(ps);
 					}
 
-					if (!psources[src].exhausted &&
-						(min_idx < 0 || new_id < min_id))
+					if (new_id < min_id)
 					{
 						min_idx = src;
 						min_id	= new_id;
@@ -1531,12 +1390,12 @@ write_merged_segment_to_sink(
 				if (min_idx < 0)
 					break;
 
-				block_buf[block_count].doc_id = min_id;
-				block_buf[block_count].frequency =
-						psources[min_idx].current.frequency;
-				block_buf[block_count].fieldnorm =
-						psources[min_idx].current.fieldnorm;
-				block_buf[block_count].reserved = 0;
+				posting = &psources[min_idx].block_postings
+								   [psources[min_idx].current_in_block];
+				block_buf[block_count].doc_id	 = min_id;
+				block_buf[block_count].frequency = posting->frequency;
+				block_buf[block_count].fieldnorm = posting->fieldnorm;
+				block_buf[block_count].reserved	 = 0;
 				block_count++;
 				doc_count++;
 
