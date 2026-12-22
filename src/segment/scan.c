@@ -121,30 +121,44 @@ tp_segment_posting_iterator_init(
 	return tp_segment_posting_iterator_init_field(iter, reader, 0, term);
 }
 
-/*
- * Build candidates for dictionary terms with the prefix. Small expansions
- * return one iterator per term for ordered merging. Broad expansions consume
- * one iterator at a time into a document bitmap, bounding simultaneous pins.
- */
+static uint32
+tp_segment_prefix_bound(
+		TpSegmentReader *reader,
+		uint32			 left,
+		uint32			 right,
+		const char		*prefix,
+		int				 prefix_length,
+		bool			 upper)
+{
+	while (left < right)
+	{
+		uint32 mid = left + (right - left) / 2;
+		char  *lexeme =
+				tp_segment_read_term_key_at_index(reader, mid, NULL, NULL);
+		int cmp = strncmp(lexeme, prefix, prefix_length);
+
+		pfree(lexeme);
+		if (cmp < 0 || (upper && cmp == 0))
+			left = mid + 1;
+		else
+			right = mid;
+	}
+	return left;
+}
+
 void
-tp_segment_prefix_candidates_init(
-		TpSegmentReader			  *reader,
-		TpFieldId				   field_id,
-		const char				  *prefix,
-		int						   prefix_length,
-		uint32					   max_iterators,
-		TpSegmentPrefixCandidates *candidates)
+tp_segment_prefix_iterator_init(
+		TpSegmentPrefixIterator *iter,
+		TpSegmentReader			*reader,
+		TpFieldId				 field_id,
+		const char				*prefix,
+		int						 prefix_length)
 {
 	TpSegmentHeader *header;
 	TpDictionary	 dict_header;
-	char			*prefix_string;
-	uint32			 first;
 	uint32			 end;
-	uint32			 left;
-	uint32			 postings_since_interrupt = 0;
-	uint32			 right;
 
-	memset(candidates, 0, sizeof(*candidates));
+	memset(iter, 0, sizeof(*iter));
 	if (!reader || !reader->header || prefix_length <= 0)
 		return;
 
@@ -167,45 +181,113 @@ tp_segment_prefix_candidates_init(
 						header->num_terms)));
 
 	tp_segment_check_field_id(header, field_id);
+	iter->reader	= reader;
+	end				= reader->field_term_start[field_id + 1];
+	iter->next_term = tp_segment_prefix_bound(
+			reader,
+			reader->field_term_start[field_id],
+			end,
+			prefix,
+			prefix_length,
+			false);
+	iter->end_term = tp_segment_prefix_bound(
+			reader, iter->next_term, end, prefix, prefix_length, true);
+}
 
-	prefix_string = pnstrdup(prefix, prefix_length);
+uint64
+tp_segment_prefix_estimate(const TpSegmentPrefixIterator *iter)
+{
+	uint64 sampled_doc_freq = 0;
+	uint32 term_count		= iter->end_term - iter->next_term;
+	uint32 sample_count		= Min(term_count, 16);
+	uint64 average_doc_freq;
 
-	left  = reader->field_term_start[field_id];
-	right = reader->field_term_start[field_id + 1];
-	while (left < right)
+	if (term_count == 0)
+		return 0;
+
+	/* Keep broad-prefix estimates bounded by sampling lexemes. */
+	for (uint32 i = 0; i < sample_count; i++)
 	{
-		uint32 mid = left + (right - left) / 2;
-		char  *lexeme =
-				tp_segment_read_term_key_at_index(reader, mid, NULL, NULL);
-		int cmp = strcmp(lexeme, prefix_string);
+		TpDictEntry dict_entry;
+		uint32		offset = sample_count == 1 ? term_count / 2
+											   : (uint64)i * (term_count - 1) /
+													 (sample_count - 1);
 
-		pfree(lexeme);
-		if (cmp < 0)
-			left = mid + 1;
-		else
-			right = mid;
+		tp_segment_read_dict_entry(
+				iter->reader,
+				iter->reader->header,
+				iter->next_term + offset,
+				&dict_entry);
+		sampled_doc_freq += dict_entry.doc_freq;
 	}
+	average_doc_freq = (sampled_doc_freq + sample_count - 1) / sample_count;
+	return Min(
+			(uint64)iter->reader->header->num_docs,
+			average_doc_freq * term_count);
+}
 
-	first = left;
-	end	  = first;
-	while (end < reader->field_term_start[field_id + 1])
+bool
+tp_segment_prefix_iterator_next(
+		TpSegmentPrefixIterator *iter, TpSegmentPosting **posting)
+{
+	for (;;)
 	{
-		char *lexeme =
-				tp_segment_read_term_key_at_index(reader, end, NULL, NULL);
-		int cmp = strncmp(lexeme, prefix_string, prefix_length);
-
-		pfree(lexeme);
-		if (cmp != 0)
-			break;
-		end++;
+		CHECK_FOR_INTERRUPTS();
+		if (iter->active)
+		{
+			if (tp_segment_posting_iterator_next(&iter->posting, posting))
+				return true;
+			tp_segment_prefix_iterator_free(iter);
+		}
+		if (iter->next_term == iter->end_term)
+			return false;
+		tp_segment_posting_iterator_init_at(
+				&iter->posting, iter->reader, NULL, iter->next_term++, true);
+		iter->active = true;
 	}
-	pfree(prefix_string);
+}
+
+void
+tp_segment_prefix_iterator_free(TpSegmentPrefixIterator *iter)
+{
+	if (iter->active)
+	{
+		tp_segment_posting_iterator_free(&iter->posting);
+		iter->active = false;
+	}
+}
+
+/*
+ * Small expansions return one iterator per term for ordered merging. Broad
+ * expansions build a document bitmap, bounding simultaneous pins.
+ */
+void
+tp_segment_prefix_candidates_init(
+		TpSegmentReader			  *reader,
+		TpFieldId				   field_id,
+		const char				  *prefix,
+		int						   prefix_length,
+		uint32					   max_iterators,
+		TpSegmentPrefixCandidates *candidates)
+{
+	TpSegmentPrefixIterator range;
+	TpSegmentHeader		   *header;
+	uint32					first;
+	uint32					end;
+	uint32					postings_since_interrupt = 0;
+
+	memset(candidates, 0, sizeof(*candidates));
+	tp_segment_prefix_iterator_init(
+			&range, reader, field_id, prefix, prefix_length);
+	first = range.next_term;
+	end	  = range.end_term;
+	if (first == end)
+		return;
+	header = reader->header;
 
 	if (end - first <= max_iterators)
 	{
 		candidates->iterator_count = end - first;
-		if (candidates->iterator_count == 0)
-			return;
 
 		candidates->iterators = palloc_array(
 				TpSegmentPostingIterator, candidates->iterator_count);

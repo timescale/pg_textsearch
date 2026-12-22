@@ -325,6 +325,16 @@ typedef struct TpSegmentPrefixCandidates
 	uint64					  estimate;
 } TpSegmentPrefixCandidates;
 
+/* Unordered prefix traversal retaining only one term's posting iterator. */
+typedef struct TpSegmentPrefixIterator
+{
+	TpSegmentReader			*reader;
+	uint32					 next_term;
+	uint32					 end_term;
+	bool					 active;
+	TpSegmentPostingIterator posting;
+} TpSegmentPrefixIterator;
+
 /* Segment posting iterator functions */
 extern bool tp_segment_posting_iterator_init(
 		TpSegmentPostingIterator *iter,
@@ -342,6 +352,16 @@ extern void tp_segment_prefix_candidates_init(
 		int						   prefix_length,
 		uint32					   max_iterators,
 		TpSegmentPrefixCandidates *candidates);
+extern void tp_segment_prefix_iterator_init(
+		TpSegmentPrefixIterator *iter,
+		TpSegmentReader			*reader,
+		TpFieldId				 field_id,
+		const char				*prefix,
+		int						 prefix_length);
+extern uint64 tp_segment_prefix_estimate(const TpSegmentPrefixIterator *iter);
+extern bool	  tp_segment_prefix_iterator_next(
+		  TpSegmentPrefixIterator *iter, TpSegmentPosting **posting);
+extern void tp_segment_prefix_iterator_free(TpSegmentPrefixIterator *iter);
 extern bool
 tp_segment_posting_iterator_load_block(TpSegmentPostingIterator *iter);
 extern bool tp_segment_posting_iterator_next(
