@@ -79,7 +79,8 @@ class ComparisonTest(unittest.TestCase):
         scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
                 "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
                 "Actual Rows": 10}
-        plan = [{"Plan": {"Node Type": "Limit", "Plans": [scan]},
+        plan = [{"Plan": {"Node Type": "Limit", "Plans": [scan],
+                          "Actual Rows": 10},
                  "Execution Time": 0.123}]
         self.assertEqual(execution_ms(plan, 10), 0.123)
         for change in ({"Index Name": "other"}, {"Actual Loops": 0},
@@ -88,6 +89,9 @@ class ComparisonTest(unittest.TestCase):
             plan[0]["Plan"]["Plans"] = [{**scan, **change}]
             with self.assertRaises(ValueError):
                 execution_ms(plan, 10)
+        plan[0]["Plan"].update({"Plans": [scan], "Actual Rows": 1})
+        with self.assertRaises(ValueError):
+            execution_ms(plan, 10)
 
     def test_unfixed_extension_guc_changes_are_provenance_not_incompatibility(self):
         base, head = arm(), arm()

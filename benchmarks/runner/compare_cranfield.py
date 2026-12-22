@@ -281,8 +281,9 @@ def run_arm(name, sha, work, results, corpus, workload_files):
             raw.update(sha=sha, binary_sha256=binary_hash,
                        elapsed_seconds=time.monotonic() - started)
             raw["compatibility"].update(
-                **corpus, hashes={f.name: mf.digest(f)
-                                  for f in [Path(__file__), *workload_files]})
+                **corpus, hashes={
+                    f.name: hashlib.sha256(f.read_bytes()).hexdigest()
+                    for f in [Path(__file__), *workload_files]})
             write_json(output / "result.json", raw)
             return raw
         large = dataset != "cranfield"

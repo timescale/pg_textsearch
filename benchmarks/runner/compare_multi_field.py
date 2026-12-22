@@ -1,6 +1,7 @@
 """Fixed MS MARCO v2 title/body protocol for the revision comparison."""
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -9,10 +10,6 @@ from types import SimpleNamespace
 
 BENCH = Path(__file__).resolve().parents[1]
 SOURCE = BENCH / "datasets" / "msmarco-v2"
-sys.path.insert(0, str(SOURCE))
-from multi_field import digest, prepare as convert, workload
-
-
 DATA = SOURCE / "data"
 GOLD = BENCH / "sql" / "multi_field_gold.sql"
 FILES = [Path(__file__), SOURCE / "multi_field.py", GOLD,
@@ -20,6 +17,9 @@ FILES = [Path(__file__), SOURCE / "multi_field.py", GOLD,
          BENCH.parent / "test" / "sql" / "validation.sql"]
 URL = "https://msmarco-gkbqakfehxgtezgg.b01.azurefd.net/msmarcoranking"
 PREFIX_SHA = "52577957d79b8981fb1a20de6c7f0a8ce495d91a8bf9f3e618d8a733a0928bde"
+# Sorted (dev1 ID, PG17 Index Scan Order By) pairs bind the measured
+# expressions to both field names, query strings and weights.
+ORDERS_SHA = "e5f574f1e82ceac0bd20fe25c2e40d8fd9883f847cafab3014d29827ad5e2634"
 CORPUS = {
     "dataset": "multi-field", "requested_size": "10K", "documents": 10000,
     "queries": 100, "excluded_nul_ordinals": [3543], "corpus_bytes": 70797784,
@@ -35,11 +35,20 @@ DESCRIPTION = (
     "MS MARCO v2 documents, title 2 / body 1 (not passages). First 10,001 "
     "records excluding ordinal 3543 (NUL): 10,000 documents, first 100 dev1 "
     "queries. One warmup per query, then three EXPLAIN ANALYZE index scans. "
-    "Median "
-    "of the three repetition means, excluding planning. Both arms passed "
+    "Median of the three repetition means, excluding planning. Both arms passed "
     "the fixed SQL gold set and matched ordered top-10 IDs and scores on "
     "warmup; no independent oracle or relevance judgments for dev1."
 )
+
+
+def runner():
+    # The trusted publisher only needs the data validator, not the workload.
+    sys.path.insert(0, str(SOURCE))
+    try:
+        import multi_field
+        return multi_field
+    finally:
+        sys.path.pop(0)
 
 
 def prepare(output, command):
@@ -53,9 +62,10 @@ def prepare(output, command):
             output / "download.log")
     command(curl + ["--max-filesize", "1000000", "-o", str(queries),
                     f"{URL}/{queries.name}"], output / "download.log")
-    if digest(prefix) != PREFIX_SHA:
+    mf = runner()
+    if mf.digest(prefix) != PREFIX_SHA:
         raise ValueError("Unexpected MS MARCO v2 40 MiB archive prefix")
-    convert(SimpleNamespace(
+    mf.prepare(SimpleNamespace(
         corpus=prefix, queries=queries, output=DATA / "csv", label=URL,
         limit=CORPUS["documents"], query_limit=CORPUS["queries"]),
         exclude_nul_at=3543)
@@ -76,6 +86,8 @@ def execution_ms(plan, rows):
     root = plan[0]["Plan"]
     scans = root.get("Plans", [])
     if (root["Node Type"] != "Limit" or len(scans) != 1
+            or type(root.get("Actual Rows")) is not int
+            or root["Actual Rows"] != rows
             or scans[0].get("Node Type") != "Index Scan"
             or scans[0].get("Index Name") != "documents_bm25"
             or type(scans[0].get("Actual Loops")) is not int
@@ -103,12 +115,13 @@ def run(psql, env, output, sha, command):
                          "(bm25_query and bm25_field required)")
     gold = command(psql + ["-f", str(GOLD)], log, env=env, capture=True)
     data = DATA / "csv"
-    if (digest(data / "documents.csv") != CORPUS["corpus_sha256"]
-            or digest(data / "queries.csv") != CORPUS["queries_sha256"]):
+    mf = runner()
+    if (mf.digest(data / "documents.csv") != CORPUS["corpus_sha256"]
+            or mf.digest(data / "queries.csv") != CORPUS["queries_sha256"]):
         raise ValueError("Unexpected MS MARCO v2 document or query hash")
     script = output / "run.sql"
-    script.write_text(workload(SimpleNamespace(data=data, output=output,
-                                               **PROTOCOL)))
+    script.write_text(mf.workload(SimpleNamespace(
+        data=data, output=output, **PROTOCOL)))
     command(psql + ["-f", str(script)], log, env=env)
 
     def rows(name):
@@ -159,9 +172,17 @@ def validate(base, head):
                 or any(len(v) != PROTOCOL["repetitions"]
                        for v in samples.values())):
             raise ValueError("Missing SQL gold check or timed plans")
-        values.append([
-            sum(execution_ms(v[i], len(hits[q]))
-                for q, v in samples.items()) / len(hits)
-            for i in range(PROTOCOL["repetitions"])
-        ])
+        means = []
+        for i in range(PROTOCOL["repetitions"]):
+            orders = []
+            total = 0
+            for q, plans in samples.items():
+                plan = plans[i]
+                total += execution_ms(plan, len(hits[q]))
+                orders.append((q, plan[0]["Plan"]["Plans"][0]["Order By"]))
+            payload = json.dumps(sorted(orders)).encode()
+            if hashlib.sha256(payload).hexdigest() != ORDERS_SHA:
+                raise ValueError("Unexpected dev1 IDs or weighted expressions")
+            means.append(total / len(hits))
+        values.append(means)
     return values

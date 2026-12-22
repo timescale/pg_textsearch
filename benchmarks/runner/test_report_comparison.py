@@ -18,6 +18,9 @@ from test_benchmarks import arm
 
 
 BASE, HEAD, HARNESS = "a" * 40, "b" * 40, "c" * 40
+ORDER = "title <@> bm25_query(...)"
+TEST_ORDERS = hashlib.sha256(json.dumps(sorted(
+    (str(i), ORDER) for i in range(100))).encode()).hexdigest()
 
 
 def source_run():
@@ -69,10 +72,11 @@ def documents(dataset="cranfield", size="10K"):
             result["rankings"] = {
                 str(i): [{"docid": "abc", "score": -1}] for i in range(100)}
             scan = {"Node Type": "Index Scan", "Index Name": "documents_bm25",
-                    "Actual Loops": 1, "Order By": "title <@> bm25_query(...)",
+                    "Actual Loops": 1, "Order By": ORDER,
                     "Actual Rows": 1}
             result["samples"] = {q: [
-                [{"Plan": {"Node Type": "Limit", "Plans": [scan]},
+                [{"Plan": {"Node Type": "Limit", "Plans": [scan],
+                           "Actual Rows": 1},
                   "Execution Time": ms}] for ms in (1, 3, 2)]
                 for q in result["rankings"]}
     from compare_cranfield import compare
@@ -111,6 +115,7 @@ class ArchiveTest(unittest.TestCase):
                 self.assertEqual(row["queries"], 225 if dataset == "cranfield"
                                  else 800)
 
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
     def test_multi_field_rechecks_plans_gold_inputs_hits_and_trial_means(self):
         files = documents("multi-field")
         self.assertEqual(self.check(files, "multi-field")["report"]
@@ -126,6 +131,8 @@ class ArchiveTest(unittest.TestCase):
             lambda f: f["base/result.json"]["samples"]["0"].pop(),
             lambda f: f["base/result.json"]["samples"]["0"][0][0]["Plan"]
                 ["Plans"][0].update(**{"Actual Loops": 0}),
+            lambda f: f["head/result.json"]["samples"]["0"][0][0]["Plan"]
+                ["Plans"][0].update({"Order By": "bm25_query(title_only)"}),
             lambda f: f["head/result.json"]["samples"]["0"][0][0].update(
                 **{"Execution Time": -1}),
         ):
@@ -306,6 +313,7 @@ class PublicationTest(unittest.TestCase):
     def publish(self, api):
         return publish(api, 100, api.workflow, event=api.event())
 
+    @patch.object(mf, "ORDERS_SHA", TEST_ORDERS)
     def test_multi_field_uses_only_the_document_protocol(self):
         body = self.publish(FakeGitHub("multi-field"))
         self.assertIn("MS MARCO v2", body)
