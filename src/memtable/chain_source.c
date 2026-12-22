@@ -624,8 +624,11 @@ chain_foreach_document(
 	hash_seq_init(&sequence, src->doclen_ht);
 	while ((entry = hash_seq_search(&sequence)) != NULL)
 	{
-		if (entry->key.field_id == 0)
-			callback(&entry->key.ctid, arg);
+		if (entry->key.field_id == 0 && !callback(&entry->key.ctid, arg))
+		{
+			hash_seq_term(&sequence);
+			break;
+		}
 	}
 }
 
