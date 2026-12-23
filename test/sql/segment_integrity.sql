@@ -559,5 +559,48 @@ DROP TABLE legacy_order_before;
 DROP TABLE legacy_score_docs CASCADE;
 
 -- Cleanup
+-- Dictionary encoding must not consume the session's temporary-file quota.
+SET max_parallel_maintenance_workers = 0;
+SET temp_file_limit = '64kB';
+CREATE TABLE quota_docs (id integer, content text);
+INSERT INTO quota_docs
+SELECT i, 'needle lexeme' ||
+       translate(md5(i::text), '0123456789', 'ghijklmnop')
+FROM generate_series(1, 8000) i;
+CREATE INDEX quota_idx ON quota_docs USING bm25(content)
+    WITH (text_config = 'simple', compaction = 'manual');
+DROP INDEX quota_idx;
+TRUNCATE quota_docs;
+CREATE INDEX quota_idx ON quota_docs USING bm25(content)
+    WITH (text_config = 'simple', compaction = 'manual');
+INSERT INTO quota_docs
+SELECT i, 'needle lexeme' ||
+       translate(md5(i::text), '0123456789', 'ghijklmnop')
+FROM generate_series(1, 8000) i;
+DO $$
+DECLARE
+    before_spill text := bm25_summarize_index('quota_idx');
+    after_merge text;
+BEGIN
+    IF regexp_count(before_spill, 'L[0-7] Segment [0-9]+:') <> 1
+       OR before_spill !~ 'docs_persisted: [1-9][0-9]*' THEN
+        RAISE EXCEPTION 'quota fixture did not auto-spill: %', before_spill;
+    END IF;
+    PERFORM bm25_spill_index('quota_idx');
+    IF regexp_count(bm25_summarize_index('quota_idx'),
+                    'L[0-7] Segment [0-9]+:') <> 2 THEN
+        RAISE EXCEPTION 'quota fixture needs two merge sources';
+    END IF;
+    PERFORM bm25_force_merge('quota_idx');
+    after_merge := bm25_summarize_index('quota_idx');
+    IF regexp_count(after_merge, 'L[0-7] Segment [0-9]+:') <> 1
+       OR after_merge !~ 'docs=8000' THEN
+        RAISE EXCEPTION 'quota fixture did not merge: %', after_merge;
+    END IF;
+END
+$$;
+DROP TABLE quota_docs;
+RESET temp_file_limit;
+RESET max_parallel_maintenance_workers;
 DROP TABLE integrity_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

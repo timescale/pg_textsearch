@@ -133,10 +133,13 @@ The dump's full cursor walk separates index, compressed text suffix,
 field-prefix and varint bytes. Physical segment page overhead is reported
 separately, not attributed to compressed text.
 
-All writers share one encoder, spooling encoded blocks to a temporary
-`BufFile` and emitting the resident block index followed by block data.
-The leader spools keys with source references rather than retaining the
-merged vocabulary. Compaction estimates count decoded lexeme bytes even
+All writers share one encoder and emit the block index before block data.
+Serial builds, spills and ordinary merges replay their resident terms:
+the first pass builds the index, and the second writes encoded blocks
+directly without a dictionary temporary file. Merges retain each term's
+final df after filtering dead postings. Parallel builds use temporary
+streams; the leader spools keys with source references rather than retaining
+the merged vocabulary. Compaction estimates count decoded lexeme bytes even
 for V3-V5 sources and bound output dictionary data by
 `sum(2 + lexeme_length + 15) + ceil(terms / 64) * 16`, with checked arithmetic
 and physical-page rounding.

@@ -1255,7 +1255,7 @@ write_merged_segment_to_sink(
 	/* Write placeholder header */
 	merge_sink_write(sink, &header, sizeof(TpSegmentHeader));
 
-	encoder				   = tp_dict_encoder_create(num_terms);
+	encoder				   = tp_dict_encoder_create_replay(num_terms);
 	header.postings_offset = sink->current_offset;
 
 	skip_entries_capacity = 1024;
@@ -1308,6 +1308,7 @@ write_merged_segment_to_sink(
 
 		if (terms[i].num_segment_refs == 0)
 		{
+			terms[i].posting_count = 0;
 			tp_dict_encoder_add(encoder, &key, 0, 0);
 			continue;
 		}
@@ -1407,6 +1408,7 @@ write_merged_segment_to_sink(
 		if (block_count > 0)
 			FLUSH_BLOCK(block_buf, block_count, num_blocks);
 
+		terms[i].posting_count = doc_count;
 		tp_dict_encoder_add(encoder, &key, doc_count, num_blocks);
 
 		free_term_posting_sources(psources, num_psources);
@@ -1435,6 +1437,19 @@ write_merged_segment_to_sink(
 	header.dictionary_offset = sink->current_offset;
 	header.strings_offset	 = header.dictionary_offset +
 							tp_dict_index_size(num_terms);
+	tp_dict_encoder_replay(encoder, merge_sink_dict_write, sink);
+	for (i = 0; i < num_terms; i++)
+	{
+		TpTermKey key = tp_term_key_make(
+				terms[i].field_id, terms[i].term, terms[i].term_len);
+
+		tp_dict_encoder_add(
+				encoder,
+				&key,
+				terms[i].posting_count,
+				(uint32)tp_posting_block_count(terms[i].posting_count));
+		CHECK_FOR_INTERRUPTS();
+	}
 	tp_dict_encoder_finish(encoder, merge_sink_dict_write, sink);
 	header.entries_offset = sink->current_offset;
 

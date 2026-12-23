@@ -11,6 +11,7 @@
 #include <access/generic_xlog.h>
 #include <common/hashfn.h>
 #include <inttypes.h>
+#include <miscadmin.h>
 #include <storage/buffile.h>
 #include <storage/bufmgr.h>
 #include <storage/shmem.h>
@@ -515,7 +516,7 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	/* Write placeholder header */
 	tp_segment_writer_write(&writer, &header, sizeof(TpSegmentHeader));
 
-	encoder				   = tp_dict_encoder_create(num_terms);
+	encoder				   = tp_dict_encoder_create_replay(num_terms);
 	header.postings_offset = writer.current_offset;
 
 	skip_entries_capacity = 1024;
@@ -639,6 +640,16 @@ tp_write_segment_from_build_ctx(TpBuildContext *ctx, Relation index)
 	header.dictionary_offset = writer.current_offset;
 	header.strings_offset	 = header.dictionary_offset +
 							tp_dict_index_size(num_terms);
+	tp_dict_encoder_replay(encoder, build_dict_write, &writer);
+	for (i = 0; i < num_terms; i++)
+	{
+		tp_dict_encoder_add(
+				encoder,
+				&terms[i].key,
+				terms[i].doc_freq,
+				(uint32)tp_posting_block_count(terms[i].doc_freq));
+		CHECK_FOR_INTERRUPTS();
+	}
 	tp_dict_encoder_finish(encoder, build_dict_write, &writer);
 	header.entries_offset = writer.current_offset;
 
@@ -836,7 +847,7 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	BufFileWrite(file, &header, sizeof(TpSegmentHeader));
 	current_offset += sizeof(TpSegmentHeader);
 
-	encoder				   = tp_dict_encoder_create(num_terms);
+	encoder				   = tp_dict_encoder_create_replay(num_terms);
 	header.postings_offset = current_offset;
 
 	skip_entries_capacity = 1024;
@@ -952,6 +963,16 @@ tp_write_segment_to_buffile(TpBuildContext *ctx, BufFile *file)
 	header.dictionary_offset = current_offset;
 	header.strings_offset	 = header.dictionary_offset +
 							tp_dict_index_size(num_terms);
+	tp_dict_encoder_replay(encoder, build_dict_write_file, file);
+	for (i = 0; i < num_terms; i++)
+	{
+		tp_dict_encoder_add(
+				encoder,
+				&terms[i].key,
+				terms[i].doc_freq,
+				(uint32)tp_posting_block_count(terms[i].doc_freq));
+		CHECK_FOR_INTERRUPTS();
+	}
 	current_offset +=
 			tp_dict_encoder_finish(encoder, build_dict_write_file, file);
 	header.entries_offset = current_offset;

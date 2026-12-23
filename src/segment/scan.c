@@ -157,9 +157,144 @@ prefix_add_postings(
 	}
 }
 
+static uint32
+tp_segment_prefix_bound(
+		TpSegmentReader *reader,
+		uint32			 left,
+		uint32			 right,
+		const char		*prefix,
+		int				 prefix_length,
+		TpFieldId		 field_id)
+{
+	while (left < right)
+	{
+		uint32	  mid = left + (right - left) / 2;
+		TpTermKey key;
+		char	 *lexeme = tp_dict_key_at(reader, mid, &key);
+		int		  cmp	 = pg_cmp_u16(key.field_id, field_id);
+
+		if (cmp == 0)
+			cmp = strncmp(lexeme, prefix, prefix_length);
+		pfree(lexeme);
+		if (cmp <= 0)
+			left = mid + 1;
+		else
+			right = mid;
+	}
+	return left;
+}
+
+void
+tp_segment_prefix_iterator_init(
+		TpSegmentPrefixIterator *iter,
+		TpSegmentReader			*reader,
+		TpFieldId				 field_id,
+		const char				*prefix,
+		int						 prefix_length)
+{
+	memset(iter, 0, sizeof(*iter));
+	if (!reader || !reader->header || prefix_length <= 0)
+		return;
+	tp_segment_check_field_id(reader->header, field_id);
+	iter->reader = reader;
+	iter->next_term =
+			tp_dict_lower_bound(reader, field_id, prefix, prefix_length);
+	iter->end_term = tp_segment_prefix_bound(
+			reader,
+			iter->next_term,
+			reader->header->num_terms,
+			prefix,
+			prefix_length,
+			field_id);
+}
+
+uint64
+tp_segment_prefix_estimate(const TpSegmentPrefixIterator *iter)
+{
+	uint64 sampled_doc_freq = 0;
+	uint32 term_count		= iter->end_term - iter->next_term;
+	uint32 sample_count		= Min(term_count, 16);
+	uint64 average_doc_freq;
+
+	if (term_count == 0)
+		return 0;
+
+	/* Keep broad-prefix estimates bounded by sampling lexemes. */
+	for (uint32 i = 0; i < sample_count; i++)
+	{
+		TpDictEntry dict_entry;
+		uint32		offset = sample_count == 1 ? term_count / 2
+											   : (uint64)i * (term_count - 1) /
+													 (sample_count - 1);
+
+		tp_dict_entry_at(iter->reader, iter->next_term + offset, &dict_entry);
+		sampled_doc_freq += dict_entry.doc_freq;
+	}
+	average_doc_freq = (sampled_doc_freq + sample_count - 1) / sample_count;
+	return Min(
+			(uint64)iter->reader->header->num_docs,
+			average_doc_freq * term_count);
+}
+
+bool
+tp_segment_prefix_iterator_next(
+		TpSegmentPrefixIterator *iter, TpSegmentPosting **posting)
+{
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (iter->active)
+		{
+			if (tp_segment_posting_iterator_next(&iter->posting, posting))
+				return true;
+			tp_segment_posting_iterator_free(&iter->posting);
+			iter->active = false;
+		}
+		if (iter->next_term == iter->end_term)
+		{
+			tp_segment_prefix_iterator_free(iter);
+			return false;
+		}
+		{
+			TpDictEntry entry;
+			TpTermKey	key;
+
+			if (iter->cursor == NULL)
+				iter->cursor =
+						tp_dict_cursor_open(iter->reader, iter->next_term);
+			if (!tp_dict_cursor_next(iter->cursor, &key, &entry))
+				tp_segment_error_corrupted("prefix dictionary ended early");
+			pfree((char *)key.lexeme);
+			tp_segment_posting_iterator_init_entry(
+					&iter->posting,
+					iter->reader,
+					NULL,
+					iter->next_term++,
+					&entry,
+					true);
+		}
+		iter->active = true;
+	}
+}
+
+void
+tp_segment_prefix_iterator_free(TpSegmentPrefixIterator *iter)
+{
+	if (iter->active)
+	{
+		tp_segment_posting_iterator_free(&iter->posting);
+		iter->active = false;
+	}
+	if (iter->cursor != NULL)
+	{
+		tp_dict_cursor_close(iter->cursor);
+		iter->cursor = NULL;
+	}
+}
+
 /*
- * Small prefixes retain at most max_iterators. Broader prefixes turn the
- * retained entries into a bitmap and continue the same dictionary cursor.
+ * Small expansions return one iterator per term for ordered merging. Broad
+ * expansions build a document bitmap, bounding simultaneous pins.
  */
 void
 tp_segment_prefix_candidates_init(

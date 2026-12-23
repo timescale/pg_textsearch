@@ -3619,7 +3619,7 @@ tp_write_segment(
 		}
 	}
 	else
-		encoder = tp_dict_encoder_create(num_terms);
+		encoder = tp_dict_encoder_create_replay(num_terms);
 
 	/* Postings start here - streaming format writes postings first */
 	header.postings_offset = writer.current_offset;
@@ -3822,6 +3822,16 @@ tp_write_segment(
 		header.dictionary_offset = writer.current_offset;
 		header.strings_offset	 = header.dictionary_offset +
 								tp_dict_index_size(num_terms);
+		tp_dict_encoder_replay(encoder, segment_dict_write, &writer);
+		for (i = 0; i < num_terms; i++)
+		{
+			tp_dict_encoder_add(
+					encoder,
+					&terms[i].key,
+					terms[i].doc_freq,
+					(uint32)tp_posting_block_count(terms[i].doc_freq));
+			CHECK_FOR_INTERRUPTS();
+		}
 		tp_dict_encoder_finish(encoder, segment_dict_write, &writer);
 		header.entries_offset = writer.current_offset;
 	}

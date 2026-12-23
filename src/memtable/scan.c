@@ -49,18 +49,6 @@ tp_memtable_search(
 	if (!so)
 		return false;
 
-	if (scan->numberOfKeys > 0)
-	{
-		if (so->boolean_query == NULL || so->boolean_query->size == 0)
-			return false;
-
-		MemoryContextReset(so->boolean_context);
-		oldcontext = MemoryContextSwitchTo(so->boolean_context);
-		filter	   = tp_ranked_boolean_filter_create(
-				so->boolean_query, &so->boolean_recheck);
-		MemoryContextSwitchTo(oldcontext);
-	}
-
 	/* Use limit from scan state, fallback to GUC parameter */
 	if (so->limit > 0)
 		max_results = so->limit;
@@ -93,6 +81,18 @@ tp_memtable_search(
 
 		query_terms[i]		 = term_str;
 		query_frequencies[i] = (int32)v.frequency;
+	}
+
+	if (scan->numberOfKeys > 0)
+	{
+		MemoryContextReset(so->boolean_context);
+		oldcontext = MemoryContextSwitchTo(so->boolean_context);
+		filter	   = tp_ranked_boolean_filter_create(
+				so->boolean_query,
+				(const char *const *)query_terms,
+				entry_count,
+				&so->boolean_recheck);
+		MemoryContextSwitchTo(oldcontext);
 	}
 
 	/* Allocate result arrays in scan context */

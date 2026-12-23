@@ -66,6 +66,11 @@ struct TpDictEncoder
 	uint64				   skip_count;
 	uint32				   key_length;
 	uint8				  *key;
+	TpDictWrite			   write;
+	void				  *write_arg;
+	uint64				   expected_size;
+	uint64				   expected_skips;
+	bool				   replaying;
 };
 
 static int
@@ -473,7 +478,7 @@ dict_find(
 }
 
 TpDictEncoder *
-tp_dict_encoder_create(uint32 num_terms)
+tp_dict_encoder_create_replay(uint32 num_terms)
 {
 	uint64		   size = tp_dict_index_size(num_terms);
 	TpDictEncoder *encoder;
@@ -487,8 +492,35 @@ tp_dict_encoder_create(uint32 num_terms)
 	encoder->context   = CurrentMemoryContext;
 	encoder->index	   = palloc0(Max((Size)size, (Size)1));
 	encoder->num_terms = num_terms;
-	encoder->spool	   = BufFileCreateTemp(false);
 	return encoder;
+}
+
+TpDictEncoder *
+tp_dict_encoder_create(uint32 num_terms)
+{
+	TpDictEncoder *encoder = tp_dict_encoder_create_replay(num_terms);
+
+	encoder->spool = BufFileCreateTemp(false);
+	return encoder;
+}
+
+void
+tp_dict_encoder_replay(TpDictEncoder *encoder, TpDictWrite write, void *arg)
+{
+	if (encoder->spool != NULL || encoder->replaying ||
+		encoder->count != encoder->num_terms)
+		elog(ERROR, "invalid dictionary encoder replay");
+	write(arg, encoder->index, (Size)tp_dict_index_size(encoder->num_terms));
+	encoder->expected_size	= encoder->data_size;
+	encoder->expected_skips = encoder->skip_count;
+	encoder->data_size = encoder->skip_count = 0;
+	encoder->count = encoder->key_length = 0;
+	if (encoder->key != NULL)
+		pfree(encoder->key);
+	encoder->key	   = NULL;
+	encoder->write	   = write;
+	encoder->write_arg = arg;
+	encoder->replaying = true;
 }
 
 void
@@ -539,14 +571,26 @@ tp_dict_encoder_add(
 				 errhint("Build smaller segments.")));
 	if (encoder->count % TP_DICT_BLOCK_TERMS == 0)
 	{
-		TpDictBlockIndexEntry *entry =
+		TpDictBlockIndexEntry *stored =
 				&encoder->index[encoder->count / TP_DICT_BLOCK_TERMS];
+		TpDictBlockIndexEntry  value;
+		TpDictBlockIndexEntry *entry = &value;
 
 		entry->data_offset		= (uint32)encoder->data_size;
 		entry->first_skip_index = (uint32)encoder->skip_count;
 		dict_abbreviate(entry->abbreviation, term);
+		if (encoder->replaying)
+		{
+			if (memcmp(stored, entry, sizeof(*entry)) != 0)
+				elog(ERROR, "dictionary encoder replay index mismatch");
+		}
+		else
+			*stored = *entry;
 	}
-	BufFileWrite(encoder->spool, encoded, bytes);
+	if (encoder->spool != NULL)
+		BufFileWrite(encoder->spool, encoded, bytes);
+	else if (encoder->replaying)
+		encoder->write(encoder->write_arg, encoded, bytes);
 	pfree(encoded);
 	encoder->data_size += bytes;
 	encoder->skip_count += skips;
@@ -567,20 +611,30 @@ tp_dict_encoder_finish(TpDictEncoder *encoder, TpDictWrite write, void *arg)
 
 	if (encoder->count != encoder->num_terms)
 		elog(ERROR, "dictionary encoder term count mismatch");
-	if (index_size > 0)
-		write(arg, encoder->index, (Size)index_size);
-	if (BufFileSeek(encoder->spool, 0, 0, SEEK_SET) != 0)
-		elog(ERROR, "could not rewind dictionary spool");
-	while (remaining > 0)
+	if (encoder->spool == NULL)
 	{
-		Size amount = (Size)Min(remaining, (uint64)sizeof(bytes));
-
-		if (BufFileRead(encoder->spool, bytes, amount) != amount)
-			elog(ERROR, "could not read dictionary spool");
-		write(arg, bytes, amount);
-		remaining -= amount;
+		if (!encoder->replaying ||
+			encoder->data_size != encoder->expected_size ||
+			encoder->skip_count != encoder->expected_skips)
+			elog(ERROR, "dictionary encoder replay totals mismatch");
 	}
-	BufFileClose(encoder->spool);
+	else
+	{
+		if (index_size > 0)
+			write(arg, encoder->index, (Size)index_size);
+		if (BufFileSeek(encoder->spool, 0, 0, SEEK_SET) != 0)
+			elog(ERROR, "could not rewind dictionary spool");
+		while (remaining > 0)
+		{
+			Size amount = (Size)Min(remaining, (uint64)sizeof(bytes));
+
+			if (BufFileRead(encoder->spool, bytes, amount) != amount)
+				elog(ERROR, "could not read dictionary spool");
+			write(arg, bytes, amount);
+			remaining -= amount;
+		}
+		BufFileClose(encoder->spool);
+	}
 	pfree(encoder->index);
 	if (encoder->key != NULL)
 		pfree(encoder->key);

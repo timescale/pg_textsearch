@@ -40,6 +40,7 @@ typedef struct TpScanOpaqueData
 	MemoryContext boolean_context;
 	bool		  is_boolean_scan;
 	bool		  boolean_recheck;
+	bool		  orderby_is_null;
 	TpFieldId	  boolean_field_id; /* index key ordinal the @@ key binds */
 	BufFile		 *boolean_results;
 	Oid			  index_oid; /* Index OID */
@@ -100,7 +101,7 @@ struct TpBuildContext;
  */
 
 /* Scan-local score for ORDER BY optimization */
-float8 tp_get_scan_score(FunctionCallInfo fcinfo);
+bool tp_get_scan_score(FunctionCallInfo fcinfo, float8 *score);
 
 /*
  * Access method handler

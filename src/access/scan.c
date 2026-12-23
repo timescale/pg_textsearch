@@ -78,8 +78,8 @@ tp_find_score_scan(PlanState *state, void *arg)
 	return planstate_tree_walker(state, tp_find_score_scan, lookup);
 }
 
-float8
-tp_get_scan_score(FunctionCallInfo fcinfo)
+bool
+tp_get_scan_score(FunctionCallInfo fcinfo, float8 *score)
 {
 	IndexScanState *state = fcinfo->flinfo->fn_extra;
 	IndexScanDesc	scan;
@@ -95,10 +95,12 @@ tp_get_scan_score(FunctionCallInfo fcinfo)
 	}
 
 	scan = state->iss_ScanDesc;
-	if (scan == NULL || scan->numberOfOrderBys != 1 ||
-		scan->xs_orderbynulls[0])
+	if (scan == NULL || scan->numberOfOrderBys != 1)
 		elog(ERROR, "BM25 score source has no ordered tuple");
-	return DatumGetFloat8(scan->xs_orderbyvals[0]);
+	if (scan->xs_orderbynulls[0])
+		return false;
+	*score = DatumGetFloat8(scan->xs_orderbyvals[0]);
+	return true;
 }
 
 /*
@@ -416,7 +418,8 @@ tp_rescan_process_orderby(
 			/*
 			 * Reject a NULL query before dereferencing the scan-key argument.
 			 */
-			if (orderby->sk_flags & SK_ISNULL)
+			so->orderby_is_null = (orderby->sk_flags & SK_ISNULL) != 0;
+			if (so->orderby_is_null && scan->numberOfKeys == 0)
 			{
 				ereport(ERROR,
 						(errmsg("NULL ORDER BY clause with BM25 operator")));
@@ -428,7 +431,8 @@ tp_rescan_process_orderby(
 						RelationGetRelid(scan->indexRelation),
 						scan->indexRelation->rd_index->indkey
 								.values[orderby->sk_attno - 1],
-						orderby->sk_subtype != TEXTOID &&
+						!so->orderby_is_null &&
+								orderby->sk_subtype != TEXTOID &&
 								tpquery_is_multifield(
 										(TpQuery *)DatumGetPointer(
 												query_datum)));
@@ -437,7 +441,9 @@ tp_rescan_process_orderby(
 			 * Use sk_subtype to determine the argument type.
 			 * sk_subtype contains the right-hand operand's type OID.
 			 */
-			if (orderby->sk_subtype == TEXTOID)
+			if (so->orderby_is_null)
+				query_cstr = pstrdup("");
+			else if (orderby->sk_subtype == TEXTOID)
 			{
 				/* Plain text - use text directly */
 				text *query_text = (text *)DatumGetPointer(query_datum);
@@ -731,6 +737,10 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	so->result_count = 0;
 	so->current_pos	 = 0;
 
+	if (scan->numberOfKeys > 0 &&
+		(so->boolean_query == NULL || so->boolean_query->size == 0))
+		return false;
+
 	/* Get the index state with posting lists */
 	index_state = tp_get_local_index_state(
 			RelationGetRelid(scan->indexRelation));
@@ -981,7 +991,7 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 										 : (float8)so->result_scores[so->current_pos];
 		bm25_score				 = raw_score == 0 ? 0.0 : -fabs(raw_score);
 		scan->xs_orderbyvals[0]	 = Float8GetDatum((float8)bm25_score);
-		scan->xs_orderbynulls[0] = false;
+		scan->xs_orderbynulls[0] = so->orderby_is_null;
 
 		/*
 		 * These results have not passed heap visibility or RLS checks.

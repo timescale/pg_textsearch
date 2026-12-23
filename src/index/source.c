@@ -18,13 +18,14 @@ tp_source_get_field_stats(TpDataSource *source, TpFieldId field_id)
 	return &source->field_stats[field_id];
 }
 
-static void
+static bool
 tp_source_test_count_document(ItemPointer ctid, void *arg)
 {
 	int32 *count = (int32 *)arg;
 
 	(void)ctid;
 	(*count)++;
+	return true;
 }
 
 char *

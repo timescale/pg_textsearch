@@ -17,9 +17,7 @@
 #include <tsearch/ts_cache.h>
 #include <tsearch/ts_type.h>
 #include <tsearch/ts_utils.h>
-#include <utils/builtins.h>
 #include <utils/float.h>
-#include <utils/fmgrprotos.h>
 #include <utils/lsyscache.h>
 #include <utils/rel.h>
 #include <utils/selfuncs.h>
@@ -33,14 +31,12 @@
 #include "types/query.h"
 
 static bool
-tp_boolean_get_constant_query(IndexPath *path, TSQuery *query)
+tp_boolean_get_constant_query(IndexClause *index_clause, TSQuery *query)
 {
-	IndexClause *index_clause;
-	OpExpr		*clause;
-	Node		*query_node;
-	Const		*query_const;
+	OpExpr *clause;
+	Node   *query_node;
+	Const  *query_const;
 
-	index_clause = linitial_node(IndexClause, path->indexclauses);
 	if (index_clause->rinfo == NULL ||
 		!IsA(index_clause->rinfo->clause, OpExpr))
 		return false;
@@ -108,17 +104,10 @@ tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
 }
 
 static bool
-tp_boolean_query_requires_full_scan(TSQuery query)
+tp_boolean_query_has_inexact_operand(TSQuery query)
 {
-	QueryItem *items;
+	QueryItem *items = GETQUERY(query);
 
-	if (query->size == 0)
-		return false;
-
-	if (!tsquery_requires_match(GETQUERY(query)))
-		return true;
-
-	items = GETQUERY(query);
 	for (int i = 0; i < query->size; i++)
 	{
 		if (items[i].type == QI_VAL &&
@@ -130,77 +119,48 @@ tp_boolean_query_requires_full_scan(TSQuery query)
 }
 
 static bool
-tp_boolean_implies_ranking_term(
-		QueryItem *item, char *operands, TSVector ranking_terms)
+tp_boolean_query_requires_full_scan(TSQuery query)
+{
+	if (query->size == 0)
+		return false;
+
+	return !tsquery_requires_match(GETQUERY(query)) ||
+		   tp_boolean_query_has_inexact_operand(query);
+}
+
+/* Whether every match must contain some exact (unweighted, whole) term. */
+static bool
+tp_boolean_requires_exact_operand(QueryItem *item)
 {
 	check_stack_depth();
 
 	if (item->type == QI_VAL)
-	{
-		QueryOperand *operand = &item->qoperand;
-		WordEntry	 *entries = ARRPTR(ranking_terms);
-		int			  low	  = 0;
-		int			  high	  = ranking_terms->size;
-
-		if (operand->prefix)
-			return false;
-
-		while (low < high)
-		{
-			int		   middle	  = low + (high - low) / 2;
-			WordEntry *entry	  = &entries[middle];
-			int		   comparison = tsCompareString(
-					   STRPTR(ranking_terms) + entry->pos,
-					   entry->len,
-					   operands + operand->distance,
-					   operand->length,
-					   false);
-
-			if (comparison == 0)
-				return true;
-			if (comparison < 0)
-				low = middle + 1;
-			else
-				high = middle;
-		}
-		return false;
-	}
-
-	if (item->type != QI_OPR)
-		return false;
+		return !item->qoperand.prefix && item->qoperand.weight == 0;
 
 	switch (item->qoperator.oper)
 	{
 	case OP_AND:
 	case OP_PHRASE:
-		return tp_boolean_implies_ranking_term(
-					   item + item->qoperator.left, operands, ranking_terms) ||
-			   tp_boolean_implies_ranking_term(
-					   item + 1, operands, ranking_terms);
+		return tp_boolean_requires_exact_operand(
+					   item + item->qoperator.left) ||
+			   tp_boolean_requires_exact_operand(item + 1);
 	case OP_OR:
-		return tp_boolean_implies_ranking_term(
-					   item + item->qoperator.left, operands, ranking_terms) &&
-			   tp_boolean_implies_ranking_term(
-					   item + 1, operands, ranking_terms);
+		return tp_boolean_requires_exact_operand(
+					   item + item->qoperator.left) &&
+			   tp_boolean_requires_exact_operand(item + 1);
 	default:
 		return false;
 	}
 }
 
 static bool
-tp_boolean_ranked_path_is_complete(
-		IndexPath *path, TSQuery query, Oid text_config)
+tp_uses_row_ranking(IndexPath *path, bool *constant)
 {
 	OpExpr	*orderby;
-	Node	*query_node;
-	Const	*query_const;
-	Oid		 left_type;
-	Oid		 right_type;
-	TpQuery *ranking_query;
-	char	*ranking_text;
-	text	*ranking_text_arg;
-	TSVector ranking_terms;
-	bool	 complete;
+	Node	*right;
+	Const	*value;
+	TpQuery *query;
+	bool	 result;
 
 	if (list_length(path->indexorderbys) != 1 ||
 		!IsA(linitial(path->indexorderbys), OpExpr))
@@ -209,50 +169,33 @@ tp_boolean_ranked_path_is_complete(
 	if (list_length(orderby->args) != 2)
 		return false;
 
-	query_node	= lsecond(orderby->args);
-	query_const = tp_scan_query_constant(query_node);
-	if (!query_const)
+	right	  = lsecond(orderby->args);
+	value	  = tp_scan_query_constant(right);
+	*constant = value != NULL;
+	if (value == NULL)
+		return IsA(right, RelabelType) &&
+			   exprType((Node *)castNode(RelabelType, right)->arg) !=
+					   exprType(right);
+	if (value->constisnull || value->consttype == TEXTOID)
 		return false;
-	op_input_types(orderby->opno, &left_type, &right_type);
-	if (query_const->constisnull || query_const->consttype != right_type ||
-		right_type == TEXTOID)
-		return false;
+	query  = (TpQuery *)PG_DETOAST_DATUM(value->constvalue);
+	result = tpquery_is_multifield(query);
+	if ((Pointer)query != DatumGetPointer(value->constvalue))
+		pfree(query);
+	return result;
+}
 
-	ranking_query = (TpQuery *)PG_DETOAST_DATUM(query_const->constvalue);
-	if (tpquery_is_multifield(ranking_query))
-	{
-		QueryItem *items = GETQUERY(query);
+static bool
+tp_row_ranking_accepts_filter(TSQuery query)
+{
+	QueryItem *items = GETQUERY(query);
 
-		complete = query->size > 0 &&
-				   !tp_boolean_query_requires_full_scan(query);
-		for (int i = 0; i < query->size && complete; i++)
-		{
-			if (items[i].type == QI_OPR &&
-				items[i].qoperator.oper == OP_PHRASE)
-				complete = false;
-		}
-		if ((Pointer)ranking_query != DatumGetPointer(query_const->constvalue))
-			pfree(ranking_query);
-		return complete;
-	}
-	/* The unweighted ranked Boolean driver still evaluates field zero. */
-	if (linitial_node(IndexClause, path->indexclauses)->indexcol != 0)
+	if (query->size == 0 || tp_boolean_query_requires_full_scan(query))
 		return false;
-	ranking_text	 = get_tpquery_text(ranking_query);
-	ranking_text_arg = cstring_to_text(ranking_text);
-	ranking_terms	 = DatumGetTSVector(DirectFunctionCall2Coll(
-			   to_tsvector_byid,
-			   InvalidOid,
-			   ObjectIdGetDatum(text_config),
-			   PointerGetDatum(ranking_text_arg)));
-	complete		 = query->size == 0 ||
-			   tp_boolean_implies_ranking_term(
-					   GETQUERY(query), GETOPERAND(query), ranking_terms);
-	pfree(ranking_terms);
-	pfree(ranking_text_arg);
-	if ((Pointer)ranking_query != DatumGetPointer(query_const->constvalue))
-		pfree(ranking_query);
-	return complete;
+	for (int i = 0; i < query->size; i++)
+		if (items[i].type == QI_OPR && items[i].qoperator.oper == OP_PHRASE)
+			return false;
+	return true;
 }
 
 static bool
@@ -291,6 +234,112 @@ tp_query_has_ranked_sort(PlannerInfo *root, IndexPath *path)
 		if (tp_has_ranking_operator(expr, path->indexinfo))
 			return true;
 	}
+	return false;
+}
+
+static bool
+tp_query_has_multiple_ranked_sort_keys(PlannerInfo *root, IndexPath *path)
+{
+	ListCell *lc;
+	int		  ranked_keys = 0;
+
+	if (root == NULL || root->parse == NULL || path->indexinfo == NULL)
+		return false;
+
+	foreach (lc, root->parse->sortClause)
+	{
+		SortGroupClause *clause = lfirst_node(SortGroupClause, lc);
+		Node *expr = get_sortgroupclause_expr(clause, root->parse->targetList);
+
+		if (tp_has_ranking_operator(expr, path->indexinfo) &&
+			++ranked_keys > 1)
+			return true;
+	}
+
+	return false;
+}
+
+static bool
+tp_has_runtime_ranking_query(Node *node, void *context)
+{
+	IndexOptInfo *index = context;
+
+	if (node == NULL || IsA(node, Query))
+		return false;
+
+	if (IsA(node, OpExpr))
+	{
+		OpExpr *expr = castNode(OpExpr, node);
+
+		for (int i = 0; i < index->nkeycolumns; i++)
+		{
+			if (OidIsValid(get_op_opfamily_sortfamily(
+						expr->opno, index->opfamily[i])))
+			{
+				Node *query = list_length(expr->args) == 2
+									? lsecond(expr->args)
+									: NULL;
+
+				if (query == NULL)
+					return true;
+
+				if (!IsA(query, Const))
+					query = eval_const_expressions(NULL, query);
+				while (query != NULL && IsA(query, RelabelType))
+					query = (Node *)castNode(RelabelType, query)->arg;
+
+				return query == NULL || !IsA(query, Const);
+			}
+		}
+	}
+
+	return expression_tree_walker(node, tp_has_runtime_ranking_query, context);
+}
+
+static bool
+tp_query_has_runtime_ranked_sort(PlannerInfo *root, IndexPath *path)
+{
+	ListCell *lc;
+
+	if (root == NULL || root->parse == NULL || path->indexinfo == NULL)
+		return false;
+
+	foreach (lc, root->parse->sortClause)
+	{
+		SortGroupClause *clause = lfirst_node(SortGroupClause, lc);
+		Node *expr = get_sortgroupclause_expr(clause, root->parse->targetList);
+
+		if (tp_has_runtime_ranking_query(expr, path->indexinfo))
+			return true;
+	}
+
+	return false;
+}
+
+static bool
+tp_has_alternative_ranking_index(IndexPath *path)
+{
+	IndexOptInfo *index = path->indexinfo;
+	ListCell	 *lc;
+
+	if (index == NULL || index->rel == NULL)
+		return false;
+
+	foreach (lc, index->rel->indexlist)
+	{
+		IndexOptInfo *candidate = lfirst_node(IndexOptInfo, lc);
+
+		if (candidate == index || candidate->relam != index->relam ||
+			!candidate->amcanorderbyop ||
+			candidate->indexkeys[0] != index->indexkeys[0] ||
+			!equal(linitial_node(TargetEntry, candidate->indextlist)->expr,
+				   linitial_node(TargetEntry, index->indextlist)->expr) ||
+			(candidate->indpred != NIL && !candidate->predOK))
+			continue;
+
+		return true;
+	}
+
 	return false;
 }
 
@@ -336,14 +385,15 @@ tp_costestimate(
 	bool			has_orderby		  = path->indexorderbys != NIL;
 	bool			has_boolean		  = path->indexclauses != NIL;
 	bool			boolean_full_scan = false;
-	TSQuery			boolean_query	  = NULL;
 
-	/* A scan can rank by only one query and one Boolean key. */
 	if ((!has_orderby && !has_boolean) ||
-		list_length(path->indexorderbys) > 1 ||
-		(has_boolean && list_length(path->indexclauses) != 1) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
+		(has_orderby && list_length(path->indexorderbys) != 1) ||
+		(has_orderby && tp_query_has_multiple_ranked_sort_keys(root, path)) ||
+		(has_boolean && has_orderby &&
+		 tp_query_has_runtime_ranked_sort(root, path) &&
+		 tp_has_alternative_ranking_index(path)) ||
 		(has_orderby && tp_indexpath_requires_other_index(path)))
 	{
 		tp_disable_index_path(
@@ -358,11 +408,31 @@ tp_costestimate(
 
 	if (has_boolean)
 	{
-		if (!tp_boolean_get_constant_query(path, &boolean_query))
+		ListCell *lc;
+		int		  exact_operands   = 0;
+		bool	  runtime_key	   = false;
+		bool	  inexact		   = false;
+		bool	  exact_filter	   = false;
+		bool	  constant_ranking = false;
+		bool	  row_ranking	   = has_orderby &&
+						   tp_uses_row_ranking(path, &constant_ranking);
+		int field = linitial_node(IndexClause, path->indexclauses)->indexcol;
+
+		foreach (lc, path->indexclauses)
 		{
-			/* Ranked fallbacks must not re-enter an over-budget Boolean scan.
+			IndexClause *clause		   = lfirst_node(IndexClause, lc);
+			TSQuery		 boolean_query = NULL;
+
+			/*
+			 * The scalar driver can AND keys only within its ranking field.
+			 * Keep the row scorer's existing single, exact filter contract.
 			 */
-			if (has_orderby || tp_query_has_ranked_sort(root, path))
+			if (clause->indexcol != field ||
+				(has_orderby && !row_ranking && field != 0) ||
+				(row_ranking &&
+				 (!constant_ranking || list_length(path->indexclauses) != 1 ||
+				  !tp_boolean_get_constant_query(clause, &boolean_query) ||
+				  !tp_row_ranking_accepts_filter(boolean_query))))
 			{
 				tp_disable_index_path(
 						path,
@@ -373,11 +443,61 @@ tp_costestimate(
 						indexPages);
 				return;
 			}
-			boolean_full_scan = true;
+			if (!tp_boolean_get_constant_query(clause, &boolean_query))
+			{
+				/*
+				 * Unordered scans reject runtime keys over the operand cap.
+				 * Combined keys have no plan-time bound, and ranked queries
+				 * have an ordered path that rechecks instead.
+				 */
+				if (!has_orderby && (list_length(path->indexclauses) > 1 ||
+									 tp_query_has_ranked_sort(root, path)))
+				{
+					tp_disable_index_path(
+							path,
+							indexStartupCost,
+							indexTotalCost,
+							indexSelectivity,
+							indexCorrelation,
+							indexPages);
+					return;
+				}
+				runtime_key		  = true;
+				boolean_full_scan = true;
+			}
+			else
+			{
+				int operands = tp_boolean_query_exact_operand_count(
+						boolean_query);
+
+				/* Ranked scans cannot filter over-budget predicates either. */
+				if (operands > TP_BOOLEAN_MAX_EXACT_OPERANDS - exact_operands)
+				{
+					tp_disable_index_path(
+							path,
+							indexStartupCost,
+							indexTotalCost,
+							indexSelectivity,
+							indexCorrelation,
+							indexPages);
+					return;
+				}
+				exact_operands += operands;
+				boolean_full_scan |= tp_boolean_query_requires_full_scan(
+						boolean_query);
+				inexact |= tp_boolean_query_has_inexact_operand(boolean_query);
+				exact_filter |= boolean_query->size == 0 ||
+								tp_boolean_requires_exact_operand(
+										GETQUERY(boolean_query));
+			}
 		}
-		else if (
-				tp_boolean_query_exact_operand_count(boolean_query) >
-				TP_BOOLEAN_MAX_EXACT_OPERANDS)
+
+		/*
+		 * Ranked scans filter BMW candidates on exact terms only.  Unless
+		 * every match contains one, prefix and weighted operands leave each
+		 * candidate to the heap recheck, which rescans ever deeper.
+		 */
+		if (has_orderby && inexact && !exact_filter && !runtime_key)
 		{
 			tp_disable_index_path(
 					path,
@@ -388,9 +508,6 @@ tp_costestimate(
 					indexPages);
 			return;
 		}
-		else
-			boolean_full_scan = tp_boolean_query_requires_full_scan(
-					boolean_query);
 	}
 
 	/* Ranked scans evaluate the predicate on BMW candidates, not every doc. */
@@ -406,10 +523,7 @@ tp_costestimate(
 		{
 			metap = tp_get_metapage(index_rel);
 			if (has_boolean &&
-				(!tp_boolean_field_config_matches(path, index_rel, metap) ||
-				 (has_orderby &&
-				  !tp_boolean_ranked_path_is_complete(
-						  path, boolean_query, getTSCurrentConfig(true)))))
+				!tp_boolean_field_config_matches(path, index_rel, metap))
 			{
 				pfree(metap);
 				index_close(index_rel, AccessShareLock);

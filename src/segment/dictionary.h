@@ -74,12 +74,16 @@ typedef struct TpDictSize
 typedef void (*TpDictWrite)(void *arg, const void *bytes, Size length);
 
 extern TpDictEncoder *tp_dict_encoder_create(uint32 num_terms);
-extern void			  tp_dict_encoder_add(
-				  TpDictEncoder	  *encoder,
-				  const TpTermKey *key,
-				  uint32		   doc_freq,
-				  uint32		   emitted_skip_entries);
-/* Writes index then data, closes the spool, and frees the encoder. */
+/* Resident terms can replay directly, preserving the index-first layout. */
+extern TpDictEncoder *tp_dict_encoder_create_replay(uint32 num_terms);
+extern void
+tp_dict_encoder_replay(TpDictEncoder *encoder, TpDictWrite write, void *arg);
+extern void tp_dict_encoder_add(
+		TpDictEncoder	*encoder,
+		const TpTermKey *key,
+		uint32			 doc_freq,
+		uint32			 emitted_skip_entries);
+/* Completes output, closes any spool, and frees the encoder. */
 extern uint64
 tp_dict_encoder_finish(TpDictEncoder *encoder, TpDictWrite write, void *arg);
 extern void tp_dict_validate_layout(const TpSegmentHeader *header);

@@ -116,10 +116,10 @@ case "$OLD_VERSION" in
     patches=(pre-1.6 1.5 dictionary dictionary-1.5)
     ;;
   1.6.0)
-    patches=(1.6.0 dictionary dictionary-1.5)
+    patches=(1.6.0 ranked-boolean-generic-plan dictionary dictionary-1.5)
     ;;
   1.6.1)
-    patches=(dictionary dictionary-1.5)
+    patches=(ranked-boolean-generic-plan dictionary dictionary-1.5)
     ;;
   *)
     echo "Unsupported historical suite: $OLD_VERSION" >&2
