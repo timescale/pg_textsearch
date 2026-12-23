@@ -249,6 +249,22 @@ heap_beats_root(
 }
 
 /*
+ * True when a segment document whose doc_id is at least first_doc_id cannot
+ * enter a full heap by tying the root's score. Mirrors heap_beats_root for
+ * a deferred-CTID candidate: a tie never evicts a resolved root, and evicts
+ * another deferred-CTID entry only with a lower doc_id.
+ */
+static inline bool
+heap_ties_lose_from(TpTopKHeap *heap, uint32 first_doc_id)
+{
+	if (heap->size < heap->capacity)
+		return false;
+	if (ItemPointerIsValid(&heap->ctids[0]))
+		return true;
+	return first_doc_id >= heap->doc_ids[0];
+}
+
+/*
  * Add a result whose CTID is already known (memtable postings, or a
  * segment document resolved while its reader was open).
  */
@@ -698,7 +714,7 @@ score_segment_single_term_bmw(
 	TpDictEntry				*dict_entry;
 	uint32					 block_count;
 	float4					*block_max_scores;
-	uint32					*block_last_doc_ids = NULL;
+	uint32					*block_last_doc_ids;
 	uint32					 i;
 	bool drive_candidates = filter != NULL && filter->segment_next != NULL;
 
@@ -724,9 +740,8 @@ score_segment_single_term_bmw(
 	block_count = dict_entry->block_count;
 
 	/* Pre-compute block max scores */
-	block_max_scores = palloc(block_count * sizeof(float4));
-	if (drive_candidates)
-		block_last_doc_ids = palloc(block_count * sizeof(uint32));
+	block_max_scores   = palloc(block_count * sizeof(float4));
+	block_last_doc_ids = palloc(block_count * sizeof(uint32));
 	for (i = 0; i < block_count; i++)
 	{
 		TpSkipEntry skip;
@@ -734,8 +749,7 @@ score_segment_single_term_bmw(
 				reader, dict_entry->skip_index_offset, i, &skip);
 		block_max_scores[i] =
 				tp_compute_block_max_score(&skip, idf, k1, b, avg_doc_len);
-		if (block_last_doc_ids != NULL)
-			block_last_doc_ids[i] = skip.last_doc_id;
+		block_last_doc_ids[i] = skip.last_doc_id;
 	}
 
 	/* Process blocks with BMW */
@@ -746,8 +760,23 @@ score_segment_single_term_bmw(
 
 		CHECK_FOR_INTERRUPTS();
 
-		/* Skip block if it can't beat threshold */
-		if (block_max < threshold)
+		/*
+		 * Skip block if it can't beat threshold. Postings ascend by doc_id,
+		 * so every document in block i is above block i - 1's last doc_id.
+		 * A block that can only tie the threshold is skipped too when every
+		 * document in it would lose the tie to the root.
+		 *
+		 * Two limits. In float4 a lower TF can round above the block maximum
+		 * (see score_bound), so a skipped block can hold a score one rounding
+		 * step above the threshold. That needs a TF so high, or k1 and b so
+		 * extreme, that one more occurrence no longer changes the score. A
+		 * misordered segment that predates #666 and was not reindexed can
+		 * lose a tie it would have won.
+		 */
+		if (block_max < threshold ||
+			(block_max == threshold &&
+			 heap_ties_lose_from(
+					 heap, i == 0 ? 0 : block_last_doc_ids[i - 1] + 1)))
 		{
 			if (stats)
 				stats->blocks_skipped++;
@@ -873,8 +902,7 @@ score_segment_single_term_bmw(
 	}
 
 done:
-	if (block_last_doc_ids != NULL)
-		pfree(block_last_doc_ids);
+	pfree(block_last_doc_ids);
 	pfree(block_max_scores);
 	tp_segment_posting_iterator_free(&iter);
 }
