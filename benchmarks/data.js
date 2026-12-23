@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798008714753,
+  "lastUpdate": 1798009523717,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -199445,6 +199445,48 @@ window.BENCHMARK_DATA = {
           {
             "name": "cranfield_insert (0 docs) - Throughput (avg ms/query)",
             "value": 0.3,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Index Size",
+            "value": 2.39,
+            "unit": "MB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "794a198fc979d61713a3960a274f11f026255d98",
+          "message": "Generalize Boolean pushdown for ranked queries (#629)\n\nAllow ordered BM25 scans with independent Boolean predicates and ranking\nterms,\nincluding prepared queries and zero-score matches.\n\nPreserve BMW pruning and bound candidate traversal. Constant predicates\nthat\nBMW cannot filter (unanchored prefix or weighted operands, or more than\n64\noperands) keep unordered plans. Add regressions for nested predicates,\nruntime\nkeys, and storage transitions.",
+          "timestamp": "2026-12-22T23:37:56Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/794a198fc979d61713a3960a274f11f026255d98"
+        },
+        "date": 1798009363923,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "cranfield_insert (0 docs) - Index Build Time",
+            "value": 1.437,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Insert Time",
+            "value": 339,
+            "unit": "ms"
+          },
+          {
+            "name": "cranfield_insert (0 docs) - Throughput (avg ms/query)",
+            "value": 0.38,
             "unit": "ms"
           },
           {
