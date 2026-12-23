@@ -101,10 +101,24 @@ FROM (
     LIMIT 50
 ) top;
 
+-- LIMIT 385 is one more than three full blocks, so the heap ends up holding
+-- the first block of each segment and one row of a second block. Later
+-- blocks of the last two segments still hold doc_ids below the root's, so
+-- they can win the tie and must be read. The digest covers every id in order.
+SELECT count(*) AS rows, md5(string_agg(id::text, ',' ORDER BY ord)) AS ids
+FROM (
+    SELECT id, row_number() OVER () AS ord
+    FROM (
+        SELECT id FROM bmw_tie_multi
+        ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
+        LIMIT 385
+    ) top
+) r;
+
 -- LIMIT 1: after the first segment the root has doc_id 0, which no tie in
 -- a later segment can beat. The skip index shows that before any block of
--- the later segments is loaded, so only the first segment's first block is
--- read.
+-- the later segments is scored, so only the first segment's first block is
+-- scanned.
 SELECT id FROM bmw_tie_multi
 ORDER BY content <@> to_bm25query('alpha', 'bmw_tie_multi_idx')
 LIMIT 1;
@@ -144,15 +158,16 @@ RESET log_statement;
 -- vacuumed, so the second segment's rows refill the freed space and share
 -- heap pages with the first segment's survivors. Each segment numbers its
 -- own documents from 0, so heap order and doc_id order disagree across
--- segments. The ids below are the ones an unskipped scan returns.
-CREATE TABLE bmw_tie_interleaved (id int PRIMARY KEY, content text);
+-- segments. The lowest rows of both segments survive, so each segment has
+-- rows that can win. The ids below are the ones an unskipped scan returns.
+CREATE TEMP TABLE bmw_tie_interleaved (id int PRIMARY KEY, content text);
 CREATE INDEX bmw_tie_interleaved_idx ON bmw_tie_interleaved
     USING bm25 (content) WITH (text_config = 'simple', compaction = 'manual');
 
 INSERT INTO bmw_tie_interleaved
 SELECT i, 'alpha bravo charlie' FROM generate_series(1, 2000) i;
 SELECT bm25_spill_index('bmw_tie_interleaved_idx') > 0 AS spilled;
-DELETE FROM bmw_tie_interleaved WHERE (id / 100) % 2 = 0;
+DELETE FROM bmw_tie_interleaved WHERE (id / 100) % 2 = 1;
 VACUUM bmw_tie_interleaved;
 INSERT INTO bmw_tie_interleaved
 SELECT i, 'alpha bravo charlie' FROM generate_series(2001, 3000) i;

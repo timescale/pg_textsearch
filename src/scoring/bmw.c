@@ -765,6 +765,13 @@ score_segment_single_term_bmw(
 		 * so every document in block i is above block i - 1's last doc_id.
 		 * A block that can only tie the threshold is skipped too when every
 		 * document in it would lose the tie to the root.
+		 *
+		 * Two limits. In float4 a lower TF can round above the block maximum
+		 * (see score_bound), so a skipped block can hold a score one rounding
+		 * step above the threshold. That needs a TF so high, or k1 and b so
+		 * extreme, that one more occurrence no longer changes the score. A
+		 * misordered segment that predates #666 and was not reindexed can
+		 * lose a tie it would have won.
 		 */
 		if (block_max < threshold ||
 			(block_max == threshold &&
