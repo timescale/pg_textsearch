@@ -416,8 +416,7 @@ tp_write_parallel_build_merge(
 			source			= &sources[ref->segment_idx];
 			expected_docs += ref->entry.doc_freq;
 
-			posting_source_init_fast(
-					&posting_source, source->reader, &ref->entry);
+			posting_source_init(&posting_source, source->reader, &ref->entry);
 			while (!posting_source.exhausted)
 			{
 				TpBlockPosting *input =
@@ -447,7 +446,7 @@ tp_write_parallel_build_merge(
 				in_block++;
 				doc_count++;
 
-				posting_source_advance_fast(&posting_source);
+				posting_source_advance(&posting_source);
 				if (in_block == TP_BLOCK_SIZE)
 				{
 					build_merge_flush_block(sink, skips_file, block, in_block);

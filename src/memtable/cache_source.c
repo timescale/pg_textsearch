@@ -191,10 +191,8 @@ cache_foreach_document(
 
 	dshash_seq_init(&seq, cs->doclength_table, false);
 	while ((entry = (TpDocLengthEntry *)dshash_seq_next(&seq)) != NULL)
-	{
-		if (entry->key.field_id == 0)
-			callback(&entry->key.ctid, arg);
-	}
+		if (entry->key.field_id == 0 && !callback(&entry->key.ctid, arg))
+			break;
 	dshash_seq_term(&seq);
 }
 
