@@ -1,0 +1,3 @@
+# pg_textsearch-specific Valgrind suppressions, used by test/scripts/valgrind.sh
+# in addition to PostgreSQL's src/tools/valgrind.supp.  Each entry must
+# explain why the report is a false positive.

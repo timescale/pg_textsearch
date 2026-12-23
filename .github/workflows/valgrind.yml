@@ -1,0 +1,80 @@
+# Run the SQL regression suite under Valgrind memcheck against a
+# PostgreSQL built with USE_VALGRIND, so memcheck understands palloc
+# chunks inside memory contexts.  Too slow for PR checks.
+name: Valgrind
+
+on:
+  schedule:
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: 'Space-separated SQL tests (default: full suite)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  valgrind:
+    name: PG${{ matrix.pg }} Valgrind
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["17.10", "18.4"]
+
+    steps:
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y flex bison build-essential libssl-dev \
+          valgrind libc6-dbg
+
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Cache PostgreSQL ${{ matrix.pg }}
+      id: cache-postgresql
+      uses: actions/cache@v4
+      with:
+        path: ~/postgresql
+        key: valgrind-postgresql-${{ matrix.pg }}-${{ hashFiles('.github/scripts/build-postgres-valgrind.sh') }}
+
+    - name: Build PostgreSQL ${{ matrix.pg }} with USE_VALGRIND
+      if: steps.cache-postgresql.outputs.cache-hit != 'true'
+      run: |
+        .github/scripts/build-postgres-valgrind.sh \
+          "${{ matrix.pg }}" "$HOME/pgbuild" "$HOME/postgresql"
+
+    - name: Build and install pg_textsearch
+      run: |
+        export PATH="$HOME/postgresql/bin:$PATH"
+        make -j"$(nproc)"
+        make install
+
+    - name: Run SQL tests under Valgrind
+      env:
+        TESTS: ${{ github.event.inputs.tests }}
+      run: |
+        export PATH="$HOME/postgresql/bin:$PATH"
+        if [ -n "$TESTS" ]; then
+          make test-valgrind VALGRIND_JOBS="$(nproc)" \
+            VALGRIND_TESTS="preload $TESTS"
+        else
+          make test-valgrind VALGRIND_JOBS="$(nproc)"
+        fi
+
+    - name: Upload Valgrind logs
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: valgrind-pg${{ matrix.pg }}
+        path: |
+          tmp_valgrind/*/logs/
+          tmp_valgrind/*/run.log
+          tmp_valgrind/*/postmaster.log
+          tmp_valgrind/*/regression.diffs
+        retention-days: 7
