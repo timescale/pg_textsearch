@@ -654,6 +654,70 @@ ORDER BY name <@> 'hello' LIMIT 1;
   1 | hello name
 (1 row)
 
+-- Test 16: a column from an outer query
+-- The index lookup must not read an outer column against the subquery's tables
+CREATE TABLE implicit_outer (id INT PRIMARY KEY, content TEXT);
+CREATE TABLE implicit_inner (id INT PRIMARY KEY, note TEXT);
+INSERT INTO implicit_outer
+SELECT i, 'red ' || CASE WHEN i % 4 = 0 THEN 'blue' ELSE 'green' END
+FROM generate_series(1, 8) i;
+INSERT INTO implicit_inner
+SELECT i, 'blue sky over the long wide river' FROM generate_series(1, 100) i;
+CREATE INDEX implicit_outer_idx ON implicit_outer USING bm25(content)
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_outer_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 8 documents, avg_length=2.00
+CREATE INDEX implicit_inner_idx ON implicit_inner USING bm25(note)
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_inner_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 100 documents, avg_length=5.00
+-- The score row 4 should get
+SELECT id, ROUND((content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4) as score
+FROM implicit_outer
+WHERE id = 4;
+ id |  score  
+----+---------
+  4 | -1.2809
+(1 row)
+
+-- Naming the index works in a correlated subquery and in LATERAL
+SELECT o.id, (
+  SELECT ROUND((o.content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+ id |  score  
+----+---------
+  4 | -1.2809
+(1 row)
+
+SELECT o.id, s.score
+FROM implicit_outer o, LATERAL (
+  SELECT ROUND((o.content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4) as score
+  FROM implicit_inner LIMIT 1
+) s
+WHERE o.id = 4;
+ id |  score  
+----+---------
+  4 | -1.2809
+(1 row)
+
+-- Without an index name it fails instead of scoring with implicit_inner_idx
+SELECT o.id, (
+  SELECT ROUND((o.content <@> 'blue')::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+ERROR:  no BM25 index found for text <@> text expression
+DETAIL:  Create a BM25 index on the column or use ORDER BY.
+HINT:  SELECT col <@> to_bm25query('q', 'idx') AS score
+DROP TABLE implicit_outer, implicit_inner CASCADE;
 -- Cleanup
 DROP TABLE implicit_types CASCADE;
 DROP DOMAIN implicit_label;

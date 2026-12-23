@@ -530,6 +530,52 @@ CREATE INDEX implicit_cast_idx ON implicit_types USING bm25((name::text))
 SELECT id, name FROM implicit_types
 ORDER BY name <@> 'hello' LIMIT 1;
 
+-- Test 16: a column from an outer query
+-- The index lookup must not read an outer column against the subquery's tables
+CREATE TABLE implicit_outer (id INT PRIMARY KEY, content TEXT);
+CREATE TABLE implicit_inner (id INT PRIMARY KEY, note TEXT);
+
+INSERT INTO implicit_outer
+SELECT i, 'red ' || CASE WHEN i % 4 = 0 THEN 'blue' ELSE 'green' END
+FROM generate_series(1, 8) i;
+INSERT INTO implicit_inner
+SELECT i, 'blue sky over the long wide river' FROM generate_series(1, 100) i;
+
+CREATE INDEX implicit_outer_idx ON implicit_outer USING bm25(content)
+    WITH (text_config='english');
+CREATE INDEX implicit_inner_idx ON implicit_inner USING bm25(note)
+    WITH (text_config='english');
+
+-- The score row 4 should get
+SELECT id, ROUND((content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4) as score
+FROM implicit_outer
+WHERE id = 4;
+
+-- Naming the index works in a correlated subquery and in LATERAL
+SELECT o.id, (
+  SELECT ROUND((o.content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+
+SELECT o.id, s.score
+FROM implicit_outer o, LATERAL (
+  SELECT ROUND((o.content <@> to_bm25query('blue', 'implicit_outer_idx'))::numeric, 4) as score
+  FROM implicit_inner LIMIT 1
+) s
+WHERE o.id = 4;
+
+-- Without an index name it fails instead of scoring with implicit_inner_idx
+SELECT o.id, (
+  SELECT ROUND((o.content <@> 'blue')::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+
+DROP TABLE implicit_outer, implicit_inner CASCADE;
+
 -- Cleanup
 DROP TABLE implicit_types CASCADE;
 DROP DOMAIN implicit_label;
