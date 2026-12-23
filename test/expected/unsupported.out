@@ -87,11 +87,11 @@ SELECT id, content <@> to_bm25query('database', 'docs_bm25_simple_idx') as score
 FROM docs
 ORDER BY content <@> to_bm25query('database', 'docs_bm25_simple_idx')
 LIMIT 3;
-                                 QUERY PLAN                                 
-----------------------------------------------------------------------------
+                                                QUERY PLAN                                                
+----------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using docs_bm25_simple_idx on docs
-         Order By: (content <@> 'docs_bm25_simple_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.docs_bm25_simple_idx:database'::bm25query)
 (3 rows)
 
 DROP INDEX docs_bm25_simple_idx;
@@ -122,11 +122,11 @@ SELECT id, content <@> 'database' as score
 FROM docs
 ORDER BY content <@> 'database'
 LIMIT 3;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using docs_bm25_idx on docs
-         Order By: (content <@> 'docs_bm25_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.docs_bm25_idx:database'::bm25query)
 (3 rows)
 
 -- to_bm25query(): properly uses index scan
@@ -135,11 +135,11 @@ SELECT id, content <@> to_bm25query('database') as score
 FROM docs
 ORDER BY content <@> to_bm25query('database')
 LIMIT 3;
-                             QUERY PLAN                              
----------------------------------------------------------------------
+                                            QUERY PLAN                                             
+---------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using docs_bm25_idx on docs
-         Order By: (content <@> 'docs_bm25_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.docs_bm25_idx:database'::bm25query)
 (3 rows)
 
 -- Cleanup

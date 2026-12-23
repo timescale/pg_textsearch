@@ -75,7 +75,10 @@ cleanup() {
 }
 
 # Set up cleanup trap
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+trap 'trap - INT TERM; exit 130' INT
+trap 'trap - INT TERM; exit 143' TERM
 
 setup_test_db() {
     log "Setting up concurrent test PostgreSQL instance..."

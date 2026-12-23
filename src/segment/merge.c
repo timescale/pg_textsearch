@@ -36,7 +36,7 @@ extern bool tp_compress_segments;
 
 /*
  * Types TpMergeSource, TpTermSegmentRef, TpMergedTerm,
- * TpMergePostingInfo, TpPostingMergeSource, TpMergeDocMapping,
+ * TpPostingMergeSource, TpMergeDocMapping,
  * and MergeTermBlockInfo are defined in merge_internal.h.
  */
 
@@ -255,6 +255,7 @@ bool
 merge_source_advance(TpMergeSource *source)
 {
 	TpSegmentHeader *header;
+	TpTermKey		 key;
 
 	if (source->exhausted)
 		return false;
@@ -282,11 +283,13 @@ merge_source_advance(TpMergeSource *source)
 		merge_source_refill_string_offsets(source);
 
 	/* Read the term at current index */
-	source->current_term = tp_segment_read_term_at_index(
+	source->current_term = tp_segment_read_term_key_at_index(
 			source->reader,
-			source->reader->header,
-			source->string_offsets,
-			source->current_idx - source->string_offsets_start);
+			source->current_idx,
+			&source->string_offsets
+					 [source->current_idx - source->string_offsets_start],
+			&key);
+	source->field_id = key.field_id;
 
 	/* Read the dictionary entry (version-aware) */
 	tp_segment_read_dict_entry(
@@ -442,25 +445,34 @@ merge_source_close(TpMergeSource *source)
 }
 
 /*
- * Find the source with the lexicographically smallest current term.
+ * Find the source with the smallest current (field_id, term) key.
  * Returns -1 if all sources are exhausted.
  */
 int
 merge_find_min_source(TpMergeSource *sources, int num_sources)
 {
-	int			min_idx	 = -1;
-	const char *min_term = NULL;
-	int			i;
+	int		  min_idx = -1;
+	TpTermKey min_key;
+	int		  i;
+
+	memset(&min_key, 0, sizeof(min_key));
 
 	for (i = 0; i < num_sources; i++)
 	{
+		TpTermKey cur_key;
+
 		if (sources[i].exhausted)
 			continue;
 
-		if (min_idx < 0 || strcmp(sources[i].current_term, min_term) < 0)
+		cur_key = tp_term_key_make(
+				sources[i].field_id,
+				sources[i].current_term,
+				strlen(sources[i].current_term));
+
+		if (min_idx < 0 || tp_term_key_compare(&cur_key, &min_key) < 0)
 		{
-			min_idx	 = i;
-			min_term = sources[i].current_term;
+			min_idx = i;
+			min_key = cur_key;
 		}
 	}
 
@@ -564,85 +576,10 @@ posting_source_load_block(TpPostingMergeSource *ps)
 }
 
 /*
- * Convert current block posting to output format.
- */
-static void
-posting_source_convert_current(TpPostingMergeSource *ps)
-{
-	TpBlockPosting *bp = &ps->block_postings[ps->current_in_block];
-	BlockNumber		page;
-	OffsetNumber	offset;
-
-	/*
-	 * Look up CTID from split arrays (needed for N-way merge ordering).
-	 * Use cached arrays if available, otherwise read from segment.
-	 */
-	if (ps->reader->cached_ctid_pages != NULL &&
-		bp->doc_id < ps->reader->cached_num_docs)
-	{
-		page   = ps->reader->cached_ctid_pages[bp->doc_id];
-		offset = ps->reader->cached_ctid_offsets[bp->doc_id];
-	}
-	else
-	{
-		TpSegmentHeader *header = ps->reader->header;
-
-		tp_segment_read(
-				ps->reader,
-				header->ctid_pages_offset + (bp->doc_id * sizeof(BlockNumber)),
-				&page,
-				sizeof(BlockNumber));
-		tp_segment_read(
-				ps->reader,
-				header->ctid_offsets_offset +
-						(bp->doc_id * sizeof(OffsetNumber)),
-				&offset,
-				sizeof(OffsetNumber));
-	}
-
-	/* Build output posting info */
-	ItemPointerSet(&ps->current.ctid, page, offset);
-	ps->current.old_doc_id = bp->doc_id;
-	ps->current.frequency  = bp->frequency;
-	ps->current.fieldnorm  = bp->fieldnorm;
-}
-
-/*
  * Initialize a posting merge source for streaming.
  */
 void
 posting_source_init(
-		TpPostingMergeSource *ps, TpSegmentReader *reader, TpDictEntry *entry)
-{
-	memset(ps, 0, sizeof(TpPostingMergeSource));
-	ps->reader			  = reader;
-	ps->skip_index_offset = entry->skip_index_offset;
-	ps->block_count		  = entry->block_count;
-	ps->current_block	  = 0;
-	ps->current_in_block  = 0;
-	ps->block_postings	  = NULL;
-	ps->block_capacity	  = 0;
-	ps->exhausted		  = (entry->block_count == 0);
-
-	if (!ps->exhausted)
-	{
-		if (posting_source_load_block(ps))
-		{
-			posting_source_convert_current(ps);
-		}
-		else
-		{
-			ps->exhausted = true;
-		}
-	}
-}
-
-/*
- * Initialize a posting merge source for fast streaming (disjoint mode).
- * Skips posting_source_convert_current since CTID lookups are not needed.
- */
-void
-posting_source_init_fast(
 		TpPostingMergeSource *ps, TpSegmentReader *reader, TpDictEntry *entry)
 {
 	memset(ps, 0, sizeof(TpPostingMergeSource));
@@ -702,71 +639,7 @@ posting_source_advance(TpPostingMergeSource *ps)
 		}
 	}
 
-	posting_source_convert_current(ps);
 	return true;
-}
-
-/*
- * Advance a posting merge source without CTID conversion (disjoint mode).
- * Reads doc_id, frequency, fieldnorm directly from the block posting
- * array, skipping the expensive CTID lookups in convert_current.
- */
-bool
-posting_source_advance_fast(TpPostingMergeSource *ps)
-{
-	if (ps->exhausted)
-		return false;
-
-	ps->current_in_block++;
-
-	/* Move to next block if current exhausted */
-	while (ps->current_in_block >= ps->skip_entry.doc_count)
-	{
-		ps->current_block++;
-		if (ps->current_block >= ps->block_count)
-		{
-			ps->exhausted = true;
-			return false;
-		}
-		if (!posting_source_load_block(ps))
-		{
-			ps->exhausted = true;
-			return false;
-		}
-	}
-
-	return true;
-}
-
-/*
- * Find the posting source with the smallest current CTID.
- * Returns -1 if all sources are exhausted.
- */
-int
-find_min_posting_source(TpPostingMergeSource *sources, int num_sources)
-{
-	int				min_idx = -1;
-	ItemPointerData min_ctid;
-	int				i;
-
-	for (i = 0; i < num_sources; i++)
-	{
-		ItemPointerData ctid;
-
-		if (sources[i].exhausted)
-			continue;
-
-		/* Copy to avoid unaligned access from packed struct */
-		memcpy(&ctid, &sources[i].current.ctid, sizeof(ItemPointerData));
-
-		if (min_idx < 0 || ItemPointerCompare(&ctid, &min_ctid) < 0)
-		{
-			min_idx = i;
-			memcpy(&min_ctid, &ctid, sizeof(ItemPointerData));
-		}
-	}
-
-	return min_idx;
 }
 
 /* TpMergeDocMapping is defined in merge_internal.h */
@@ -785,13 +658,13 @@ typedef struct TpDocmapMergeSource
 } TpDocmapMergeSource;
 
 /*
- * Build merged docmap using streaming N-way merge of sorted CTID arrays.
+ * Build the merged docmap by streaming source arrays in doc ID order.
  * Also builds direct mapping arrays for fast old->new doc_id lookup.
  *
- * Each source segment maintains the invariant that doc_ids are in CTID
- * order. An N-way merge of these sorted streams produces the global
- * CTID order without needing a hash table, reducing memory from ~5.5GB
- * to ~2.5GB for 138M documents across 24 segments.
+ * Comparing source heads by CTID preserves heap locality but does not
+ * guarantee global CTID order (e.g. serial builds over HOT chains).
+ * The old-to-new mapping is strictly increasing for live docs within
+ * each source, regardless of its CTID order.
  */
 TpDocMapBuilder *
 build_merged_docmap(
@@ -802,7 +675,8 @@ build_merged_docmap(
 {
 	TpDocMapBuilder		*docmap;
 	TpDocmapMergeSource *msources;
-	uint32				 total_docs = 0;
+	uint32				 total_docs	 = 0;
+	uint16				 field_count = 1;
 	BlockNumber			*out_pages;
 	OffsetNumber		*out_offsets;
 	uint8				*out_fieldnorms;
@@ -812,6 +686,14 @@ build_merged_docmap(
 	/* Initialize mapping arrays */
 	mapping->num_sources = num_sources;
 	mapping->old_to_new	 = (uint32 **)palloc0(num_sources * sizeof(uint32 *));
+
+	/*
+	 * Every source segment merged together must share the same
+	 * field_count; tp_merge_segment_batch() rejects a mismatch before
+	 * any output page exists.
+	 */
+	if (num_sources > 0)
+		field_count = sources[0].reader->header->field_count;
 
 	/*
 	 * Step 1: Load source CTID and fieldnorm arrays.
@@ -869,14 +751,20 @@ build_merged_docmap(
 			ms->owns_arrays = true;
 		}
 
-		/* Fieldnorms: always bulk-read (not cached by reader) */
-		ms->fieldnorms =
-				palloc_extended(ms->num_docs * sizeof(uint8), MCXT_ALLOC_HUGE);
+		/*
+		 * Fieldnorms: always bulk-read (not cached by reader). Each
+		 * source's on-disk fieldnorm table is field-major
+		 * (field_count blocks of ms->num_docs bytes each), so one
+		 * contiguous read loads every field's norms for this source.
+		 */
+		ms->fieldnorms = palloc_extended(
+				tp_docmap_matrix_size(field_count, ms->num_docs),
+				MCXT_ALLOC_HUGE);
 		tp_segment_read(
 				sources[i].reader,
 				header->fieldnorm_offset,
 				ms->fieldnorms,
-				ms->num_docs * sizeof(uint8));
+				tp_docmap_matrix_size(field_count, ms->num_docs));
 	}
 
 	/* Step 2: Allocate output arrays (palloc(0) is valid in PG) */
@@ -884,8 +772,8 @@ build_merged_docmap(
 			palloc_extended(total_docs * sizeof(BlockNumber), MCXT_ALLOC_HUGE);
 	out_offsets = palloc_extended(
 			total_docs * sizeof(OffsetNumber), MCXT_ALLOC_HUGE);
-	out_fieldnorms =
-			palloc_extended(total_docs * sizeof(uint8), MCXT_ALLOC_HUGE);
+	out_fieldnorms = palloc_extended(
+			tp_docmap_matrix_size(field_count, total_docs), MCXT_ALLOC_HUGE);
 
 	/*
 	 * Step 3: Merge docmaps.
@@ -904,15 +792,21 @@ build_merged_docmap(
 
 			for (j = 0; j < ms->num_docs; j++)
 			{
+				uint16 f;
+
 				if (!tp_segment_is_alive(sources[i].reader, j))
 				{
 					mapping->old_to_new[i][j] = TP_MERGE_DOC_DEAD;
 					continue;
 				}
-				mapping->old_to_new[i][j]  = new_doc_id;
-				out_pages[new_doc_id]	   = ms->ctid_pages[j];
-				out_offsets[new_doc_id]	   = ms->ctid_offsets[j];
-				out_fieldnorms[new_doc_id] = ms->fieldnorms[j];
+				mapping->old_to_new[i][j] = new_doc_id;
+				out_pages[new_doc_id]	  = ms->ctid_pages[j];
+				out_offsets[new_doc_id]	  = ms->ctid_offsets[j];
+				for (f = 0; f < field_count; f++)
+					out_fieldnorms[tp_field_major_offset(
+							f, new_doc_id, total_docs)] =
+							ms->fieldnorms[tp_field_major_offset(
+									f, j, ms->num_docs)];
 				new_doc_id++;
 			}
 		}
@@ -920,9 +814,8 @@ build_merged_docmap(
 	else
 	{
 		/*
-		 * N-way merge: each source's docs are already in CTID
-		 * order. Find the source with smallest current CTID via
-		 * linear scan (N is small, typically <= 24).
+		 * Pick the smallest current CTID via linear scan
+		 * (N is small, typically <= 24).
 		 */
 		while (new_doc_id < total_docs)
 		{
@@ -965,11 +858,16 @@ build_merged_docmap(
 			{
 				TpDocmapMergeSource *ms	 = &msources[min_src];
 				uint32				 pos = ms->cursor;
+				uint16				 f;
 
 				mapping->old_to_new[min_src][pos] = new_doc_id;
 				out_pages[new_doc_id]			  = ms->ctid_pages[pos];
 				out_offsets[new_doc_id]			  = ms->ctid_offsets[pos];
-				out_fieldnorms[new_doc_id]		  = ms->fieldnorms[pos];
+				for (f = 0; f < field_count; f++)
+					out_fieldnorms[tp_field_major_offset(
+							f, new_doc_id, total_docs)] =
+							ms->fieldnorms[tp_field_major_offset(
+									f, pos, ms->num_docs)];
 				ms->cursor++;
 			}
 			new_doc_id++;
@@ -977,43 +875,114 @@ build_merged_docmap(
 	}
 
 	/* Step 4: Package into a TpDocMapBuilder (finalized, no hash table) */
-	docmap				 = palloc0(sizeof(TpDocMapBuilder));
-	docmap->ctid_to_id	 = NULL; /* No hash table needed */
-	docmap->num_docs	 = new_doc_id;
-	docmap->capacity	 = new_doc_id;
-	docmap->finalized	 = true;
+	docmap				= palloc0(sizeof(TpDocMapBuilder));
+	docmap->ctid_to_id	= NULL; /* No hash table needed */
+	docmap->field_count = field_count;
+	docmap->num_docs	= new_doc_id;
+	/*
+	 * capacity temporarily stays at the pre-trim allocation stride
+	 * (total_docs) while the per-field stats below are computed:
+	 * out_fieldnorms was written with that stride, and dead-doc
+	 * exclusion means new_doc_id (num_docs) can be smaller than
+	 * total_docs. It is repacked to num_docs below, right before
+	 * finalization, so that finalized docmaps always satisfy the
+	 * tp_docmap_get_fieldnorm() stride invariant (stride == num_docs).
+	 */
+	docmap->capacity	 = total_docs;
 	docmap->ctid_pages	 = out_pages;
 	docmap->ctid_offsets = out_offsets;
 	docmap->fieldnorms	 = out_fieldnorms;
+	docmap->field_stats	 = palloc0(field_count * sizeof(TpSegmentFieldStats));
 
 	/*
-	 * Compute merged total_tokens as Σ source.header.total_tokens
-	 * minus a fieldnorm-decoded approximation of dead-doc tokens.
-	 * For all-live sources the result is exact (matches the raw sum
-	 * maintained by the spill and build-context paths); for sources
-	 * with some dead docs the quantization error is bounded by the
-	 * dead contribution only, not by the whole segment.
+	 * Compute merged per-field total_tokens as Σ source per-field
+	 * total_tokens minus a fieldnorm-decoded approximation of
+	 * dead-doc tokens for that field. For all-live sources the
+	 * result is exact (matches the raw sum maintained by the spill
+	 * and build-context paths); for sources with some dead docs the
+	 * quantization error is bounded by the dead contribution only,
+	 * not by the whole segment. Count live nonempty norms exactly:
+	 * a source with none contributes zero, not a quantization residual.
 	 */
 	{
 		uint64 merged_total_tokens = 0;
+		uint16 f;
 
-		for (i = 0; i < num_sources; i++)
+		for (f = 0; f < field_count; f++)
 		{
-			TpDocmapMergeSource *ms = &msources[i];
-			uint64 src_total		= sources[i].reader->header->total_tokens;
-			uint64 dead_tokens		= 0;
+			uint64 field_total_tokens = 0;
+			uint64 field_populated	  = 0;
 
-			for (uint32 d = 0; d < ms->num_docs; d++)
+			for (i = 0; i < num_sources; i++)
 			{
-				if (!tp_segment_is_alive(sources[i].reader, d))
-					dead_tokens += decode_fieldnorm(ms->fieldnorms[d]);
+				TpDocmapMergeSource *ms			= &msources[i];
+				TpSegmentHeader		*src_header = sources[i].reader->header;
+				uint64				 src_field_total;
+				uint64				 dead_tokens	= 0;
+				uint32				 live_populated = 0;
+				uint32				 d;
+
+				if (field_count == 1)
+					src_field_total = src_header->total_tokens;
+				else
+				{
+					TpSegmentFieldStats src_stats;
+
+					tp_segment_read_field_stats(
+							sources[i].reader, f, &src_stats);
+					src_field_total = src_stats.total_tokens;
+				}
+
+				for (d = 0; d < ms->num_docs; d++)
+				{
+					uint8 norm = ms->fieldnorms[tp_field_major_offset(
+							f, d, ms->num_docs)];
+
+					if (mapping->old_to_new[i][d] == TP_MERGE_DOC_DEAD)
+						dead_tokens += decode_fieldnorm(norm);
+					else if (norm != 0)
+						live_populated++;
+				}
+				field_populated += live_populated;
+				if (live_populated && src_field_total > dead_tokens)
+					field_total_tokens += src_field_total - dead_tokens;
 			}
-			merged_total_tokens += (src_total > dead_tokens)
-										 ? (src_total - dead_tokens)
-										 : 0;
+
+			docmap->field_stats[f].total_tokens	  = field_total_tokens;
+			docmap->field_stats[f].populated_docs = field_populated;
+			merged_total_tokens += field_total_tokens;
 		}
+
 		docmap->total_tokens = merged_total_tokens;
 	}
+
+	/*
+	 * Repack the field-major norm matrix from the pre-trim stride
+	 * (total_docs) down to num_docs (new_doc_id) now that all
+	 * total_docs-strided reads above are done. tp_docmap_get_fieldnorm()
+	 * assumes a finalized docmap's stride equals num_docs, so the
+	 * matrix must match that before we mark the docmap finalized.
+	 *
+	 * Each field's live-document bytes already occupy a contiguous
+	 * prefix (offset [field_id * total_docs, field_id * total_docs +
+	 * new_doc_id)) of that field's total_docs-wide block, because the
+	 * merge loops above wrote doc data in strictly increasing
+	 * new_doc_id order. Compacting fields in ascending order with
+	 * memmove() is therefore sufficient and overlap-safe: each
+	 * field's target start (field_id * new_doc_id) never exceeds its
+	 * source start (field_id * total_docs).
+	 */
+	if (new_doc_id != total_docs)
+	{
+		uint16 f;
+
+		for (f = 0; f < field_count; f++)
+			memmove(out_fieldnorms + tp_field_major_offset(f, 0, new_doc_id),
+					out_fieldnorms + tp_field_major_offset(f, 0, total_docs),
+					new_doc_id);
+	}
+	docmap->capacity  = new_doc_id;
+	docmap->finalized = true;
 
 	/* Free per-source arrays we allocated */
 	for (i = 0; i < num_sources; i++)
@@ -1051,7 +1020,7 @@ free_merge_doc_mapping(TpMergeDocMapping *mapping)
  * Initialize N-way merge posting sources for a term.
  * Returns the number of sources initialized.
  */
-TpPostingMergeSource *
+static TpPostingMergeSource *
 init_term_posting_sources(
 		TpMergedTerm *term, TpMergeSource *sources, int *num_psources)
 {
@@ -1067,30 +1036,6 @@ init_term_posting_sources(
 		TpMergeSource	 *source = &sources[ref->segment_idx];
 
 		posting_source_init(&psources[i], source->reader, &ref->entry);
-	}
-
-	return psources;
-}
-
-/*
- * Initialize posting sources in fast/disjoint mode (no CTID conversion).
- */
-TpPostingMergeSource *
-init_term_posting_sources_fast(
-		TpMergedTerm *term, TpMergeSource *sources, int *num_psources)
-{
-	TpPostingMergeSource *psources;
-	uint32				  i;
-
-	*num_psources = term->num_segment_refs;
-	psources = palloc(sizeof(TpPostingMergeSource) * term->num_segment_refs);
-
-	for (i = 0; i < term->num_segment_refs; i++)
-	{
-		TpTermSegmentRef *ref	 = &term->segment_refs[i];
-		TpMergeSource	 *source = &sources[ref->segment_idx];
-
-		posting_source_init_fast(&psources[i], source->reader, &ref->entry);
 	}
 
 	return psources;
@@ -1177,21 +1122,24 @@ tp_validate_merged_terms(TpMergedTerm *terms, uint32 num_terms)
  *
  * Also writes page index and backpatches header with
  * num_pages/page_index. Caller reads sink->writer.pages[0] for root.
+ * field_stats_out receives the field_count per-field statistics written.
  */
 void
 write_merged_segment_to_sink(
-		TpMergeSink	  *sink,
-		TpMergedTerm  *terms,
-		uint32		   num_terms,
-		TpMergeSource *sources,
-		int			   num_sources,
-		uint32		   target_level,
-		uint64		   total_tokens,
-		bool		   disjoint_sources,
-		BlockNumber	   next_segment)
+		TpMergeSink			*sink,
+		TpMergedTerm		*terms,
+		uint32				 num_terms,
+		TpMergeSource		*sources,
+		int					 num_sources,
+		uint32				 target_level,
+		uint64				 total_tokens,
+		bool				 disjoint_sources,
+		BlockNumber			 next_segment,
+		TpSegmentFieldStats *field_stats_out)
 {
 	TpSegmentHeader		header;
 	TpDictionary		dict;
+	TpFieldTermStarts	fields = {0};
 	TpDocMapBuilder	   *docmap;
 	TpMergeDocMapping	doc_mapping;
 	MergeTermBlockInfo *term_blocks;
@@ -1224,16 +1172,19 @@ write_merged_segment_to_sink(
 
 	/* Prepare header placeholder */
 	memset(&header, 0, sizeof(TpSegmentHeader));
-	header.magic		= TP_SEGMENT_MAGIC;
-	header.version		= TP_SEGMENT_FORMAT_VERSION;
-	header.created_at	= GetCurrentTimestamp();
-	header.num_pages	= 0;
-	header.num_terms	= num_terms;
-	header.level		= target_level;
-	header.next_segment = next_segment;
-	header.num_docs		= docmap->num_docs;
-	header.total_tokens = total_tokens;
-	header.page_index	= InvalidBlockNumber;
+	header.magic			  = TP_SEGMENT_MAGIC;
+	header.version			  = TP_SEGMENT_FORMAT_VERSION;
+	header.created_at		  = GetCurrentTimestamp();
+	header.num_pages		  = 0;
+	header.num_terms		  = num_terms;
+	header.level			  = target_level;
+	header.next_segment		  = next_segment;
+	header.num_docs			  = docmap->num_docs;
+	header.total_tokens		  = total_tokens;
+	header.page_index		  = InvalidBlockNumber;
+	header.field_count		  = docmap->field_count;
+	header._field_padding	  = 0;
+	header.field_stats_offset = 0;
 
 	/* Write placeholder header */
 	merge_sink_write(sink, &header, sizeof(TpSegmentHeader));
@@ -1276,6 +1227,7 @@ write_merged_segment_to_sink(
 		uint32 length	   = terms[i].term_len;
 		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
 
+		tp_record_field_start(&fields, terms[i].field_id, i);
 		merge_sink_write(sink, &length, sizeof(uint32));
 		merge_sink_write(sink, terms[i].term, length);
 		merge_sink_write(sink, &dict_offset, sizeof(uint32));
@@ -1334,8 +1286,8 @@ write_merged_segment_to_sink(
 	 * time and write immediately.
 	 *
 	 * When disjoint_sources is true, drain sources sequentially
-	 * (source 0 fully, then source 1, etc.) without CTID lookups.
-	 * Otherwise, use N-way CTID-comparison merge.
+	 * (source 0 fully, then source 1, etc.).
+	 * Otherwise, merge the sources by their remapped doc IDs.
 	 */
 	for (i = 0; i < num_terms; i++)
 	{
@@ -1357,17 +1309,14 @@ write_merged_segment_to_sink(
 			continue;
 		}
 
+		psources =
+				init_term_posting_sources(&terms[i], sources, &num_psources);
 		if (disjoint_sources)
 		{
 			/*
 			 * Fast path: sequential drain. Sources have disjoint
 			 * CTID ranges, so drain source 0, then 1, etc.
-			 * Reads doc_id/frequency/fieldnorm directly from
-			 * the block posting array, skipping CTID lookups.
 			 */
-			psources = init_term_posting_sources_fast(
-					&terms[i], sources, &num_psources);
-
 			for (int src = 0; src < num_psources; src++)
 			{
 				while (!psources[src].exhausted)
@@ -1381,7 +1330,7 @@ write_merged_segment_to_sink(
 
 					if (new_id == TP_MERGE_DOC_DEAD)
 					{
-						posting_source_advance_fast(&psources[src]);
+						posting_source_advance(&psources[src]);
 						continue;
 					}
 
@@ -1392,7 +1341,7 @@ write_merged_segment_to_sink(
 					block_count++;
 					doc_count++;
 
-					posting_source_advance_fast(&psources[src]);
+					posting_source_advance(&psources[src]);
 
 					if (block_count == TP_BLOCK_SIZE)
 					{
@@ -1405,36 +1354,48 @@ write_merged_segment_to_sink(
 		else
 		{
 			/*
-			 * Standard N-way merge: compare CTIDs across sources.
+			 * Each source's live postings stay sorted after remapping,
+			 * even when its doc IDs are not in CTID order.
 			 */
-			psources = init_term_posting_sources(
-					&terms[i], sources, &num_psources);
-
 			while (true)
 			{
-				int min_idx = find_min_posting_source(psources, num_psources);
+				const TpBlockPosting *posting;
+				int					  min_idx = -1;
+				uint32				  min_id  = TP_MERGE_DOC_DEAD;
+
+				for (int src = 0; src < num_psources; src++)
+				{
+					TpPostingMergeSource *ps = &psources[src];
+					int seg_idx = terms[i].segment_refs[src].segment_idx;
+					const uint32 *old_to_new = doc_mapping.old_to_new[seg_idx];
+					uint32		  new_id	 = TP_MERGE_DOC_DEAD;
+
+					/* Skip the postings of deleted documents. */
+					while (!ps->exhausted)
+					{
+						new_id = old_to_new
+								[ps->block_postings[ps->current_in_block]
+										 .doc_id];
+						if (new_id != TP_MERGE_DOC_DEAD)
+							break;
+						posting_source_advance(ps);
+					}
+
+					if (new_id < min_id)
+					{
+						min_idx = src;
+						min_id	= new_id;
+					}
+				}
 				if (min_idx < 0)
 					break;
 
-				{
-					int src_idx = terms[i].segment_refs[min_idx].segment_idx;
-					uint32 old_doc_id = psources[min_idx].current.old_doc_id;
-					uint32 new_id =
-							doc_mapping.old_to_new[src_idx][old_doc_id];
-
-					if (new_id == TP_MERGE_DOC_DEAD)
-					{
-						posting_source_advance(&psources[min_idx]);
-						continue;
-					}
-
-					block_buf[block_count].doc_id = new_id;
-					block_buf[block_count].frequency =
-							psources[min_idx].current.frequency;
-					block_buf[block_count].fieldnorm =
-							psources[min_idx].current.fieldnorm;
-					block_buf[block_count].reserved = 0;
-				}
+				posting = &psources[min_idx].block_postings
+								   [psources[min_idx].current_in_block];
+				block_buf[block_count].doc_id	 = min_id;
+				block_buf[block_count].frequency = posting->frequency;
+				block_buf[block_count].fieldnorm = posting->fieldnorm;
+				block_buf[block_count].reserved	 = 0;
 				block_count++;
 				doc_count++;
 
@@ -1478,12 +1439,27 @@ write_merged_segment_to_sink(
 
 	pfree(all_skip_entries);
 
-	/* Write fieldnorm table */
+	/* Write per-field statistics (one entry per field, field-major order) */
+	header.field_stats_offset = sink->current_offset;
+	merge_sink_write(
+			sink,
+			docmap->field_stats,
+			docmap->field_count * sizeof(TpSegmentFieldStats));
+	merge_sink_write(
+			sink,
+			tp_finish_field_starts(&fields, &header),
+			docmap->field_count * sizeof(uint32));
+
+	/* Write fieldnorm table (field-major: one num_docs-byte block/field) */
 	header.fieldnorm_offset = sink->current_offset;
 	if (docmap->num_docs > 0)
 	{
-		merge_sink_write(
-				sink, docmap->fieldnorms, docmap->num_docs * sizeof(uint8));
+		for (uint16 f = 0; f < docmap->field_count; f++)
+			merge_sink_write(
+					sink,
+					docmap->fieldnorms +
+							tp_field_major_offset(f, 0, docmap->num_docs),
+					docmap->num_docs * sizeof(uint8));
 	}
 
 	/* Write CTID pages array */
@@ -1553,6 +1529,10 @@ write_merged_segment_to_sink(
 
 	merge_sink_finish(sink, &header);
 
+	memcpy(field_stats_out,
+		   docmap->field_stats,
+		   docmap->field_count * sizeof(TpSegmentFieldStats));
+
 	/* Cleanup */
 	if (string_offsets)
 		pfree(string_offsets);
@@ -1569,6 +1549,7 @@ tp_merge_segment_batch(
 		uint32				   num_sources,
 		uint32				   output_level,
 		BlockNumber			   next_segment,
+		uint16				   index_field_count,
 		TpMergedSegmentResult *result)
 {
 	TpMergeSource *sources;
@@ -1610,6 +1591,35 @@ tp_merge_segment_batch(
 					 errmsg("could not open segment at block %u for merge",
 							source_roots[i])));
 
+		/* Every source must match the index before output pages are allocated.
+		 */
+		if (sources[i].reader->header->field_count != index_field_count)
+		{
+			if (i == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_textsearch: cannot merge segments "
+								"whose field_count disagrees with the "
+								"index"),
+						 errdetail(
+								 "segment at block %u has field_count %u, "
+								 "index has field_count %u",
+								 source_roots[i],
+								 sources[i].reader->header->field_count,
+								 index_field_count)));
+			else
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_textsearch: cannot merge segments "
+								"with mismatched field counts"),
+						 errdetail(
+								 "segment at block %u has field_count %u, "
+								 "expected %u",
+								 source_roots[i],
+								 sources[i].reader->header->field_count,
+								 index_field_count)));
+		}
+
 		source_tokens = sources[i].reader->header->total_tokens;
 		if (pg_add_u64_overflow(total_tokens, source_tokens, &total_tokens))
 			ereport(ERROR,
@@ -1636,13 +1646,15 @@ tp_merge_segment_batch(
 	{
 		int			  min_idx;
 		const char	 *min_term;
+		TpFieldId	  min_field_id;
 		TpMergedTerm *current_merged;
 
 		min_idx = merge_find_min_source(sources, (int)num_sources);
 		if (min_idx < 0)
 			break;
 
-		min_term = sources[min_idx].current_term;
+		min_term	 = sources[min_idx].current_term;
+		min_field_id = sources[min_idx].field_id;
 		if (num_merged_terms >= TP_MAX_DICTIONARY_TERMS)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -1666,6 +1678,7 @@ tp_merge_segment_batch(
 		current_merged					 = &merged_terms[num_merged_terms];
 		current_merged->term_len		 = strlen(min_term);
 		current_merged->term			 = pstrdup(min_term);
+		current_merged->field_id		 = min_field_id;
 		current_merged->segment_refs	 = NULL;
 		current_merged->num_segment_refs = 0;
 		current_merged->segment_refs_capacity = 0;
@@ -1678,7 +1691,8 @@ tp_merge_segment_batch(
 			if (sources[i].exhausted)
 				continue;
 
-			if (strcmp(sources[i].current_term, current_merged->term) == 0)
+			if (sources[i].field_id == min_field_id &&
+				strcmp(sources[i].current_term, current_merged->term) == 0)
 			{
 				merged_term_add_segment_ref(
 						current_merged, (int)i, &sources[i].current_entry);
@@ -1689,7 +1703,6 @@ tp_merge_segment_batch(
 		CHECK_FOR_INTERRUPTS();
 	}
 
-	tp_validate_merged_terms(merged_terms, num_merged_terms);
 	tp_validate_merged_terms(merged_terms, num_merged_terms);
 
 	{
@@ -1717,7 +1730,8 @@ tp_merge_segment_batch(
 					output_level,
 					total_tokens,
 					false,
-					next_segment);
+					next_segment,
+					result->field_stats);
 
 			header_buf = ReadBuffer(index, new_segment);
 			LockBuffer(header_buf, BUFFER_LOCK_SHARE);
@@ -1741,6 +1755,7 @@ tp_merge_segment_batch(
 			result->num_docs	 = header->num_docs;
 			result->total_tokens = header->total_tokens;
 			result->data_size	 = header->data_size;
+			result->field_count	 = header->field_count;
 			UnlockReleaseBuffer(header_buf);
 		}
 		PG_CATCH();

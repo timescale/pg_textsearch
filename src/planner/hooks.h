@@ -20,3 +20,6 @@ void tp_planner_hook_init(void);
 bool tp_partition_scoring_available(void);
 
 bool tp_indexpath_requires_other_index(IndexPath *path);
+
+/* For planner checks only: do not replace a STABLE call with this value. */
+Const *tp_scan_query_constant(Node *right);

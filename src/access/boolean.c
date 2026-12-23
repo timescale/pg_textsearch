@@ -11,11 +11,15 @@
 #include <tsearch/ts_cache.h>
 #include <tsearch/ts_utils.h>
 #include <utils/fmgrprotos.h>
+#include <utils/hsearch.h>
 #include <utils/memutils.h>
 
 #include "access/am.h"
 #include "access/boolean.h"
+#include "index/resolve.h"
+#include "memtable/chain_source.h"
 #include "memtable/chain_walker.h"
+#include "memtable/page.h"
 #include "scoring/bmw.h"
 #include "segment/alive_bitset.h"
 #include "segment/graph_snapshot.h"
@@ -30,6 +34,12 @@ typedef struct TpBooleanTerm
 	int	  length;
 } TpBooleanTerm;
 
+typedef struct TpBooleanRankingTerm
+{
+	const char *lexeme;
+	int			length;
+} TpBooleanRankingTerm;
+
 typedef struct TpBooleanEvalState
 {
 	TSQuery		   query;
@@ -37,6 +47,13 @@ typedef struct TpBooleanEvalState
 	int			   term_count;
 	int			   exact_operand_count;
 	bool		   requires_recheck;
+
+	/*
+	 * Index key ordinal every term of this query is resolved against.
+	 * Boolean-only scans evaluate one whole-index query and use ordinal
+	 * zero, which is exactly what single-field indexes store.
+	 */
+	TpFieldId field_id;
 } TpBooleanEvalState;
 
 typedef enum TpBooleanCandidateKind
@@ -46,6 +63,7 @@ typedef enum TpBooleanCandidateKind
 	TP_BOOLEAN_CANDIDATE_UNION,
 	TP_BOOLEAN_CANDIDATE_PREFIX,
 	TP_BOOLEAN_CANDIDATE_PREFIX_BITMAP,
+	TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED,
 } TpBooleanCandidateKind;
 
 typedef struct TpBooleanPrefixHeapNode
@@ -101,6 +119,8 @@ typedef struct TpBooleanCandidateStream
 			uint32 next_doc_id;
 			uint32 num_docs;
 		} prefix_bitmap;
+
+		TpSegmentPrefixIterator unordered_prefix;
 	} state;
 } TpBooleanCandidateStream;
 
@@ -148,17 +168,37 @@ tp_boolean_warn_if_incomplete(
 					 RelationGetRelationName(index))));
 }
 
+/*
+ * Each index key carries its own analyzer, so the document lexemes a
+ * Boolean scan must match were produced by the *bound key's*
+ * text_config, not by the index-level default.  Compare against the
+ * persisted per-field descriptor; tp_get_metapage() normalizes legacy
+ * single-field metapages into field zero, so this stays exact for
+ * pre-v10 indexes too.
+ */
 static void
-tp_boolean_check_config(Relation index, TpIndexMetaPage metap)
+tp_boolean_check_config(
+		Relation index, TpIndexMetaPage metap, TpFieldId field_id)
 {
 	Oid current_config = getTSCurrentConfig(true);
+	Oid field_config;
 
-	if (metap->text_config_oid != current_config)
+	if (field_id >= metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 field ordinal %u is out of range for an index "
+						"with %u fields",
+						field_id,
+						metap->field_count)));
+
+	field_config = tp_resolve_index_text_config(index, metap, field_id, false);
+
+	if (field_config != current_config)
 	{
 		char *current_config_name = DatumGetCString(DirectFunctionCall1(
 				regconfigout, ObjectIdGetDatum(current_config)));
 		char *index_config_name	  = DatumGetCString(DirectFunctionCall1(
-				  regconfigout, ObjectIdGetDatum(metap->text_config_oid)));
+				  regconfigout, ObjectIdGetDatum(field_config)));
 
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -319,38 +359,82 @@ tp_boolean_write_memtable_snapshot(
 	 };
 	TpChainWalker	   *walker;
 	TpChainWalkerRecord rec;
+	MemoryContext		record_cxt;
+	uint16				field_count;
 
 	if (!BlockNumberIsValid(snapshot->head_blkno))
 		return;
+
+	field_count = tp_index_field_count(index);
+	if (state->field_id >= field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 field ordinal %u is out of range for an index "
+						"with %u fields",
+						state->field_id,
+						field_count)));
 
 	eval.term_present = palloc0(Max(state->term_count, 1) * sizeof(bool));
 	walker			  = tp_chain_walker_open_bounded(
 			   index, snapshot, CurrentMemoryContext, true);
 
+	/*
+	 * One record's decoded field views (and any alignment copies the
+	 * decoder makes) live only as long as that record is evaluated.
+	 */
+	record_cxt = AllocSetContextCreate(
+			CurrentMemoryContext,
+			"Tapir Boolean Memtable Record",
+			ALLOCSET_SMALL_SIZES);
+
 	while (tp_chain_walker_next(walker, &rec))
 	{
-		TpVector	  *vec = (TpVector *)rec.vector_bytes;
-		TpVectorEntry *entry;
+		TpMemtableDocument		   document;
+		const TpMemtableFieldView *field;
+		MemoryContext			   old_context;
 
 		CHECK_FOR_INTERRUPTS();
 		memset(eval.term_present, 0, state->term_count * sizeof(bool));
 
+		/*
+		 * A memtable record is not a bare bm25vector: a multi-field
+		 * record carries a fields header plus one vector per key.
+		 * Decode through the shared decoder and evaluate only the key
+		 * ordinal this scan is bound to.
+		 */
+		old_context = MemoryContextSwitchTo(record_cxt);
+		tp_memtable_decode_document(&rec, field_count, record_cxt, &document);
+		MemoryContextSwitchTo(old_context);
+
+		field = &document.fields[state->field_id];
+
+		/*
+		 * A NULL, empty or stopword-only field stores no vector at
+		 * all, so there is nothing to dereference and no term is
+		 * present.  Negation still matches such a document.
+		 */
+		if (field->vector_len > 0)
+		{
+			TpVector	  *vec = (TpVector *)field->vector_bytes;
+			TpVectorEntry *entry;
+
 #ifdef USE_ASSERT_CHECKING
-		if (!rec.is_fragment)
-			tpvector_validate_v2_buffer(rec.vector_bytes, rec.vector_len);
+			tpvector_validate_v2_buffer(
+					field->vector_bytes, field->vector_len);
 #endif
 
-		entry = get_tpvector_first_entry(vec);
-		for (int i = 0; i < vec->entry_count; i++)
-		{
-			TpVectorEntryView view;
-			TpBooleanTerm	 *term;
+			entry = get_tpvector_first_entry(vec);
+			for (int i = 0; i < vec->entry_count; i++)
+			{
+				TpVectorEntryView view;
+				TpBooleanTerm	 *term;
 
-			entry = tpvector_entry_decode_advance(entry, &view);
-			term  = tp_boolean_find_term(
-					 state, view.lexeme, (int)view.lexeme_len);
-			if (term != NULL)
-				eval.term_present[term - state->terms] = true;
+				entry = tpvector_entry_decode_advance(entry, &view);
+				term  = tp_boolean_find_term(
+						 state, view.lexeme, (int)view.lexeme_len);
+				if (term != NULL)
+					eval.term_present[term - state->terms] = true;
+			}
 		}
 
 		if (TS_execute_ternary(
@@ -360,11 +444,13 @@ tp_boolean_write_memtable_snapshot(
 					tp_boolean_memtable_has_term) != TS_NO)
 			tp_boolean_write_result(writer, &rec.ctid);
 
+		MemoryContextReset(record_cxt);
 		if (rec.owns_vector)
 			pfree((void *)rec.vector_bytes);
 	}
 
 	tp_chain_walker_close(walker);
+	MemoryContextDelete(record_cxt);
 	pfree(eval.term_present);
 }
 
@@ -387,8 +473,20 @@ tp_boolean_create_union_stream(
 		TpBooleanCandidateStream *left,
 		TpBooleanCandidateStream *right)
 {
-	TpBooleanCandidateStream *stream = palloc0(sizeof(*stream));
+	TpBooleanCandidateStream *stream;
 
+	if (left->kind == TP_BOOLEAN_CANDIDATE_ALL)
+	{
+		tp_boolean_free_candidate_stream(right);
+		return left;
+	}
+	if (right->kind == TP_BOOLEAN_CANDIDATE_ALL)
+	{
+		tp_boolean_free_candidate_stream(left);
+		return right;
+	}
+
+	stream		  = palloc0(sizeof(*stream));
 	stream->kind  = TP_BOOLEAN_CANDIDATE_UNION;
 	stream->exact = left->exact && right->exact;
 	stream->estimate =
@@ -476,13 +574,32 @@ tp_boolean_prefix_stream_advance_root(TpBooleanCandidateStream *stream)
 
 static TpBooleanCandidateStream *
 tp_boolean_create_prefix_stream(
-		TpSegmentReader *reader, const char *prefix, int prefix_length)
+		TpSegmentReader *reader,
+		TpFieldId		 field_id,
+		const char		*prefix,
+		int				 prefix_length,
+		bool			 unordered)
 {
 	TpSegmentPrefixCandidates candidates;
 	TpBooleanCandidateStream *stream = palloc0(sizeof(*stream));
 
+	if (unordered)
+	{
+		stream->kind = TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED;
+		tp_segment_prefix_iterator_init(
+				&stream->state.unordered_prefix,
+				reader,
+				field_id,
+				prefix,
+				prefix_length);
+		stream->estimate = tp_segment_prefix_estimate(
+				&stream->state.unordered_prefix);
+		return stream;
+	}
+
 	tp_segment_prefix_candidates_init(
 			reader,
+			field_id,
 			prefix,
 			prefix_length,
 			TP_BOOLEAN_MAX_PREFIX_ITERATORS,
@@ -514,7 +631,10 @@ tp_boolean_create_prefix_stream(
 
 static TpBooleanCandidateStream *
 tp_boolean_create_candidate_stream(
-		TpBooleanEvalState *state, TpSegmentReader *reader, QueryItem *item)
+		TpBooleanEvalState *state,
+		TpSegmentReader	   *reader,
+		QueryItem		   *item,
+		bool				unordered_prefixes)
 {
 	TpBooleanCandidateStream *stream;
 
@@ -525,16 +645,21 @@ tp_boolean_create_candidate_stream(
 
 		if (operand->prefix)
 			return tp_boolean_create_prefix_stream(
-					reader, lexeme, operand->length);
+					reader,
+					state->field_id,
+					lexeme,
+					operand->length,
+					unordered_prefixes);
 
 		if (operand->weight != 0)
 			return tp_boolean_create_all_stream(reader);
 
-		stream						   = palloc0(sizeof(*stream));
-		stream->kind				   = TP_BOOLEAN_CANDIDATE_TERM;
-		stream->exact				   = true;
-		stream->state.term.initialized = tp_segment_posting_iterator_init(
-				&stream->state.term.iterator, reader, lexeme);
+		stream		  = palloc0(sizeof(*stream));
+		stream->kind  = TP_BOOLEAN_CANDIDATE_TERM;
+		stream->exact = true;
+		stream->state.term
+				.initialized = tp_segment_posting_iterator_init_field(
+				&stream->state.term.iterator, reader, state->field_id, lexeme);
 		stream->state.term.iterator.force_copy = true;
 		stream->estimate =
 				stream->state.term.initialized
@@ -552,15 +677,20 @@ tp_boolean_create_candidate_stream(
 		return tp_boolean_create_all_stream(reader);
 
 	{
-		TpBooleanCandidateStream *right =
-				tp_boolean_create_candidate_stream(state, reader, item + 1);
+		TpBooleanCandidateStream *right = tp_boolean_create_candidate_stream(
+				state, reader, item + 1, unordered_prefixes);
 		TpBooleanCandidateStream *left = tp_boolean_create_candidate_stream(
-				state, reader, item + item->qoperator.left);
+				state,
+				reader,
+				item + item->qoperator.left,
+				unordered_prefixes);
 
 		if (item->qoperator.oper == OP_AND ||
 			item->qoperator.oper == OP_PHRASE)
 		{
-			if (left->estimate <= right->estimate)
+			if (left->estimate < right->estimate ||
+				(left->estimate == right->estimate &&
+				 left->kind != TP_BOOLEAN_CANDIDATE_ALL))
 			{
 				tp_boolean_free_candidate_stream(right);
 				left->exact = false;
@@ -660,6 +790,17 @@ tp_boolean_candidate_stream_next(
 				 stream->state.prefix.heap[0].doc_id == *doc_id);
 		return true;
 
+	case TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED:
+	{
+		TpSegmentPosting *posting;
+
+		if (!tp_segment_prefix_iterator_next(
+					&stream->state.unordered_prefix, &posting))
+			return false;
+		*doc_id = posting->doc_id;
+		return true;
+	}
+
 	case TP_BOOLEAN_CANDIDATE_PREFIX_BITMAP:
 		while (stream->state.prefix_bitmap.next_doc_id <
 			   stream->state.prefix_bitmap.num_docs)
@@ -710,8 +851,25 @@ tp_boolean_free_candidate_stream(TpBooleanCandidateStream *stream)
 	}
 	else if (stream->kind == TP_BOOLEAN_CANDIDATE_PREFIX_BITMAP)
 		pfree(stream->state.prefix_bitmap.bits);
+	else if (stream->kind == TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED)
+		tp_segment_prefix_iterator_free(&stream->state.unordered_prefix);
 
 	pfree(stream);
+}
+
+/* Unordered prefix postings reach the root only through unions. */
+static bool
+tp_boolean_candidate_stream_is_unordered(TpBooleanCandidateStream *stream)
+{
+	check_stack_depth();
+
+	if (stream->kind == TP_BOOLEAN_CANDIDATE_UNION)
+		return tp_boolean_candidate_stream_is_unordered(
+					   stream->state.union_stream.left) ||
+			   tp_boolean_candidate_stream_is_unordered(
+					   stream->state.union_stream.right);
+
+	return stream->kind == TP_BOOLEAN_CANDIDATE_PREFIX_UNORDERED;
 }
 
 static TSTernaryValue
@@ -792,6 +950,8 @@ typedef struct TpBooleanRankedFilter
 	TpBooleanCandidateStream *candidates;
 	uint32					  candidate_doc_id;
 	bool					  candidate_loaded;
+	bool					  candidates_unordered;
+	bool					  has_prefix;
 } TpBooleanRankedFilter;
 
 static int
@@ -808,6 +968,9 @@ tp_boolean_ranked_memtable_matches(
 	TpBooleanEvalState	  *query  = &filter->query;
 	TpBooleanMemtableEval  eval;
 
+	if (query->query == NULL)
+		return true;
+
 	if (filter->postings == NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(filter->context);
@@ -819,8 +982,8 @@ tp_boolean_ranked_memtable_matches(
 				Max(query->term_count, 1) * sizeof(bool));
 		for (int i = 0; i < query->term_count; i++)
 		{
-			TpPostingData *postings =
-					tp_source_get_postings(source, query->terms[i].lexeme);
+			TpPostingData *postings = tp_source_get_postings(
+					source, query->field_id, query->terms[i].lexeme);
 
 			/* These private copies are used only for CTID membership. */
 			if (postings != NULL)
@@ -860,6 +1023,9 @@ tp_boolean_ranked_segment_matches(
 	TpBooleanRankedFilter *filter = arg;
 	TpBooleanEvalState	  *query  = &filter->query;
 
+	if (query->query == NULL)
+		return true;
+
 	if (filter->cursors == NULL)
 	{
 		MemoryContext old = MemoryContextSwitchTo(filter->context);
@@ -883,9 +1049,17 @@ tp_boolean_ranked_segment_matches(
 
 static bool
 tp_boolean_ranked_segment_next(
-		void *arg, TpSegmentReader *reader, uint32 minimum, uint32 *doc_id)
+		void			*arg,
+		TpSegmentReader *reader,
+		uint32			 minimum,
+		uint32			*doc_id,
+		bool			 selective)
 {
 	TpBooleanRankedFilter *filter = arg;
+
+	/* Prefix expansion is worthwhile only when zero-score rows are needed. */
+	if (selective && filter->has_prefix)
+		return false;
 
 	if (filter->candidates == NULL)
 	{
@@ -893,12 +1067,23 @@ tp_boolean_ranked_segment_next(
 		uint32		  threshold = reader->header->num_docs / 100 +
 						   (reader->header->num_docs % 100 != 0);
 
-		filter->candidates = tp_boolean_create_candidate_stream(
-				&filter->query, reader, GETQUERY(filter->query.query));
+		if (filter->query.query == NULL)
+		{
+			filter->candidates		  = tp_boolean_create_all_stream(reader);
+			filter->candidates->exact = true;
+		}
+		else
+			filter->candidates = tp_boolean_create_candidate_stream(
+					&filter->query,
+					reader,
+					GETQUERY(filter->query.query),
+					filter->has_prefix);
+		filter->candidates_unordered =
+				tp_boolean_candidate_stream_is_unordered(filter->candidates);
 		MemoryContextSwitchTo(old);
 
 		/* Dense filters retain BMW's score-based pruning. */
-		if (filter->candidates->estimate > threshold)
+		if (selective && filter->candidates->estimate > threshold)
 		{
 			tp_boolean_free_candidate_stream(filter->candidates);
 			filter->candidates = NULL;
@@ -908,8 +1093,11 @@ tp_boolean_ranked_segment_next(
 
 	for (;;)
 	{
+		bool unordered = filter->candidates_unordered;
+
 		CHECK_FOR_INTERRUPTS();
-		if (!filter->candidate_loaded || filter->candidate_doc_id < minimum)
+		if (!filter->candidate_loaded ||
+			(!unordered && filter->candidate_doc_id < minimum))
 		{
 			filter->candidate_loaded = tp_boolean_candidate_stream_next(
 					filter->candidates, &filter->candidate_doc_id);
@@ -918,14 +1106,20 @@ tp_boolean_ranked_segment_next(
 				*doc_id = UINT32_MAX;
 				return true;
 			}
-			if (filter->candidate_doc_id < minimum)
+			if (!unordered && filter->candidate_doc_id < minimum)
 				continue;
 		}
-		if (filter->candidates->exact ||
+		/*
+		 * Term cursors need doc order.  Unordered prefix candidates are left
+		 * to the heap recheck, which needs no order for zero scores.
+		 */
+		if (unordered || filter->candidates->exact ||
 			tp_boolean_ranked_segment_matches(
 					filter, reader, filter->candidate_doc_id))
 		{
 			*doc_id = filter->candidate_doc_id;
+			if (unordered)
+				filter->candidate_loaded = false;
 			return true;
 		}
 		filter->candidate_loaded = false;
@@ -938,8 +1132,9 @@ tp_boolean_ranked_filter_reset(void *arg)
 	TpBooleanRankedFilter *filter = arg;
 
 	tp_boolean_free_candidate_stream(filter->candidates);
-	filter->candidates		 = NULL;
-	filter->candidate_loaded = false;
+	filter->candidates			 = NULL;
+	filter->candidate_loaded	 = false;
+	filter->candidates_unordered = false;
 	if (filter->cursors != NULL)
 	{
 		for (int i = 0; i < filter->query.term_count; i++)
@@ -965,42 +1160,166 @@ tp_boolean_ranked_filter_reset(void *arg)
 	}
 }
 
+typedef struct TpBooleanTermRequirement
+{
+	TpBooleanEvalState *query;
+	TpBooleanTerm	   *term;
+} TpBooleanTermRequirement;
+
+static TSTernaryValue
+tp_boolean_without_term(void *arg, QueryOperand *operand, ExecPhraseData *data)
+{
+	TpBooleanTermRequirement *requirement = arg;
+	const char				 *lexeme = GETOPERAND(requirement->query->query) +
+						 operand->distance;
+
+	(void)data;
+	if (!operand->prefix && operand->length == requirement->term->length &&
+		memcmp(lexeme, requirement->term->lexeme, operand->length) == 0)
+		return TS_NO;
+	return TS_MAYBE;
+}
+
+static int
+tp_boolean_compare_ranking_terms(const void *left, const void *right)
+{
+	const TpBooleanRankingTerm *left_term  = left;
+	const TpBooleanRankingTerm *right_term = right;
+
+	if (left_term->length != right_term->length)
+		return left_term->length < right_term->length ? -1 : 1;
+	return memcmp(left_term->lexeme, right_term->lexeme, left_term->length);
+}
+
+static bool
+tp_boolean_implies_ranking_term(
+		QueryItem				   *item,
+		char					   *operands,
+		const TpBooleanRankingTerm *ranking_terms,
+		int							ranking_term_count)
+{
+	check_stack_depth();
+
+	if (item->type == QI_VAL)
+	{
+		QueryOperand		*operand = &item->qoperand;
+		TpBooleanRankingTerm key;
+
+		if (operand->prefix)
+			return false;
+
+		key.lexeme = operands + operand->distance;
+		key.length = operand->length;
+		return bsearch(&key,
+					   ranking_terms,
+					   ranking_term_count,
+					   sizeof(TpBooleanRankingTerm),
+					   tp_boolean_compare_ranking_terms) != NULL;
+	}
+
+	if (item->type != QI_OPR)
+		return false;
+
+	switch (item->qoperator.oper)
+	{
+	case OP_AND:
+	case OP_PHRASE:
+		return tp_boolean_implies_ranking_term(
+					   item + item->qoperator.left,
+					   operands,
+					   ranking_terms,
+					   ranking_term_count) ||
+			   tp_boolean_implies_ranking_term(
+					   item + 1, operands, ranking_terms, ranking_term_count);
+	case OP_OR:
+		return tp_boolean_implies_ranking_term(
+					   item + item->qoperator.left,
+					   operands,
+					   ranking_terms,
+					   ranking_term_count) &&
+			   tp_boolean_implies_ranking_term(
+					   item + 1, operands, ranking_terms, ranking_term_count);
+	default:
+		return false;
+	}
+}
+
 TpBMWFilter *
-tp_boolean_filter_create(TSQuery query, bool *recheck)
+tp_ranked_boolean_filter_create(
+		TSQuery			   query,
+		const char *const *ranking_terms,
+		int				   ranking_term_count,
+		bool			  *recheck)
 {
 	TpBMWFilter			  *predicate;
 	TpBooleanRankedFilter *filter;
+	TpBooleanRankingTerm  *sorted_terms;
 	const char			 **terms;
+	bool				  *required;
 	QueryItem			  *items = GETQUERY(query);
-
-	/* Generic plans cannot validate runtime predicates during costing. */
-	if (tp_boolean_query_exact_operand_count(query) >
-		TP_BOOLEAN_MAX_EXACT_OPERANDS)
-	{
-		*recheck = true;
-		return NULL;
-	}
 
 	predicate		= palloc0(sizeof(*predicate));
 	filter			= palloc0(sizeof(*filter));
-	filter->query	= tp_boolean_extract_terms(query);
 	filter->context = CurrentMemoryContext;
-	*recheck		= filter->query.requires_recheck;
-	terms = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
+	/* Oversized runtime predicates retain all candidates for heap rechecks. */
+	if (tp_boolean_query_exact_operand_count(query) >
+		TP_BOOLEAN_MAX_EXACT_OPERANDS)
+		*recheck = true;
+	else
+	{
+		filter->query = tp_boolean_extract_terms(query);
+		*recheck	  = filter->query.requires_recheck ||
+				   !tsquery_requires_match(GETQUERY(query));
+	}
+
+	/* Sorted once so long predicates do not rescan every ranking term. */
+	sorted_terms = palloc(
+			Max(ranking_term_count, 1) * sizeof(TpBooleanRankingTerm));
+	for (int i = 0; i < ranking_term_count; i++)
+	{
+		sorted_terms[i].lexeme = ranking_terms[i];
+		sorted_terms[i].length = strlen(ranking_terms[i]);
+	}
+	qsort(sorted_terms,
+		  ranking_term_count,
+		  sizeof(TpBooleanRankingTerm),
+		  tp_boolean_compare_ranking_terms);
+
+	terms	 = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
+	required = palloc(Max(filter->query.term_count, 1) * sizeof(bool));
 	for (int i = 0; i < filter->query.term_count; i++)
+	{
+		TpBooleanTermRequirement requirement = {
+				.query = &filter->query,
+				.term  = &filter->query.terms[i],
+		};
+
 		terms[i] = filter->query.terms[i].lexeme;
-	predicate->terms			= terms;
-	predicate->term_count		= filter->query.term_count;
+		/* A false predicate under absence proves the term is required. */
+		required[i] = TS_execute_ternary(
+							  GETQUERY(query),
+							  &requirement,
+							  TS_EXEC_PHRASE_NO_POS,
+							  tp_boolean_without_term) == TS_NO;
+	}
+	predicate->terms			   = terms;
+	predicate->required			   = required;
+	predicate->term_count		   = filter->query.term_count;
+	predicate->include_zero_scores = !tp_boolean_implies_ranking_term(
+			GETQUERY(query),
+			GETOPERAND(query),
+			sorted_terms,
+			ranking_term_count);
+	pfree(sorted_terms);
 	predicate->state			= filter;
 	predicate->memtable_matches = tp_boolean_ranked_memtable_matches;
 	predicate->segment_matches	= tp_boolean_ranked_segment_matches;
 	predicate->segment_next		= tp_boolean_ranked_segment_next;
-	/* Prefix streams may enumerate all postings before density is known. */
 	for (int i = 0; i < query->size; i++)
 	{
 		if (items[i].type == QI_VAL && items[i].qoperand.prefix)
 		{
-			predicate->segment_next = NULL;
+			filter->has_prefix = true;
 			break;
 		}
 	}
@@ -1013,7 +1332,7 @@ tp_boolean_write_segment(
 		TpSegmentReader *reader, TpBooleanResultWriter *writer)
 {
 	TpBooleanCandidateStream *stream = tp_boolean_create_candidate_stream(
-			writer->query, reader, GETQUERY(writer->query->query));
+			writer->query, reader, GETQUERY(writer->query->query), false);
 	TpBooleanTermCursor *cursors = palloc0(
 			writer->query->term_count * sizeof(*cursors));
 	uint32 cache_threshold = reader->header->num_docs / 100 +
@@ -1025,8 +1344,11 @@ tp_boolean_write_segment(
 
 	for (int i = 0; !stream->exact && i < writer->query->term_count; i++)
 	{
-		cursors[i].initialized = tp_segment_posting_iterator_init(
-				&cursors[i].iterator, reader, writer->query->terms[i].lexeme);
+		cursors[i].initialized = tp_segment_posting_iterator_init_field(
+				&cursors[i].iterator,
+				reader,
+				writer->query->field_id,
+				writer->query->terms[i].lexeme);
 		cursors[i].iterator.force_copy = true;
 	}
 
@@ -1063,24 +1385,73 @@ tp_boolean_rescan(
 	TpScanOpaque  so = (TpScanOpaque)scan->opaque;
 	MemoryContext old_context;
 
-	if (nkeys != 1 || keys == NULL ||
-		keys[0].sk_strategy != TSearchStrategyNumber)
+	if (nkeys < 1 || keys == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("BM25 Boolean scans require exactly one @@ "
-						"condition")));
+				 errmsg("BM25 Boolean scans require an @@ condition")));
 
-	so->boolean_query	= NULL;
-	so->is_boolean_scan = scan->numberOfOrderBys == 0;
-	so->boolean_recheck = false;
+	for (int i = 0; i < nkeys; i++)
+	{
+		if (keys[i].sk_strategy != TSearchStrategyNumber)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("BM25 Boolean scans require @@ conditions")));
+		if (keys[i].sk_attno != keys[0].sk_attno)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("BM25 Boolean scan keys must use the same "
+							"field")));
+	}
 
-	if (keys[0].sk_flags & SK_ISNULL)
-		return;
+	so->boolean_query	 = NULL;
+	so->is_boolean_scan	 = scan->numberOfOrderBys == 0;
+	so->boolean_recheck	 = false;
+	so->boolean_field_id = 0;
 
-	tp_boolean_check_config(scan->indexRelation, metap);
+	for (int i = 0; i < nkeys; i++)
+	{
+		if (keys[i].sk_flags & SK_ISNULL)
+			return;
+	}
+
+	/*
+	 * A multicolumn index answers `key @@ tsquery` from the postings of
+	 * that key alone.  sk_attno is the 1-based index key ordinal, which
+	 * is exactly the durable zero-based field identity plus one.
+	 */
+	if (keys[0].sk_attno < 1 ||
+		keys[0].sk_attno > (AttrNumber)metap->field_count)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("bm25 field attno %d is out of range 1..%u",
+						keys[0].sk_attno,
+						metap->field_count)));
+	so->boolean_field_id = (TpFieldId)(keys[0].sk_attno - 1);
+
+	tp_boolean_check_config(scan->indexRelation, metap, so->boolean_field_id);
 
 	old_context		  = MemoryContextSwitchTo(so->scan_context);
 	so->boolean_query = DatumGetTSQueryCopy(keys[0].sk_argument);
+	for (int i = 1; i < nkeys && so->boolean_query->size > 0; i++)
+	{
+		TSQuery key_query = DatumGetTSQueryCopy(keys[i].sk_argument);
+		TSQuery combined;
+
+		/* Empty queries match nothing, but tsquery_and treats them as no-op.
+		 */
+		if (key_query->size == 0)
+			combined = key_query;
+		else
+		{
+			combined = DatumGetTSQuery(DirectFunctionCall2(
+					tsquery_and,
+					PointerGetDatum(so->boolean_query),
+					PointerGetDatum(key_query)));
+			pfree(key_query);
+		}
+		pfree(so->boolean_query);
+		so->boolean_query = combined;
+	}
 	MemoryContextSwitchTo(old_context);
 
 	tp_boolean_warn_if_incomplete(
@@ -1106,14 +1477,28 @@ tp_boolean_execute(IndexScanDesc scan, TpLocalIndexState *index_state)
 				 errmsg("BM25 Boolean execution must acquire its own index "
 						"lock")));
 
-	old_context			= MemoryContextSwitchTo(so->boolean_context);
-	state				= tp_boolean_extract_terms(so->boolean_query);
-	so->boolean_recheck = state.requires_recheck;
+	old_context	   = MemoryContextSwitchTo(so->boolean_context);
+	state		   = tp_boolean_extract_terms(so->boolean_query);
+	state.field_id = so->boolean_field_id;
+	/*
+	 * NULL and empty documents are indistinguishable in the postings:
+	 * both are stored with no terms.  A query that can be satisfied
+	 * without matching any term (`!x`, `x | !y`) therefore produces
+	 * candidates whose indexed key may be NULL, and SQL says
+	 * `NULL @@ tsquery` is NULL rather than true.  Ask PostgreSQL to
+	 * re-evaluate the original qual against the heap tuple: that keeps
+	 * empty and stopword-only documents, which do match, and drops the
+	 * NULL ones.  Candidate generation already enumerates the whole
+	 * indexed document universe for exactly these queries, so a recheck
+	 * can only remove rows and cannot introduce a false negative.
+	 */
+	so->boolean_recheck = state.requires_recheck ||
+						  !tsquery_requires_match(GETQUERY(so->boolean_query));
 
 	tp_acquire_index_lock(index_state, LW_SHARED);
 	snapshot = tp_segment_graph_snapshot_create(scan->indexRelation);
 	metap	 = &snapshot->metapage;
-	tp_boolean_check_config(scan->indexRelation, metap);
+	tp_boolean_check_config(scan->indexRelation, metap, state.field_id);
 
 	/*
 	 * Spill or compaction can replace the captured chain and segment roots
@@ -1184,5 +1569,374 @@ tp_boolean_next(IndexScanDesc scan)
 
 	scan->xs_heaptid = ctid;
 	so->current_pos++;
+	return true;
+}
+
+/*
+ * ------------------------------------------------------------
+ * Exact field-qualified Boolean filters
+ * ------------------------------------------------------------
+ *
+ * These reuse the machinery above rather than adding a second
+ * evaluator: term extraction, the ternary callbacks, the segment
+ * cursors and the candidate streams are all shared with the
+ * Boolean-only scan.  Only the two ways of answering "does this
+ * document contain this term" differ by source, which they already did.
+ */
+
+/* One CTID's term membership inside one filter's field. */
+typedef struct TpBooleanFilterSourceEntry
+{
+	ItemPointerData ctid;
+	uint64			term_mask;
+} TpBooleanFilterSourceEntry;
+
+struct TpBooleanFilter
+{
+	TpBooleanEvalState state;
+	bool			  *term_present; /* scratch for one candidate */
+
+	/* Segment binding */
+	TpSegmentReader			 *reader;
+	TpBooleanTermCursor		 *cursors;
+	TpBooleanCandidateStream *stream;
+	uint32					  last_doc_id;
+	bool					  has_last_doc_id;
+
+	/* Memtable-source binding */
+	HTAB		   *source_terms;
+	HASH_SEQ_STATUS source_seq;
+	bool			source_seq_active;
+};
+
+/*
+ * A filter must answer YES or NO for every candidate, with no heap
+ * recheck available: tp_boolean_extract_terms() already flags exactly
+ * the operands that cannot be answered from postings alone.
+ */
+TpBooleanFilter *
+tp_boolean_filter_create(TpFieldId field_id, TSQuery query)
+{
+	TpBooleanFilter *filter;
+
+	if (query == NULL || query->size == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("BM25 Boolean filter must not be empty")));
+
+	filter				   = palloc0(sizeof(*filter));
+	filter->state		   = tp_boolean_extract_terms(query);
+	filter->state.field_id = field_id;
+
+	if (filter->state.requires_recheck)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("BM25 Boolean filter must be exact"),
+				 errdetail(
+						 "Prefix, phrase and weighted operands cannot be "
+						 "answered from postings without a heap "
+						 "recheck.")));
+
+	/*
+	 * A query that can be satisfied without matching any term (`!x`)
+	 * would make the filter's candidate set the whole live document
+	 * universe, which this path deliberately does not enumerate.
+	 */
+	if (!tsquery_requires_match(GETQUERY(query)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("BM25 Boolean filter must require a term match"),
+				 errdetail(
+						 "A filter that matches documents containing none "
+						 "of its terms would have to enumerate every "
+						 "indexed document.")));
+
+	/* Term membership is carried in a uint64 mask per CTID. */
+	Assert(filter->state.term_count <= TP_BOOLEAN_MAX_EXACT_OPERANDS);
+	Assert(TP_BOOLEAN_MAX_EXACT_OPERANDS <= 64);
+
+	filter->term_present = palloc0(
+			Max(filter->state.term_count, 1) * sizeof(bool));
+	return filter;
+}
+
+int
+tp_boolean_filter_exact_operand_count(const TpBooleanFilter *filter)
+{
+	return filter->state.exact_operand_count;
+}
+
+void
+tp_boolean_filter_free(TpBooleanFilter *filter)
+{
+	if (filter == NULL)
+		return;
+
+	tp_boolean_filter_close_segment(filter);
+	tp_boolean_filter_close_source(filter);
+
+	for (int i = 0; i < filter->state.term_count; i++)
+		pfree(filter->state.terms[i].lexeme);
+	pfree(filter->state.terms);
+	pfree(filter->term_present);
+	pfree(filter);
+}
+
+static void
+tp_boolean_filter_init_cursors(TpBooleanFilter *filter)
+{
+	for (int i = 0; i < filter->state.term_count; i++)
+	{
+		filter->cursors[i].initialized =
+				tp_segment_posting_iterator_init_field(
+						&filter->cursors[i].iterator,
+						filter->reader,
+						filter->state.field_id,
+						filter->state.terms[i].lexeme);
+		filter->cursors[i].iterator.force_copy = true;
+		filter->cursors[i].positioned		   = false;
+		filter->cursors[i].posting			   = NULL;
+	}
+
+	filter->has_last_doc_id = false;
+}
+
+static void
+tp_boolean_filter_free_cursors(TpBooleanFilter *filter)
+{
+	for (int i = 0; i < filter->state.term_count; i++)
+	{
+		if (filter->cursors[i].initialized)
+			tp_segment_posting_iterator_free(&filter->cursors[i].iterator);
+		filter->cursors[i].initialized = false;
+	}
+}
+
+void
+tp_boolean_filter_open_segment(
+		TpBooleanFilter *filter, TpSegmentReader *reader)
+{
+	Assert(filter->reader == NULL);
+
+	filter->reader	= reader;
+	filter->cursors = palloc0(
+			Max(filter->state.term_count, 1) * sizeof(*filter->cursors));
+	tp_boolean_filter_init_cursors(filter);
+}
+
+void
+tp_boolean_filter_close_segment(TpBooleanFilter *filter)
+{
+	if (filter->reader == NULL)
+		return;
+
+	tp_boolean_filter_free_cursors(filter);
+	pfree(filter->cursors);
+	filter->cursors = NULL;
+
+	if (filter->stream != NULL)
+	{
+		tp_boolean_free_candidate_stream(filter->stream);
+		filter->stream = NULL;
+	}
+
+	filter->reader			= NULL;
+	filter->has_last_doc_id = false;
+}
+
+/*
+ * Test one segment-local document.
+ *
+ * The shared term cursors only advance forward, which is what makes
+ * them cheap, so a probe below the previous one restarts them.  Scoring
+ * passes probe in ascending doc ID order and pay nothing; the
+ * candidate-fill pass restarts per term and pays one dictionary lookup
+ * per term per restart.
+ */
+bool
+tp_boolean_filter_segment_matches(TpBooleanFilter *filter, uint32 doc_id)
+{
+	Assert(filter->reader != NULL);
+
+	if (filter->has_last_doc_id && doc_id < filter->last_doc_id)
+	{
+		tp_boolean_filter_free_cursors(filter);
+		tp_boolean_filter_init_cursors(filter);
+	}
+
+	filter->last_doc_id		= doc_id;
+	filter->has_last_doc_id = true;
+
+	/*
+	 * TS_MAYBE is unreachable here: tp_boolean_filter_create() rejected
+	 * every operand tp_boolean_segment_has_term() answers with MAYBE,
+	 * and without a phrase operator TS_execute_ternary() never passes
+	 * ExecPhraseData.
+	 */
+	return tp_boolean_segment_candidate_matches(
+			&filter->state, filter->cursors, doc_id);
+}
+
+static void
+tp_boolean_filter_ensure_stream(TpBooleanFilter *filter)
+{
+	Assert(filter->reader != NULL);
+
+	if (filter->stream == NULL)
+		filter->stream = tp_boolean_create_candidate_stream(
+				&filter->state,
+				filter->reader,
+				GETQUERY(filter->state.query),
+				false);
+}
+
+uint64
+tp_boolean_filter_segment_estimate(TpBooleanFilter *filter)
+{
+	tp_boolean_filter_ensure_stream(filter);
+	return filter->stream->estimate;
+}
+
+bool
+tp_boolean_filter_segment_next(TpBooleanFilter *filter, uint32 *doc_id)
+{
+	tp_boolean_filter_ensure_stream(filter);
+	return tp_boolean_candidate_stream_next(filter->stream, doc_id);
+}
+
+void
+tp_boolean_filter_open_source(TpBooleanFilter *filter, TpDataSource *source)
+{
+	HASHCTL hash_ctl;
+
+	Assert(filter->source_terms == NULL);
+
+	if (source == NULL)
+		return;
+
+	memset(&hash_ctl, 0, sizeof(hash_ctl));
+	hash_ctl.keysize	 = sizeof(ItemPointerData);
+	hash_ctl.entrysize	 = sizeof(TpBooleanFilterSourceEntry);
+	hash_ctl.hcxt		 = CurrentMemoryContext;
+	filter->source_terms = hash_create(
+			"BM25 Boolean Filter Terms",
+			256,
+			&hash_ctl,
+			HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	for (int i = 0; i < filter->state.term_count; i++)
+	{
+		TpPostingData *postings = tp_source_get_postings(
+				source, filter->state.field_id, filter->state.terms[i].lexeme);
+
+		if (postings == NULL)
+			continue;
+
+		for (int32 p = 0; p < postings->count; p++)
+		{
+			TpBooleanFilterSourceEntry *entry;
+			bool						found;
+
+			entry = hash_search(
+					filter->source_terms,
+					&postings->ctids[p],
+					HASH_ENTER,
+					&found);
+			if (!found)
+			{
+				entry->ctid		 = postings->ctids[p];
+				entry->term_mask = 0;
+			}
+			entry->term_mask |= UINT64CONST(1) << i;
+		}
+
+		tp_source_free_postings(source, postings);
+	}
+}
+
+void
+tp_boolean_filter_close_source(TpBooleanFilter *filter)
+{
+	if (filter->source_seq_active)
+	{
+		hash_seq_term(&filter->source_seq);
+		filter->source_seq_active = false;
+	}
+
+	if (filter->source_terms != NULL)
+	{
+		hash_destroy(filter->source_terms);
+		filter->source_terms = NULL;
+	}
+}
+
+bool
+tp_boolean_filter_source_matches(TpBooleanFilter *filter, ItemPointer ctid)
+{
+	TpBooleanFilterSourceEntry *entry;
+	TpBooleanMemtableEval		eval = {
+				  .query = &filter->state,
+	  };
+	uint64 term_mask = 0;
+
+	if (filter->source_terms != NULL)
+	{
+		entry = hash_search(filter->source_terms, ctid, HASH_FIND, NULL);
+		if (entry != NULL)
+			term_mask = entry->term_mask;
+	}
+
+	for (int i = 0; i < filter->state.term_count; i++)
+		filter->term_present[i] = ((term_mask >> i) & 1) != 0;
+	eval.term_present = filter->term_present;
+
+	/* See tp_boolean_filter_segment_matches() on why MAYBE cannot occur. */
+	return TS_execute_ternary(
+				   GETQUERY(filter->state.query),
+				   &eval,
+				   TS_EXEC_PHRASE_NO_POS,
+				   tp_boolean_memtable_has_term) != TS_NO;
+}
+
+uint64
+tp_boolean_filter_source_estimate(TpBooleanFilter *filter)
+{
+	return filter->source_terms != NULL
+				 ? (uint64)hash_get_num_entries(filter->source_terms)
+				 : 0;
+}
+
+void
+tp_boolean_filter_source_rescan(TpBooleanFilter *filter)
+{
+	if (filter->source_seq_active)
+	{
+		hash_seq_term(&filter->source_seq);
+		filter->source_seq_active = false;
+	}
+
+	if (filter->source_terms == NULL)
+		return;
+
+	hash_seq_init(&filter->source_seq, filter->source_terms);
+	filter->source_seq_active = true;
+}
+
+bool
+tp_boolean_filter_source_next(TpBooleanFilter *filter, ItemPointerData *ctid)
+{
+	TpBooleanFilterSourceEntry *entry;
+
+	if (!filter->source_seq_active)
+		return false;
+
+	entry = hash_seq_search(&filter->source_seq);
+	if (entry == NULL)
+	{
+		filter->source_seq_active = false;
+		return false;
+	}
+
+	*ctid = entry->ctid;
 	return true;
 }

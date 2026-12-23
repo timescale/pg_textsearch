@@ -41,6 +41,35 @@ ORDER BY content <@> to_bm25query('hello', 'articles_idx'), id;
 -- Reset search_path
 SET search_path = public;
 
+-- Test 3b: Legacy catalogs still use the unversioned output function.
+-- An index outside the search path must read back as the same index.
+CREATE FUNCTION pg_temp.legacy_query_out(bm25query) RETURNS cstring
+  AS '$libdir/pg_textsearch', 'tpquery_out' LANGUAGE C STRICT;
+CREATE TABLE articles (id int, content text);
+CREATE INDEX articles_idx ON articles USING bm25(content)
+  WITH (text_config='english');
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'docs.articles_idx'))
+    ::text::bm25query = to_bm25query('hello', 'docs.articles_idx')
+    AS legacy_reads_back;
+SELECT to_bm25query('hello', 'docs.articles_idx')::text::bm25query
+    = to_bm25query('hello', 'docs.articles_idx') AS reads_back;
+SET search_path = docs, public;
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'articles_idx'));
+SET search_path = public;
+DROP TABLE articles;
+-- A name that needs quotes, and a dot in the name of a visible index
+CREATE INDEX "Articles.Idx" ON docs.articles USING bm25(content)
+  WITH (text_config='english');
+SELECT to_bm25query('hello', 'docs."Articles.Idx"')::text::bm25query
+    = to_bm25query('hello', 'docs."Articles.Idx"') AS reads_back;
+SET search_path = docs, public;
+SELECT pg_temp.legacy_query_out(to_bm25query('hello', 'docs."Articles.Idx"'))
+    ::text::bm25query = to_bm25query('hello', 'docs."Articles.Idx"')
+    AS legacy_reads_back;
+SET search_path = public;
+DROP INDEX docs."Articles.Idx";
+DROP FUNCTION pg_temp.legacy_query_out(bm25query);
+
 -- Test 4: Table in public schema works with unqualified names
 CREATE TABLE public_articles (
     id SERIAL PRIMARY KEY,
@@ -291,6 +320,12 @@ ORDER BY content OPERATOR(bm25_renamed.<@>) 'target'::text LIMIT 1;
 SET search_path = public;
 SELECT id FROM bm25_renamed.schema_docs
 ORDER BY tags OPERATOR(bm25_renamed.<@>) 'target'::text LIMIT 1;
+-- The typed constructor must not name the schema it was installed in.
+SELECT id FROM bm25_renamed.schema_docs AS schema_docs
+ORDER BY schema_docs OPERATOR(bm25_renamed.<@>)
+    bm25_renamed.bm25_query(
+    'bm25_renamed.schema_text_idx', bm25_renamed.bm25_field('content', 'target', 2))
+LIMIT 1;
 RESET search_path;
 RESET enable_seqscan;
 DROP INDEX bm25_renamed.schema_text_idx;

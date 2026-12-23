@@ -21,6 +21,7 @@
 #include <utils/hsearch.h>
 
 #include "constants.h"
+#include "index/fields.h"
 #include "index/state.h"
 #include "memtable/posting_entry.h"
 
@@ -43,11 +44,16 @@ typedef struct TpPostingList
  * Document length entry for the dshash hash table.
  * Maps document CTID to its length for BM25 calculations.
  */
+typedef struct TpDocLengthKey
+{
+	ItemPointerData ctid;
+	TpFieldId		field_id;
+} TpDocLengthKey;
+
 typedef struct TpDocLengthEntry
 {
-	ItemPointerData ctid;		/* Key: Document heap tuple ID */
-	int32			doc_length; /* Value: Document length (sum of term
-								 * frequencies) */
+	TpDocLengthKey key;
+	int32		   doc_length;
 } TpDocLengthEntry;
 
 /* Array growth multiplier */
@@ -75,7 +81,10 @@ extern void tp_add_document_to_posting_list(
  * that concurrent appliers cannot double-add the same CTID.
  */
 extern bool tp_store_document_length(
-		TpLocalIndexState *local_state, ItemPointer ctid, int32 doc_length);
+		TpLocalIndexState *local_state,
+		ItemPointer		   ctid,
+		TpFieldId		   field_id,
+		int32			   doc_length);
 
 /*
  * Get document length using a pre-attached doclength table.
@@ -83,7 +92,7 @@ extern bool tp_store_document_length(
  * multiple document lengths.
  */
 extern int32 tp_get_document_length_attached(
-		dshash_table *doclength_table, ItemPointer ctid);
+		dshash_table *doclength_table, TpFieldId field_id, ItemPointer ctid);
 
 extern dshash_table *tp_doclength_table_create(dsa_area *area);
 extern dshash_table *

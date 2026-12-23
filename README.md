@@ -8,6 +8,7 @@ Modern ranked text search for Postgres.
 
 - Simple syntax: `ORDER BY content <@> 'search terms'`
 - BM25 ranking with configurable `k1` and `b`
+- Search multiple fields with different weights
 - PostgreSQL text search configurations
 - Expression, partial, and partitioned indexes
 - Fast top-k queries with Block-Max WAND
@@ -117,6 +118,53 @@ LIMIT 5;
 Supported operations:
 - `text <@> 'query'` - Score text against a query (index auto-detected)
 - `text <@> bm25query` - Score text with explicit index specification
+- `row <@> bm25rowquery` - Score a table row through the fields of a named
+  index (see [Multi-Field Ranking](#multi-field-ranking))
+
+### Multi-Field Ranking
+
+On an `articles` table with `title` and `body` text columns, give title
+matches twice the weight of body matches:
+
+```sql
+CREATE INDEX articles_bm25 ON articles USING bm25 (
+    title,
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english');
+
+SELECT a.title, a <@> bm25_query('articles_bm25',
+    bm25_field('title', 'running', 2.0),
+    bm25_field('body', 'running')
+) AS score
+FROM articles AS a
+ORDER BY score
+LIMIT 10;
+```
+
+`bm25_field()` names a field by its index column name, matched exactly.
+A column key keeps the column's name from when the index was built; an
+expression key gets a generated name such as `expr` or `lower`, which you
+can change with `ALTER TABLE articles_bm25 RENAME COLUMN expr TO summary`.
+Here `title` uses the index default (`english`), so `running` also matches
+`run`. `body` uses `simple`, which keeps the two words distinct.
+
+A match in either field counts. `<@>` returns the negative sum of the
+weighted BM25 scores. Weights default to 1 and must be finite and
+nonnegative. A weight of 0 still includes matches.
+
+The left operand is the table row, written as the table name or its alias.
+`bm25_query()` returns a `bm25rowquery`; `to_bm25query()` returns a scalar
+`bm25query` for a text or text array operand. Give `bm25_query()` a literal
+index name; search text can be a parameter. If the `ORDER BY` query value
+isn't visible at planning time (for example, a generic plan parameter),
+the planner can bind it only when there is exactly one eligible BM25
+index. A whole-row reference requires `SELECT` on every table column.
+
+Two or more `bm25_field()` clauses require an ordered BM25 index scan,
+even if they search the same field. If the query fails on a small table,
+[check the plan](#verifying-index-usage) for an `Index Scan` with `Order By`.
+Standalone scoring supports one clause. See
+[how scores are calculated](ARCHITECTURE.md#ranking-and-standalone-scoring).
 
 ### Boolean Filtering
 
@@ -149,16 +197,19 @@ Combine Boolean filtering and BM25 ranking in a single ordered index scan:
 
 ```sql
 SELECT * FROM documents
-WHERE content @@ to_tsquery('english', 'postgres & search')
+WHERE content @@ to_tsquery('english', 'database & !mysql')
 ORDER BY content <@> 'postgres search'
 LIMIT 10;
 ```
 
-The ordered fast path requires constant queries whose Boolean predicate
-guarantees that every match contains a ranking term. Other forms, including
-generic plans with unknown query terms, use PostgreSQL filtering and sorting
-so that zero-score matches are retained. Phrase, prefix, and weight
-restrictions may require heap rechecks.
+With a search string or `to_bm25query()`, Boolean predicates and ranking terms
+are independent, including in prepared queries. Matches without ranking terms
+score zero and follow ranked matches. Phrase, prefix, and weight restrictions
+may require heap rechecks.
+
+With `bm25_query()`, the scan can apply one `@@` filter on one field.
+Use exact terms and require at least one positive match. Rows that pass
+the filter without matching a ranking term score zero.
 
 ### Verifying Index Usage
 
@@ -379,15 +430,14 @@ SELECT * FROM documents ORDER BY content <@> 'search terms' LIMIT 10;
 ```
 
 Prefer this direct ordered query over materializing matches and then scoring
-and sorting them. With constant queries whose Boolean predicate guarantees
-a ranking term, filtering can run inside the ranked scan; selective
+and sorting them. Boolean filtering runs inside the ranked scan; selective
 conditions can drive it from matching postings.
 
 | Query shape | Expected work |
 |---|---|
 | Ranked search, small `LIMIT` | BMW can skip noncompetitive blocks |
 | Selective ranked `@@` filter | Can seek to Boolean candidates |
-| Unproven or generic ranked `@@` | Fallback retains zero-score matches |
+| Independent or generic ranked `@@` | Ordered scan retains zero-score matches |
 | Counts or exhaustive retrieval | Must visit all matching candidates |
 | Phrase, prefix, or weight restriction | May retokenize rows for rechecks |
 | Other filters on a BM25 scan | Post-filtering may require deeper scoring |
@@ -396,9 +446,9 @@ conditions can drive it from matching postings.
 A small `LIMIT` does not guarantee little work. Very common terms, broad
 filters, or too few qualifying rows can limit score-based pruning. Phrase
 counts can be expensive even when only a few rows ultimately match.
-Prefix conditions on eligible scans retain ranked traversal and heap rechecks.
-Ranked queries with more than 64 exact Boolean term operands use a planner
-fallback or heap rechecks instead of internal predicate filtering.
+Prefix conditions retain ranked traversal and heap rechecks. Ranked queries
+with more than 64 exact Boolean term operands use heap rechecks instead of
+internal predicate filtering.
 Check `EXPLAIN` for an ordered BM25 index scan rather than standalone scoring
 followed by a sort; see [verifying index usage](#verifying-index-usage).
 
@@ -589,15 +639,26 @@ Parent index names use the scored row's leaf partition, including for
 standalone scoring. Score rows where the partitioned table is scanned, before
 grouping or set operations; otherwise, name a leaf index explicitly.
 
+PostgreSQL can reuse a partition index without checking `k1`, `b` or each
+field's `text_config`. Recreate mismatched indexes before creating the
+parent index or attaching a partition or index. If you use
+`CREATE INDEX ... ON ONLY`, attach every partition's index before querying
+the parent.
+
 ### Token and Document Limits
 
 PostgreSQL ignores lexemes longer than 2047 bytes. This mainly affects base64
 data, long URLs, and concatenated identifiers.
 
-pg_textsearch splits raw inputs larger than 256KB at whitespace or
+pg_textsearch splits raw inputs larger than 256 KiB at whitespace or
 multibyte-character boundaries before tokenization, then merges the term
-frequencies. Text arrays are flattened with spaces before this processing and
-do not preserve element boundaries.
+frequencies. PostgreSQL applies its `tsvector` position limits per chunk,
+so a single `to_tsvector()` call can give different counts and scores.
+Text arrays are flattened with spaces before this processing and do not
+preserve element boundaries.
+
+If a term occurs more than 65,535 times across all chunks of one field in a
+document, its count is capped at 65,535.
 
 ### PL/pgSQL and Stored Procedures
 
@@ -680,6 +741,7 @@ encounter a conflict,
 
 Version | Highlights
 --- | ---
+[`v1.6.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.1) | Restore cached BM25 scores for correlated filters
 [`v1.6.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.0) | Ranked Boolean filter pushdown, PostgreSQL 19 support, and planner, scoring, and cache fixes
 [`v1.5.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.5.1) | Fix concurrent spill/merge corruption, expression indexes, and maintenance without the extension
 [`v1.5.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.5.0) | Background compaction, Boolean and phrase queries, and faster builds and scans

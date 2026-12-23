@@ -38,11 +38,11 @@ SELECT title, content, content <@> to_bm25query('database', 'articles_tapir_idx'
 FROM articles
 ORDER BY content <@> 'database'
 LIMIT 5;
-                                QUERY PLAN                                
---------------------------------------------------------------------------
+                                               QUERY PLAN                                               
+--------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using articles_tapir_idx on articles
-         Order By: (content <@> 'articles_tapir_idx:database'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.articles_tapir_idx:database'::bm25query)
 (3 rows)
 
 SELECT title, content, ROUND((content <@> to_bm25query('database', 'articles_tapir_idx'))::numeric, 4) as score
@@ -65,11 +65,11 @@ SELECT title, content, content <@> to_bm25query('machine learning', 'articles_ta
 FROM articles
 ORDER BY content <@> 'machine learning'
 LIMIT 3;
-                                    QUERY PLAN                                    
-----------------------------------------------------------------------------------
+                                                   QUERY PLAN                                                   
+----------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using articles_tapir_idx on articles
-         Order By: (content <@> 'articles_tapir_idx:machine learning'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.articles_tapir_idx:machine learning'::bm25query)
 (3 rows)
 
 SELECT title, content, ROUND((content <@> to_bm25query('machine learning', 'articles_tapir_idx'))::numeric, 4) as score
@@ -91,11 +91,11 @@ FROM articles
 WHERE category = 'technology'
 ORDER BY content <@> 'search algorithms'
 LIMIT 10;
-                                    QUERY PLAN                                     
------------------------------------------------------------------------------------
+                                                   QUERY PLAN                                                    
+-----------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using articles_tapir_idx on articles
-         Order By: (content <@> 'articles_tapir_idx:search algorithms'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.articles_tapir_idx:search algorithms'::bm25query)
          Filter: (category = 'technology'::text)
 (4 rows)
 
@@ -142,11 +142,11 @@ SELECT title, content, content <@> to_bm25query('database optimization', 'articl
 FROM articles
 ORDER BY content <@> 'database optimization'
 LIMIT 10;
-                                      QUERY PLAN                                       
----------------------------------------------------------------------------------------
+                                                     QUERY PLAN                                                      
+---------------------------------------------------------------------------------------------------------------------
  Limit
    ->  Index Scan using articles_tapir_idx on articles
-         Order By: (content <@> 'articles_tapir_idx:database optimization'::bm25query)
+         Order By: (content <@> 'pg_textsearch.query.v2:public.articles_tapir_idx:database optimization'::bm25query)
 (3 rows)
 
 SELECT title, content, ROUND((content <@> to_bm25query('database optimization', 'articles_tapir_idx'))::numeric, 4) as score

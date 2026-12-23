@@ -24,7 +24,8 @@ DATA = sql/pg_textsearch--1.7.0-dev.sql \
        sql/pg_textsearch--1.4.0--1.5.0.sql \
        sql/pg_textsearch--1.5.0--1.5.1.sql \
        sql/pg_textsearch--1.5.1--1.6.0.sql \
-       sql/pg_textsearch--1.6.0--1.7.0-dev.sql
+       sql/pg_textsearch--1.6.0--1.6.1.sql \
+       sql/pg_textsearch--1.6.1--1.7.0-dev.sql
 
 # Source files organized by directory
 OBJS = \
@@ -33,8 +34,11 @@ OBJS = \
 	src/access/handler.obj \
 	src/access/build.obj \
 	src/access/build_context.obj \
+	src/access/build_merge.obj \
 	src/access/build_parallel.obj \
 	src/access/compaction_api.obj \
+	src/access/boolean.obj \
+	src/access/rls.obj \
 	src/access/scan.obj \
 	src/access/vacuum.obj \
 	src/memtable/arena.obj \
@@ -49,6 +53,7 @@ OBJS = \
 	src/memtable/scan.obj \
 	src/memtable/stringtable.obj \
 	src/segment/segment.obj \
+	src/segment/graph_snapshot.obj \
 	src/segment/dictionary.obj \
 	src/segment/scan.obj \
 	src/segment/merge.obj \
@@ -64,7 +69,9 @@ OBJS = \
 	src/types/array.obj \
 	src/types/vector.obj \
 	src/types/query.obj \
+	src/index/compaction_job.obj \
 	src/index/compaction_request.obj \
+	src/index/fields.obj \
 	src/index/state.obj \
 	src/index/registry.obj \
 	src/index/metapage.obj \
@@ -74,6 +81,8 @@ OBJS = \
 	src/index/source.obj \
 	src/planner/hooks.obj \
 	src/planner/cost.obj \
+	src/planner/row_score.obj \
+	src/debug/injection.obj \
 	src/debug/dump.obj
 
 # Shared library target

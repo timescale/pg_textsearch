@@ -54,4 +54,48 @@ DELETE FROM large_docs WHERE id IN (2, 4);
 VACUUM large_docs;
 
 DROP TABLE large_docs;
+
+-- Each full chunk contributes 254 positions. A term's merged count in one
+-- field saturates at 65,535 in builds and writes; other terms, fields and
+-- the field length keep their real values.
+CREATE TABLE large_tf (id int, title text, body text);
+INSERT INTO large_tf VALUES
+    (1, 'x', repeat(rpad(repeat('x ', 254), 262144, ' '), 258)
+             || repeat('x ', 4) || 'y');
+CREATE INDEX large_tf_idx ON large_tf USING bm25 (title, body)
+    WITH (text_config = 'simple', b = 0);
+INSERT INTO large_tf VALUES
+    (2, 'x', repeat(rpad(repeat('x ', 254), 262144, ' '), 258)
+             || repeat('x ', 3) || 'y'),
+    (3, 'x', repeat(rpad(repeat('x ', 254), 262144, ' '), 260) || 'y'),
+    (4, 'x', 'x y');
+SET enable_seqscan = off;
+SELECT string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
+       AS unspilled
+FROM (SELECT id, large_tf <@> bm25_query('large_tf_idx', bm25_field('body', 'x'))
+                 AS score
+      FROM large_tf ORDER BY score LIMIT 10) s \gset
+-- The spill merges the compressed build segment into an uncompressed one,
+-- which the dump can read.
+SET pg_textsearch.compress_segments = off;
+SELECT bm25_spill_index('large_tf_idx') AS spilled \gset
+SELECT string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
+       AS spilled_scores,
+       string_agg(id || ':' || round(-score::numeric, 4), ' ' ORDER BY id)
+           = :'unspilled' AS spill_kept_scores
+FROM (SELECT id, large_tf <@> bm25_query('large_tf_idx', bm25_field('body', 'x'))
+                 AS score
+      FROM large_tf ORDER BY score LIMIT 10) s;
+RESET enable_seqscan;
+SELECT field_id, total_tokens
+FROM bm25_test_metapage_fields('large_tf_idx')
+ORDER BY field_id;
+SELECT m[1] AS field, m[2] AS lexeme, m[3] AS max_tf, m[4] AS postings
+FROM regexp_matches(
+         bm25_dump_index('large_tf_idx'),
+         'field=(\d) ''(\w+) *'' [^\n]*\n *Block 0: [^\n]*max_tf=(\d+)'
+         '[^\n]*\n *Postings: ([^\n]*?) *\n',
+         'g') AS m;
+RESET pg_textsearch.compress_segments;
+DROP TABLE large_tf;
 DROP EXTENSION pg_textsearch CASCADE;

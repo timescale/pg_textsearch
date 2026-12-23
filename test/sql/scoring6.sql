@@ -86,6 +86,16 @@ ORDER BY content <@> 'world', id;
 -- Validate BM25 scoring for 'world' (incremental)
 SELECT validate_bm25_scoring('scoring6_incr', 'content', 'scoring6_incr_idx', 'world', 'english', 1.2, 0.75) as world_incr_valid;
 
+-- The exhaustive field-aware scorer is the correctness oracle for BM25
+-- ranking.  On a single-field index it must reproduce the index scan's
+-- ranking exactly; <@> exposes the negation of the oracle's positive
+-- score, so the orders coincide and the values negate.
+SELECT validate_field_oracle_vs_index('scoring6_bulk', 'content',
+    'scoring6_bulk_idx', 'hello', 'english', 10) as hello_bulk_oracle;
+
+SELECT validate_field_oracle_vs_index('scoring6_incr', 'content',
+    'scoring6_incr_idx', 'world', 'english', 10) as world_incr_oracle;
+
 -- Cleanup
 DROP TABLE scoring6_bulk CASCADE;
 DROP TABLE scoring6_incr CASCADE;

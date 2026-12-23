@@ -461,4 +461,73 @@ RESET enable_indexscan;
 
 DROP TABLE leaf_parent CASCADE;
 RESET enable_seqscan;
+
+-- An unattached leaf index stands in for the partitioned index only when it
+-- is scored like the attached leaf index.
+CREATE TABLE pt(id int, title text) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100);
+INSERT INTO pt VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (4, 'walking only');
+CREATE INDEX pt_idx ON pt USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX pt1_extra ON pt1 USING bm25 (title)
+    WITH (text_config = 'english');
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE pt_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM pt ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+DROP INDEX pt1_extra;
+CREATE INDEX pt1_simple ON pt1 USING bm25 (title)
+    WITH (text_config = 'simple');
+EXPLAIN (COSTS OFF) EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+-- Before the fix, this returned only row 2, scored by pt1_simple.
+\set VERBOSITY sqlstate
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+\set VERBOSITY default
+DEALLOCATE pt_q;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+DROP TABLE pt;
+
+-- A partitioned index created ON ONLY its table stays invalid until every
+-- partition's index is attached.
+CREATE TABLE pt(id int, title text) PARTITION BY RANGE (id);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10);
+CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (10) TO (20);
+INSERT INTO pt VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (11, 'run run'), (12, 'walking only');
+CREATE INDEX pt_idx ON ONLY pt USING bm25 (title)
+    WITH (text_config = 'english');
+CREATE INDEX pt1_idx ON pt1 USING bm25 (title)
+    WITH (text_config = 'english');
+CREATE INDEX pt2_idx ON pt2 USING bm25 (title)
+    WITH (text_config = 'english');
+ALTER INDEX pt_idx ATTACH PARTITION pt1_idx;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'pt_idx'::regclass;
+-- Before the fix, these three plans each raised a different, less specific
+-- error.
+SELECT id FROM pt
+ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+SET enable_seqscan = off;
+SELECT id FROM pt
+ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+SET plan_cache_mode = force_generic_plan;
+PREPARE pt_q(bm25query) AS
+    SELECT id FROM pt ORDER BY title <@> $1, id LIMIT 10;
+EXECUTE pt_q(to_bm25query('run', 'pt_idx'));
+DEALLOCATE pt_q;
+RESET plan_cache_mode;
+RESET enable_seqscan;
+-- The attached partition still scores its own rows.
+SELECT id, round((title <@> to_bm25query('run', 'pt_idx'))::numeric, 4) AS s
+FROM pt1 ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+ALTER INDEX pt_idx ATTACH PARTITION pt2_idx;
+SELECT indisvalid FROM pg_index WHERE indexrelid = 'pt_idx'::regclass;
+SELECT id, round((title <@> to_bm25query('run', 'pt_idx'))::numeric, 4) AS s
+FROM pt ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
+DROP TABLE pt;
 DROP EXTENSION pg_textsearch CASCADE;
