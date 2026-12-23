@@ -1077,7 +1077,25 @@ tpquery_out(PG_FUNCTION_ARGS)
 		PG_RETURN_CSTRING(pstrdup(text));
 	name = get_rel_name(query->index_oid);
 	if (name != NULL)
+	{
+		/*
+		 * Qualify names outside the search path and names with dots, which
+		 * the unversioned input otherwise treats as schema separators.
+		 */
+		if (!RelationIsVisible(query->index_oid) || strchr(name, '.') != NULL)
+		{
+			char *namespace_name = get_namespace_name(
+					get_rel_namespace(query->index_oid));
+			char *qualified_name =
+					quote_qualified_identifier(namespace_name, name);
+
+			pfree(name);
+			if (namespace_name)
+				pfree(namespace_name);
+			name = qualified_name;
+		}
 		PG_RETURN_CSTRING(psprintf("%s:%s", name, text));
+	}
 	PG_RETURN_CSTRING(psprintf("[oid=%u]:%s", query->index_oid, text));
 }
 
