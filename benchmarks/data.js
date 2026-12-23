@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798008704199,
+  "lastUpdate": 1798008709059,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -166957,6 +166957,38 @@ window.BENCHMARK_DATA = {
           {
             "name": "msmarco_gin_concurrent - Concurrent Insert Time",
             "value": 664066.491089,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "794a198fc979d61713a3960a274f11f026255d98",
+          "message": "Generalize Boolean pushdown for ranked queries (#629)\n\nAllow ordered BM25 scans with independent Boolean predicates and ranking\nterms,\nincluding prepared queries and zero-score matches.\n\nPreserve BMW pruning and bound candidate traversal. Constant predicates\nthat\nBMW cannot filter (unanchored prefix or weighted operands, or more than\n64\noperands) keep unordered plans. Add regressions for nested predicates,\nruntime\nkeys, and storage transitions.",
+          "timestamp": "2026-12-22T23:37:56Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/794a198fc979d61713a3960a274f11f026255d98"
+        },
+        "date": 1798008708322,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "msmarco_gin_concurrent - Index Build Time",
+            "value": 0.657,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_gin_concurrent - Concurrent Insert Time",
+            "value": 1217136.962689,
             "unit": "ms"
           }
         ]
