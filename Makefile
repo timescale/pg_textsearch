@@ -247,6 +247,24 @@ test-durable:
 	@echo "Running managed pg_durable compaction tests..."
 	@cd test/scripts && ./durable_compaction.sh
 
+# SQL regression tests under Valgrind memcheck.  Requires a server built
+# with -DUSE_VALGRIND (.github/scripts/build-postgres-valgrind.sh); run
+# "make install" against it first.  Override VALGRIND_TESTS to run a
+# subset and VALGRIND_JOBS to run several clusters in parallel.
+# The slowest tests are queued first so parallel clusters finish together.
+# VALGRIND_SKIP holds tests whose wall-clock deadlines cannot survive
+# Valgrind's slowdown (bmw_skip_advance) or that take many hours under it
+# (multi_field_ranking's 10k-rescan loops); name them in VALGRIND_TESTS to
+# run them anyway.
+VALGRIND_SLOW = parallel_build large_documents parallel_build_merge \
+	vacuum_extended parallel_build_hot_root
+VALGRIND_SKIP = bmw_skip_advance multi_field_ranking
+VALGRIND_TESTS ?= preload $(VALGRIND_SLOW) \
+	$(filter-out preload $(VALGRIND_SLOW) $(VALGRIND_SKIP),$(REGRESS))
+.PHONY: test-valgrind
+test-valgrind:
+	@PG_CONFIG="$(PG_CONFIG)" bash test/scripts/valgrind.sh $(VALGRIND_TESTS)
+
 installcheck: test-replication-transport test-segment-io-limits \
 	test-bmw-traversal \
 	test-compression test-mixed-update-query-benchmark \
@@ -280,7 +298,7 @@ test-local: install
 clean: clean-test-dirs
 
 clean-test-dirs:
-	@rm -rf tmp_check_shared coverage-html coverage.info
+	@rm -rf tmp_check_shared tmp_valgrind coverage-html coverage.info
 	@find . -name "*.gcda" -delete 2>/dev/null || true
 	@find . -name "*.gcno" -delete 2>/dev/null || true
 	@$(MAKE) -C test/modules/pg_textsearch_test \
@@ -558,6 +576,7 @@ help:
 	@echo "  make test-chinese     - Run Chinese tokenization test (needs zhparser)"
 	@echo "  make test-reindex     - Run multi-backend reindex regression tests (issue #390)"
 	@echo "  make test-durable     - Run managed pg_durable compaction tests"
+	@echo "  make test-valgrind    - Run SQL tests under Valgrind (needs a USE_VALGRIND server)"
 	@echo "  make test-cross-database-registry - Run issue #464 registry regression"
 	@echo "  make test-drop-rollback - Run multi-backend DROP rollback regression"
 	@echo "  make test-timescaledb-owner - Run optional TimescaleDB ownership regression"

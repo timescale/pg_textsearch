@@ -252,8 +252,10 @@ tp_write_parallel_build_merge(
 	refs_file			= BufFileCreateTemp(false);
 	skips_file			= BufFileCreateTemp(false);
 	dict_entries_file	= BufFileCreateTemp(false);
-	term_refs			= palloc_extended(
-			  num_sources * sizeof(TpTermSegmentRef), MCXT_ALLOC_HUGE);
+	/* Zeroed: struct padding is spooled to refs_file verbatim. */
+	term_refs = palloc_extended(
+			num_sources * sizeof(TpTermSegmentRef),
+			MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 	copy_buffer = palloc(TP_BUILD_MERGE_COPY_BUFFER_SIZE);
 
 	/*
