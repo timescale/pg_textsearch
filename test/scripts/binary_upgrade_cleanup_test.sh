@@ -31,7 +31,7 @@ make()
 	echo 12345 > "$WORK_DIR/data/postmaster.pid"
 	echo replaced > "$TEST_ROOT/share/extension/pg_textsearch.control"
 	echo replaced > "$TEST_ROOT/lib/pg_textsearch.so"
-	echo replaced > "$TEST_ROOT/share/extension/pg_textsearch--1.6.1.sql"
+	echo replaced > "$TEST_ROOT/share/extension/pg_textsearch--1.7.0.sql"
 	if [[ "$OUTCOME" == term ]]; then
 		kill -TERM "$BASHPID"
 	else
@@ -53,13 +53,13 @@ for OUTCOME in term error; do
 	TEST_ROOT="$TEST_DIR/$OUTCOME"
 	export TEST_ROOT
 	mkdir -p "$TEST_ROOT"/{bin,lib,old-source,share/extension}
-	printf "default_version = '1.6.1'\n" \
+	printf "default_version = '1.7.0'\n" \
 		> "$TEST_ROOT/old-source/pg_textsearch.control"
-	printf "default_version = '1.7.0'\n" > "$TEST_ROOT/control"
+	printf "default_version = '1.8.0-dev'\n" > "$TEST_ROOT/control"
 	echo 'current binary' > "$TEST_ROOT/library"
 	echo 'original SQL' > "$TEST_ROOT/catalog"
 	EXTENSION_DIR="$TEST_ROOT/share/extension"
-	SQL_FILE="$EXTENSION_DIR/pg_textsearch--1.6.1.sql"
+	SQL_FILE="$EXTENSION_DIR/pg_textsearch--1.7.0.sql"
 	cp "$TEST_ROOT/control" "$EXTENSION_DIR/pg_textsearch.control"
 	cp "$TEST_ROOT/library" "$TEST_ROOT/lib/pg_textsearch.so"
 	if [[ "$OUTCOME" == term ]]; then

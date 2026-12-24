@@ -96,7 +96,7 @@ EOF
         "${TEST_DB}"
 
     run_sql_quiet "CREATE EXTENSION pg_textsearch
-                       VERSION '1.7.0';"
+                       VERSION '1.8.0-dev';"
 }
 
 run_sql() {
