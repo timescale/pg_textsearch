@@ -1,6 +1,6 @@
 EXTENSION = pg_textsearch
 EXTVERSION = $(shell awk -F"'" '/default_version/ {print $$2}' pg_textsearch.control)
-DATA = sql/pg_textsearch--1.7.0.sql \
+DATA = sql/pg_textsearch--1.8.0-dev.sql \
        sql/pg_textsearch--0.0.1--0.0.2.sql \
        sql/pg_textsearch--0.0.2--0.0.3.sql \
        sql/pg_textsearch--0.0.3--0.0.4.sql \
@@ -25,7 +25,8 @@ DATA = sql/pg_textsearch--1.7.0.sql \
        sql/pg_textsearch--1.5.0--1.5.1.sql \
        sql/pg_textsearch--1.5.1--1.6.0.sql \
        sql/pg_textsearch--1.6.0--1.6.1.sql \
-       sql/pg_textsearch--1.6.1--1.7.0.sql
+       sql/pg_textsearch--1.6.1--1.7.0.sql \
+       sql/pg_textsearch--1.7.0--1.8.0-dev.sql
 
 # Source files organized by directory
 OBJS = \
