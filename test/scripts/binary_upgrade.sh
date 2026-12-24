@@ -119,6 +119,8 @@ case "$OLD_VERSION" in
   1.6.1)
     patches=(ranked-boolean-generic-plan)
     ;;
+  1.7.0)
+    ;;
   *)
     echo "Unsupported historical suite: $OLD_VERSION" >&2
     exit 1
