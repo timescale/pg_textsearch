@@ -741,6 +741,7 @@ encounter a conflict,
 
 Version | Highlights
 --- | ---
+[`v1.7.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.7.0) | Multi-field BM25 indexes, faster top-k and Boolean-filtered ranked queries, and `pg_upgrade`-safe text search configs
 [`v1.6.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.1) | Restore cached BM25 scores for correlated filters
 [`v1.6.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.0) | Ranked Boolean filter pushdown, PostgreSQL 19 support, and planner, scoring, and cache fixes
 [`v1.5.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.5.1) | Fix concurrent spill/merge corruption, expression indexes, and maintenance without the extension
