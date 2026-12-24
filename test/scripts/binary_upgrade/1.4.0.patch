@@ -22,7 +22,7 @@
   bm25_spill_index 
  ------------------
 -               13
-+               19
++               17
  (1 row)
  
  -- Now we have: compressed segment, uncompressed segment, compressed segment
@@ -33,7 +33,7 @@
   bm25_spill_index 
  ------------------
 -               10
-+               14
++               13
  (1 row)
  
  -- ORDER BY score LIMIT triggers BMW seek path on segments

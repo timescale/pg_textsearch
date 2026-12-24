@@ -275,6 +275,50 @@ RESET pg_textsearch.bulk_load_threshold;
 RESET pg_textsearch.memtable_pages_threshold;
 DROP TABLE merge_starve CASCADE;
 
+-- Interleaved sources each exceed the former 1024-offset window.
+-- Merging preserves entire zero-df blocks and their prefix/dump behavior.
+SET client_min_messages = warning;
+SET default_text_search_config = 'simple';
+CREATE TABLE dict_dead (id integer PRIMARY KEY, content text);
+CREATE INDEX dict_dead_idx ON dict_dead USING bm25(content)
+    WITH (text_config='simple', compaction='manual');
+DO $$
+BEGIN
+    FOR batch IN 1..2 LOOP
+        INSERT INTO dict_dead
+        SELECT batch * 3000 + term,
+               'deadprefix' || lpad(((term - 1) * 2 + batch - 1)::text, 5, '0')
+        FROM generate_series(1, 2050) term;
+        INSERT INTO dict_dead VALUES (batch * 3000 + 2051, 'keepalive');
+        PERFORM bm25_spill_index('dict_dead_idx');
+    END LOOP;
+END
+$$;
+DELETE FROM dict_dead WHERE id % 3000 <= 2050;
+VACUUM dict_dead;
+DO $$
+DECLARE
+    dump text;
+BEGIN
+    PERFORM bm25_force_merge('dict_dead_idx');
+    dump := bm25_dump_index('dict_dead_idx');
+    IF dump !~ 'Terms: 4101' OR dump !~ 'docs= *0, blocks= *0' THEN
+        RAISE EXCEPTION 'merged zero-df dictionary lost terms: %', dump;
+    END IF;
+    IF (SELECT count(*) FROM dict_dead
+        WHERE content @@ to_tsquery('simple', 'deadprefix:*')) <> 0 THEN
+        RAISE EXCEPTION 'dead dictionary prefix returned documents';
+    END IF;
+    IF NOT validate_index_vs_standalone(
+            'dict_dead', 'content', 'dict_dead_idx', 'keepalive', 10) THEN
+        RAISE EXCEPTION 'merged dictionary BMW/exhaustive mismatch';
+    END IF;
+END
+$$;
+DROP TABLE dict_dead;
+RESET default_text_search_config;
+RESET client_min_messages;
+
 -- Cleanup
 DROP TABLE merge_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

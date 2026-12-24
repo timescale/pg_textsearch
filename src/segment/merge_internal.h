@@ -13,6 +13,7 @@
 
 #include <storage/buffile.h>
 
+#include "segment/dictionary.h"
 #include "segment/io.h"
 #include "segment/segment.h"
 
@@ -21,16 +22,14 @@
  */
 typedef struct TpMergeSource
 {
-	TpSegmentReader *reader;		 /* Segment reader */
-	uint32			 current_idx;	 /* Current term index in dictionary */
-	uint32			 num_terms;		 /* Total terms in this segment */
-	TpFieldId		 field_id;		 /* Field ID of current_term */
-	char			*current_term;	 /* Current term text (palloc'd) */
-	TpDictEntry		 current_entry;	 /* dictionary entry */
-	bool			 exhausted;		 /* True if no more terms */
-	uint32			*string_offsets; /* Cached string offsets array */
-	uint32			 string_offsets_start;
-	uint32			 string_offsets_count;
+	TpSegmentReader *reader;		/* Segment reader */
+	uint32			 current_idx;	/* Current term index in dictionary */
+	uint32			 num_terms;		/* Total terms in this segment */
+	TpFieldId		 field_id;		/* Field ID of current_term */
+	char			*current_term;	/* Current term text (palloc'd) */
+	TpDictEntry		 current_entry; /* dictionary entry */
+	bool			 exhausted;		/* True if no more terms */
+	TpDictCursor	*cursor;		/* Caller-owned dictionary traversal */
 } TpMergeSource;
 
 /*
@@ -84,17 +83,6 @@ typedef struct TpMergeDocMapping
 	uint32 **old_to_new; /* old_to_new[src_idx][old_doc_id] = new */
 	int		 num_sources;
 } TpMergeDocMapping;
-
-/*
- * Per-term block info for merge output.
- */
-typedef struct MergeTermBlockInfo
-{
-	uint64 posting_offset;	 /* Offset where postings were written */
-	uint32 block_count;		 /* Number of blocks for this term */
-	uint32 doc_freq;		 /* Document frequency */
-	uint32 skip_entry_start; /* Index into skip entries array */
-} MergeTermBlockInfo;
 
 /* Forward declaration */
 struct TpDocMapBuilder;

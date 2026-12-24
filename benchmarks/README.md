@@ -331,6 +331,25 @@ python3 -m unittest discover -s benchmarks/runner -v
 
 ## Datasets
 
+### Dictionary size model (no database required)
+
+From the repository root, use Python 3 to estimate dictionary bytes:
+
+```bash
+terms="$(mktemp)"
+printf '0,cat,12\n0,cats,3\n1,cat,0\n' > "$terms"
+python3 benchmarks/dictionary_size.py "$terms"
+rm "$terms"
+```
+
+Input is headerless UTF-8 CSV: `field_id,lexeme,doc_freq`. Use PostgreSQL
+lexemes, sorted uniquely by two-byte big-endian field ID and lexeme bytes;
+field IDs must fit uint16 and frequencies uint32. Zero frequencies are kept.
+The JSON separates text from metadata. It estimates dictionary bytes only,
+excluding the baseline's separate field boundaries and physical page
+overhead; it doesn't measure a whole index or latency. Only 64-term blocks
+are implemented. Other encodings and block sizes are comparisons.
+
 ### Multi-Field SQL Gold Set (No Download)
 
 Five queries over eight documents check field weights, stemming, empty

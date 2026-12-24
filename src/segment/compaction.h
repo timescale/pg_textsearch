@@ -72,3 +72,5 @@ extern void tp_publish_prepared_segment_replacement(
 
 extern void
 tp_force_compact(struct TpLocalIndexState *index_state, Relation index);
+
+extern char *tp_test_dictionary_merge_bound(Relation index);

@@ -17,6 +17,7 @@
 #include <storage/lock.h>
 #include <storage/lwlock.h>
 #include <storage/proc.h>
+#include <utils/builtins.h>
 #include <utils/hsearch.h>
 #include <utils/timestamp.h>
 
@@ -27,6 +28,7 @@
 #include "index/state.h"
 #include "segment/alive_bitset.h"
 #include "segment/compaction.h"
+#include "segment/dictionary.h"
 #include "segment/fieldnorm.h"
 #include "segment/format.h"
 #include "segment/graph_snapshot.h"
@@ -44,7 +46,7 @@ typedef struct TpSegmentEstimate
 	uint64 docs;
 	uint64 terms;
 	uint16 field_count;
-	uint64 string_bytes;
+	uint64 lexeme_bytes;
 	uint64 postings;
 	uint64 skip_entries;
 	uint64 pages;
@@ -313,6 +315,8 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 	uint64 entries_per_index_page;
 	uint64 index_pages;
 	uint64 total_pages;
+	uint64 dictionary_data;
+	uint64 dictionary_blocks;
 
 	*representable = true;
 	if (estimate->field_count == 0 || estimate->field_count > INDEX_MAX_KEYS ||
@@ -323,12 +327,17 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 		return true;
 	}
 
-	if (!tp_u64_add(bytes, sizeof(uint32), &bytes) ||
-		!tp_u64_multiply(estimate->terms, sizeof(uint32), &contribution) ||
-		!tp_u64_add(bytes, contribution, &bytes) ||
-		!tp_u64_add(bytes, estimate->string_bytes, &bytes) ||
+	/* No prefix sharing, two field bytes and three five-byte varints/key. */
+	if (!tp_u64_multiply(estimate->terms, 2 + 15, &dictionary_data) ||
+		!tp_u64_add(
+				dictionary_data, estimate->lexeme_bytes, &dictionary_data) ||
+		!tp_u64_round_up_divide(
+				estimate->terms, TP_DICT_BLOCK_TERMS, &dictionary_blocks) ||
 		!tp_u64_multiply(
-				estimate->terms, sizeof(TpDictEntry), &contribution) ||
+				dictionary_blocks,
+				sizeof(TpDictBlockIndexEntry),
+				&contribution) ||
+		!tp_u64_add(bytes, dictionary_data, &bytes) ||
 		!tp_u64_add(bytes, contribution, &bytes) ||
 		!tp_u64_multiply(
 				estimate->postings, sizeof(TpBlockPosting), &contribution) ||
@@ -338,7 +347,7 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 		!tp_u64_add(bytes, contribution, &bytes) ||
 		!tp_u64_multiply(
 				estimate->field_count,
-				sizeof(TpSegmentFieldStats) + sizeof(uint32),
+				sizeof(TpSegmentFieldStats),
 				&contribution) ||
 		!tp_u64_add(bytes, contribution, &bytes))
 		return false;
@@ -375,7 +384,7 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 
 	if (!tp_document_count_fits(estimate->docs) ||
 		estimate->terms > TP_MAX_DICTIONARY_TERMS ||
-		estimate->string_bytes > TP_MAX_STRING_POOL_BYTES ||
+		dictionary_data > TP_MAX_DICT_DATA_BYTES ||
 		estimate->skip_entries > TP_MAX_GROWABLE_CAPACITY ||
 		data_pages > PG_UINT32_MAX || total_pages >= InvalidBlockNumber)
 		*representable = false;
@@ -391,26 +400,30 @@ tp_collect_source_estimate(
 {
 	TpSegmentHeader *header = reader->header;
 	bool			 representable;
-
-	if (header->entries_offset < header->strings_offset)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("segment at block %u has reversed string offsets",
-						source->root)));
+	TpDictCursor	*cursor;
+	TpTermKey		 key;
+	TpDictEntry		 entry;
 
 	source->estimate.docs		  = header->num_docs;
 	source->estimate.terms		  = header->num_terms;
 	source->estimate.field_count  = header->field_count;
-	source->estimate.string_bytes = header->entries_offset -
-									header->strings_offset;
-	source->estimate.pages = header->num_pages;
+	source->estimate.lexeme_bytes = 0;
+	source->estimate.pages		  = header->num_pages;
 
-	for (uint32 term = 0; term < header->num_terms; term++)
+	cursor = tp_dict_cursor_open(reader, 0);
+	while (tp_dict_cursor_next(cursor, &key, &entry))
 	{
-		TpDictEntry entry;
-		uint64		term_skip_entries;
+		uint64 term_skip_entries;
 
-		tp_segment_read_dict_entry(reader, header, term, &entry);
+		if (!tp_u64_add(
+					source->estimate.lexeme_bytes,
+					key.lexeme_len,
+					&source->estimate.lexeme_bytes))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("segment string size overflow at block %u",
+							source->root)));
+		pfree((char *)key.lexeme);
 		if (!tp_u64_add(
 					source->estimate.postings,
 					(uint64)entry.doc_freq,
@@ -432,6 +445,7 @@ tp_collect_source_estimate(
 					 errmsg("segment skip entry count overflow at block %u",
 							source->root)));
 	}
+	tp_dict_cursor_close(cursor);
 
 	if (pause_source_estimate)
 		TP_INJECTION_POINT(TP_INJECTION_COMPACTION_SOURCE_ESTIMATE);
@@ -540,9 +554,9 @@ tp_estimate_add(
 	if (!tp_u64_add(left->docs, right->docs, &result->docs) ||
 		!tp_u64_add(left->terms, right->terms, &result->terms) ||
 		!tp_u64_add(
-				left->string_bytes,
-				right->string_bytes,
-				&result->string_bytes) ||
+				left->lexeme_bytes,
+				right->lexeme_bytes,
+				&result->lexeme_bytes) ||
 		!tp_u64_add(left->postings, right->postings, &result->postings) ||
 		!tp_u64_add(
 				left->skip_entries,
@@ -3104,6 +3118,121 @@ tp_compact_once(
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);
 	return true;
+}
+
+static char *
+tp_test_legacy_v3_v5_string_overhead(void)
+{
+	uint32 version;
+
+	for (version = TP_SEGMENT_FORMAT_VERSION_3;
+		 version <= TP_SEGMENT_FORMAT_VERSION_5;
+		 version++)
+	{
+		TpCompactionSource source;
+		BufFile			  *file = NULL;
+		TpSegmentReader	  *reader;
+		char			  *bytes;
+		uint64			   size;
+		uint64			   expected_string_bytes;
+
+		memset(&source, 0, sizeof(source));
+		source.root = 77 + version;
+
+		tp_test_build_legacy_segment(version, &bytes, &size);
+		reader = tp_test_open_segment_bytes(bytes, size, &file);
+
+		tp_collect_source_estimate(&source, reader, false);
+
+		expected_string_bytes = 1; /* Legacy fixture's sole lexeme is "x". */
+		if (source.estimate.lexeme_bytes != expected_string_bytes)
+		{
+			char *failure = psprintf(
+					"FAIL: legacy v%u estimate lexeme_bytes=%llu, expected "
+					"%llu",
+					version,
+					(unsigned long long)source.estimate.lexeme_bytes,
+					(unsigned long long)expected_string_bytes);
+			tp_segment_close(reader);
+			BufFileClose(file);
+			pfree(bytes);
+			return failure;
+		}
+
+		tp_segment_close(reader);
+		BufFileClose(file);
+		pfree(bytes);
+	}
+
+	return pstrdup("OK");
+}
+
+char *
+tp_test_dictionary_merge_bound(Relation index)
+{
+	TpSegmentGraphSnapshot *graph = tp_segment_graph_snapshot_create(index);
+	TpCompactionSource		sources[2] = {0};
+	TpSegmentEstimate		estimate;
+	TpMergedSegmentResult	output;
+	TpIndexMetaPage			metap;
+	BlockNumber			   *pages;
+	uint64					actual;
+
+	if (graph->root_count != 2)
+		return pstrdup("FAIL: dictionary bound test needs two segments");
+	for (uint32 i = 0; i < 2; i++)
+	{
+		TpSegmentReader *reader = tp_segment_open(index, graph->roots[i]);
+
+		tp_collect_source_estimate(&sources[i], reader, false);
+		tp_segment_close(reader);
+		if (sources[i].estimate.terms <= 1024)
+			return pstrdup(
+					"FAIL: dictionary bound source needs over 1024 terms");
+	}
+	if (!tp_estimate_add(
+				&sources[0].estimate,
+				&sources[1].estimate,
+				PG_UINT64_MAX,
+				&estimate))
+		return pstrdup("FAIL: dictionary merge bound is not representable");
+	metap = tp_get_metapage(index);
+	if (!tp_merge_segment_batch(
+				index,
+				graph->roots,
+				2,
+				1,
+				InvalidBlockNumber,
+				metap->field_count,
+				&output))
+		return pstrdup("FAIL: dictionary bound test did not merge");
+	pfree(metap);
+	actual = (uint64)tp_segment_collect_pages(index, output.root, &pages) *
+			 BLCKSZ;
+	pfree(pages);
+	tp_discard_unpublished_segment(index, output.root);
+	tp_segment_graph_snapshot_free(graph);
+	if (actual > estimate.bytes)
+		return psprintf(
+				"FAIL: merged bytes %llu exceed bound %llu",
+				(unsigned long long)actual,
+				(unsigned long long)estimate.bytes);
+	return pstrdup("OK");
+}
+
+PG_FUNCTION_INFO_V1(bm25_test_compaction);
+
+Datum
+bm25_test_compaction(PG_FUNCTION_ARGS)
+{
+	char *case_name = text_to_cstring(PG_GETARG_TEXT_PP(0));
+
+	if (strcmp(case_name, "legacy_v3_v5_string_overhead") == 0)
+		PG_RETURN_TEXT_P(
+				cstring_to_text(tp_test_legacy_v3_v5_string_overhead()));
+
+	PG_RETURN_TEXT_P(cstring_to_text(
+			psprintf("FAIL: unknown compaction case '%s'", case_name)));
 }
 
 bool

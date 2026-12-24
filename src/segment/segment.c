@@ -49,6 +49,8 @@
 #include "segment/merge.h"
 #include "segment/pagemapper.h"
 #include "segment/segment.h"
+#include "types/vector.h"
+#include "varint.h"
 
 /* External: compression GUC from mod.c */
 extern bool tp_compress_segments;
@@ -113,12 +115,13 @@ tp_segment_widen_legacy_header(
 	tp_segment_init_legacy_field_metadata(out);
 }
 
-static void
+void
 tp_segment_error_corrupted(const char *detail)
 {
 	ereport(ERROR,
 			(errcode(ERRCODE_INDEX_CORRUPTED),
-			 errmsg("corrupt segment: %s", detail)));
+			 errmsg("corrupt segment: %s", detail),
+			 errhint("Run REINDEX INDEX to rebuild the affected index.")));
 }
 
 static void
@@ -135,6 +138,8 @@ tp_segment_validate_v6_layout(TpSegmentHeader *header)
 				 errmsg("corrupt segment: field count %u is invalid",
 						header->field_count)));
 
+	tp_dict_validate_layout(header);
+
 	if (header->skip_index_offset < sizeof(TpSegmentHeader))
 		tp_segment_error_corrupted(
 				"skip index starts inside the segment header");
@@ -146,8 +151,7 @@ tp_segment_validate_v6_layout(TpSegmentHeader *header)
 
 	if (pg_add_u64_overflow(
 				header->field_stats_offset,
-				(uint64)header->field_count *
-						(sizeof(TpSegmentFieldStats) + sizeof(uint32)),
+				(uint64)header->field_count * sizeof(TpSegmentFieldStats),
 				&end_offset) ||
 		end_offset > header->fieldnorm_offset)
 		tp_segment_error_corrupted(
@@ -187,30 +191,6 @@ tp_segment_validate_v6_layout(TpSegmentHeader *header)
 				&end_offset) ||
 		end_offset > header->data_size)
 		tp_segment_error_corrupted("alive bitset overruns segment data");
-}
-
-static void
-tp_segment_load_term_starts(TpSegmentReader *reader)
-{
-	TpSegmentHeader *header = reader->header;
-	uint32			*starts = reader->field_term_start;
-
-	/* Legacy segments have one implicit range [0, num_terms). */
-	starts[header->field_count] = header->num_terms;
-	if (reader->segment_version < TP_SEGMENT_FORMAT_VERSION_6)
-		return;
-
-	tp_segment_read(
-			reader,
-			header->field_stats_offset +
-					header->field_count * sizeof(TpSegmentFieldStats),
-			starts,
-			header->field_count * sizeof(uint32));
-	if (starts[0] != 0)
-		tp_segment_error_corrupted("first field does not start at term zero");
-	for (uint16 i = 0; i < header->field_count; i++)
-		if (starts[i] > starts[i + 1])
-			tp_segment_error_corrupted("invalid field term range");
 }
 
 /* On-disk header size for a segment version, or 0 if unsupported */
@@ -275,6 +255,12 @@ tp_segment_read_dict_entry(
 		TpDictEntry		*entry)
 {
 	uint64 entry_offset;
+
+	if (reader->segment_version >= TP_SEGMENT_FORMAT_VERSION_6)
+	{
+		tp_dict_entry_at(reader, index, entry);
+		return;
+	}
 
 	if (reader->segment_version <= TP_SEGMENT_FORMAT_VERSION_3)
 	{
@@ -539,8 +525,6 @@ tp_segment_open_internal(
 				 errhint("The index may be corrupted and should be rebuilt")));
 	}
 
-	tp_segment_load_term_starts(reader);
-
 	/*
 	 * Optionally preload CTID arrays into memory for result lookup.
 	 * When load_ctids is false, callers should use tp_segment_lookup_ctid
@@ -680,7 +664,6 @@ tp_segment_open_from_buffile(BufFile *file, uint64 base_offset)
 
 	reader->header			= header;
 	reader->segment_version = raw_version;
-	tp_segment_load_term_starts(reader);
 
 	/* No CTID caches for temp file segments */
 	reader->cached_ctid_pages	= NULL;
@@ -756,7 +739,7 @@ tp_test_open_index(const char *index_name)
 	return index_open(oid, RowExclusiveLock);
 }
 
-static TpSegmentReader *
+TpSegmentReader *
 tp_test_open_segment_bytes(const char *bytes, uint64 size, BufFile **file_out)
 {
 	BufFile *file = BufFileCreateTemp(false);
@@ -1004,8 +987,8 @@ tp_test_verify_sample_segment(
 	{
 		TpSkipEntry skip;
 
-		if (!tp_segment_lookup_term(
-					reader, reader->header, 0, "shared", NULL, &entry))
+		if (!tp_dict_lookup(
+					reader, 0, "shared", strlen("shared"), NULL, &entry))
 			result = pstrdup("FAIL: compressed title/shared lookup failed");
 		else
 		{
@@ -1036,7 +1019,7 @@ tp_test_verify_sample_segment(
 		(h).data_size			= data_size;                                 \
 		(h).next_segment		= InvalidBlockNumber;                        \
 		(h).dictionary_offset	= header_size;                               \
-		(h).strings_offset		= header_size + sizeof(dict);                \
+		(h).strings_offset		= header_size + 2 * sizeof(uint32);          \
 		(h).entries_offset		= (h).strings_offset + string_bytes;         \
 		(h).postings_offset		= (h).entries_offset + sizeof(e);            \
 		(h).skip_index_offset	= (h).postings_offset;                       \
@@ -1055,7 +1038,7 @@ tp_test_verify_sample_segment(
 		doc_offset = (h).fieldnorm_offset;                                   \
 	} while (0)
 
-static void
+void
 tp_test_build_legacy_segment(
 		uint32 version, char **bytes_out, uint64 *size_out)
 {
@@ -1078,7 +1061,7 @@ tp_test_build_legacy_segment(
 	else
 		header_size = sizeof(TpSegmentHeaderV5);
 
-	data_size = header_size + sizeof(dict) + string_bytes +
+	data_size = header_size + 2 * sizeof(uint32) + string_bytes +
 				((version == TP_SEGMENT_FORMAT_VERSION_3)
 						 ? sizeof(TpDictEntryV3)
 						 : sizeof(TpDictEntry)) +
@@ -1086,6 +1069,14 @@ tp_test_build_legacy_segment(
 				((version >= TP_SEGMENT_FORMAT_VERSION_5) ? sizeof(alive_bits)
 														  : 0);
 	bytes = palloc0(data_size);
+	/* One offset and a valid one-byte legacy term, not just header bytes. */
+	{
+		uint32 one = 1;
+
+		memcpy(bytes + header_size, &one, sizeof(one));
+		memcpy(bytes + header_size + 2 * sizeof(uint32), &one, sizeof(one));
+		bytes[header_size + 3 * sizeof(uint32)] = 'x';
+	}
 
 	if (version == TP_SEGMENT_FORMAT_VERSION_3)
 	{
@@ -1162,8 +1153,7 @@ tp_test_legacy_v3_v5_normalization(void)
 					"FAIL: legacy v%u field_count=%u, expected 1",
 					version,
 					reader->header->field_count);
-		else if (!tp_segment_lookup_term(
-						 reader, reader->header, 0, "x", NULL, NULL))
+		else if (!tp_dict_lookup(reader, 0, "x", 1, NULL, NULL))
 			failure = psprintf("FAIL: legacy v%u term not found", version);
 		if (failure == NULL)
 			tp_segment_read_field_stats(reader, 0, &stats);
@@ -1182,6 +1172,27 @@ tp_test_legacy_v3_v5_normalization(void)
 		if (failure == NULL && (ItemPointerGetBlockNumber(&ctid) != 42 ||
 								ItemPointerGetOffsetNumber(&ctid) != 7))
 			failure = psprintf("FAIL: legacy v%u CTID mismatch", version);
+		if (failure == NULL)
+		{
+			TpDictCursor *cursor = tp_dict_cursor_open(reader, 0);
+			TpTermKey	  key;
+			TpDictEntry	  entry;
+
+			if (!tp_dict_cursor_next(cursor, &key, &entry))
+				failure = psprintf("FAIL: legacy v%u empty cursor", version);
+			else
+			{
+				if (strcmp(key.lexeme, "x") != 0 || key.field_id != 0 ||
+					entry.doc_freq != 1 ||
+					tp_dict_cursor_ordinal(cursor) != 0 ||
+					!tp_dict_lookup(reader, 0, "x", 1, NULL, NULL) ||
+					tp_dict_lower_bound(reader, 0, "y", 1) != 1)
+					failure = psprintf(
+							"FAIL: legacy v%u dictionary API", version);
+				pfree((char *)key.lexeme);
+			}
+			tp_dict_cursor_close(cursor);
+		}
 		tp_segment_close(reader);
 		BufFileClose(file);
 		pfree(bytes);
@@ -1211,7 +1222,7 @@ tp_test_open_corrupt_segment(void *arg)
 	{
 		TpTermKey key;
 
-		tp_segment_read_term_key_at_index(reader, 0, NULL, &key);
+		tp_dict_key_at(reader, 0, &key);
 		pfree((char *)key.lexeme);
 	}
 	tp_segment_close(reader);
@@ -1229,10 +1240,7 @@ tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
 {
 	TpTestCorruptSegment corrupt;
 	char				*bytes;
-	char				*starts;
-	uint32				 zero = 0;
-	uint32				 one  = 1;
-	uint32				 past_end;
+	uint32				 one = 1;
 	uint64				 size;
 	char				*result;
 	TpSegmentHeader		*header;
@@ -1241,22 +1249,26 @@ tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
 	root   = tp_test_write_one_term_segment(index, 3, 101, "alpha");
 	bytes  = tp_test_copy_segment_bytes(index, root, &size);
 	header = (TpSegmentHeader *)bytes;
-	starts = bytes + header->field_stats_offset +
-			 header->field_count * sizeof(TpSegmentFieldStats);
-	past_end = header->num_terms + 1;
-
-	/* The unaligned directory starts as [0, 1, 1]. */
-	if (strcmp(case_name, "v6_corrupt_first_start") == 0)
-		memcpy(starts, &one, sizeof(one));
-	else if (strcmp(case_name, "v6_corrupt_start_order") == 0)
-		memcpy(starts + 2 * sizeof(uint32), &zero, sizeof(zero));
-	else if (strcmp(case_name, "v6_corrupt_start_bounds") == 0)
-		memcpy(starts + 2 * sizeof(uint32), &past_end, sizeof(past_end));
-	else if (strcmp(case_name, "v6_truncated_starts") == 0)
+	if (strcmp(case_name, "v6_corrupt_field_id") == 0)
+		bytes[header->strings_offset + 3] = (uint8)header->field_count;
+	else if (strcmp(case_name, "v6_corrupt_dict_index") == 0)
+		header->strings_offset--;
+	else if (strcmp(case_name, "v6_corrupt_skip_base") == 0)
+		memcpy(bytes + header->dictionary_offset +
+					   offsetof(TpDictBlockIndexEntry, first_skip_index),
+			   &one,
+			   sizeof(one));
+	else if (strcmp(case_name, "v6_corrupt_field_stats_extent") == 0)
 		header->fieldnorm_offset--;
 	else if (strcmp(case_name, "v6_corrupt_string_bounds") == 0)
-		*(uint32 *)(bytes + header->dictionary_offset + sizeof(uint32)) =
-				(uint32)(header->entries_offset - header->strings_offset - 1);
+	{
+		TpDictBlockIndexEntry entry =
+				{.data_offset	   = (uint32)(header->entries_offset -
+										  header->strings_offset),
+				 .first_skip_index = 0};
+
+		memcpy(bytes + header->dictionary_offset, &entry, sizeof(entry));
+	}
 	else if (strcmp(case_name, "v6_corrupt_field_count") == 0)
 		header->field_count = 0;
 	else if (strcmp(case_name, "v6_corrupt_offsets") == 0)
@@ -1273,9 +1285,11 @@ tp_test_v6_expect_index_corrupted(Relation index, const char *case_name)
 
 	corrupt.bytes	  = bytes;
 	corrupt.size	  = size;
-	corrupt.read_term = strcmp(case_name, "v6_corrupt_string_bounds") == 0;
-	result			  = tp_test_expect_sqlstate(
-			   tp_test_open_corrupt_segment, &corrupt, ERRCODE_INDEX_CORRUPTED);
+	corrupt.read_term = strcmp(case_name, "v6_corrupt_string_bounds") == 0 ||
+						strcmp(case_name, "v6_corrupt_field_id") == 0 ||
+						strcmp(case_name, "v6_corrupt_skip_base") == 0;
+	result = tp_test_expect_sqlstate(
+			tp_test_open_corrupt_segment, &corrupt, ERRCODE_INDEX_CORRUPTED);
 	pfree(bytes);
 	return result;
 }
@@ -1533,7 +1547,1113 @@ tp_test_verify_serial_fieldnorms(Relation index)
 	return result != NULL ? result : pstrdup("OK");
 }
 
+static char *
+tp_test_dict_api(Relation index)
+{
+	const uint32	 terms_per_field = 1025;
+	const uint32	 num_terms		 = 2 * terms_per_field;
+	ItemPointerData	 ctid;
+	int32			 frequency = 1;
+	TermInfo		*terms	   = palloc0_array(TermInfo, num_terms);
+	TpDocMapBuilder *docmap	   = tp_docmap_create(2);
+	BlockNumber		 root;
+	char			*bytes;
+	uint64			 size;
+	char			*result = NULL;
+
+	ItemPointerSet(&ctid, 201, 1);
+	tp_docmap_add(docmap, &ctid);
+	tp_docmap_set_fieldnorm(docmap, 0, 0, terms_per_field);
+	tp_docmap_set_fieldnorm(docmap, 0, 1, terms_per_field);
+	tp_docmap_finalize(docmap);
+	for (uint32 i = 0; i < num_terms; i++)
+	{
+		char *term = psprintf("key%04u", (i % terms_per_field) * 2);
+
+		terms[i].key =
+				tp_term_key_make(i / terms_per_field, term, strlen(term));
+		terms[i].ctids = &ctid;
+		terms[i].freqs = &frequency;
+		terms[i].count = terms[i].doc_freq = 1;
+	}
+	root = tp_write_segment(index, terms, num_terms, docmap);
+	tp_docmap_destroy(docmap);
+	tp_free_dictionary(terms, num_terms);
+	bytes = tp_test_copy_segment_bytes(index, root, &size);
+
+	for (int temporary = 0; temporary < 2 && result == NULL; temporary++)
+	{
+		BufFile			*file = NULL;
+		TpSegmentReader *reader =
+				temporary ? tp_test_open_segment_bytes(bytes, size, &file)
+						  : tp_segment_open(index, root);
+		TpDictCursor *cursor = tp_dict_cursor_open(reader, 0);
+
+		for (uint32 i = 0; i < num_terms; i++)
+		{
+			TpTermKey	key;
+			TpTermKey	at_key;
+			TpDictEntry entry;
+			TpDictEntry at_entry;
+			TpDictEntry found_entry;
+			uint32		found_ordinal;
+			char *missing = psprintf("key%04u", (i % terms_per_field) * 2 + 1);
+
+			if (!tp_dict_cursor_next(cursor, &key, &entry))
+			{
+				result = psprintf("FAIL: cursor ended at %u", i);
+				pfree(missing);
+				break;
+			}
+			tp_dict_key_at(reader, i, &at_key);
+			tp_dict_entry_at(reader, i, &at_entry);
+			if (tp_dict_cursor_ordinal(cursor) != i ||
+				tp_term_key_compare(&key, &at_key) != 0 ||
+				key.lexeme == at_key.lexeme ||
+				entry.doc_freq != at_entry.doc_freq ||
+				entry.block_count != at_entry.block_count ||
+				entry.skip_index_offset != at_entry.skip_index_offset ||
+				!tp_dict_lookup(
+						reader,
+						key.field_id,
+						key.lexeme,
+						key.lexeme_len,
+						&found_ordinal,
+						&found_entry) ||
+				found_ordinal != i || found_entry.doc_freq != entry.doc_freq ||
+				tp_dict_lower_bound(
+						reader, key.field_id, key.lexeme, key.lexeme_len) !=
+						i ||
+				tp_dict_lookup(
+						reader,
+						key.field_id,
+						missing,
+						strlen(missing),
+						NULL,
+						NULL) ||
+				tp_dict_lower_bound(
+						reader, key.field_id, missing, strlen(missing)) !=
+						i + 1)
+				result = psprintf("FAIL: dictionary API at ordinal %u", i);
+			pfree(missing);
+			pfree((char *)key.lexeme);
+			pfree((char *)at_key.lexeme);
+			if (result != NULL)
+				break;
+		}
+		if (result == NULL)
+		{
+			TpTermKey key;
+
+			if (tp_dict_cursor_next(cursor, &key, NULL))
+				result = pstrdup("FAIL: cursor did not end");
+			else if (tp_dict_lower_bound(reader, 0, "", 0) != 0)
+				result = pstrdup("FAIL: lower bound before first term");
+		}
+		tp_dict_cursor_close(cursor);
+		/* Nonzero starts must retain absolute ordinals across a window. */
+		{
+			MemoryContext owner		   = CurrentMemoryContext;
+			MemoryContext step_context = AllocSetContextCreate(
+					owner,
+					"Dictionary cursor test step",
+					ALLOCSET_SMALL_SIZES);
+
+			cursor = tp_dict_cursor_open(reader, 1023);
+			for (uint32 i = 1023; i < num_terms && result == NULL; i++)
+			{
+				TpTermKey key;
+				bool	  next;
+
+				MemoryContextSwitchTo(step_context);
+				next = tp_dict_cursor_next(cursor, &key, NULL);
+				MemoryContextSwitchTo(owner);
+				if (!next)
+				{
+					result = pstrdup("FAIL: nonzero cursor ended early");
+					break;
+				}
+				if (tp_dict_cursor_ordinal(cursor) != i ||
+					key.field_id != i / terms_per_field)
+					result = pstrdup("FAIL: nonzero cursor ordinal or field");
+				pfree((char *)key.lexeme);
+				MemoryContextReset(step_context);
+			}
+			MemoryContextDelete(step_context);
+			tp_dict_cursor_close(cursor);
+		}
+		tp_segment_close(reader);
+		if (file != NULL)
+			BufFileClose(file);
+	}
+	pfree(bytes);
+	return result != NULL ? result : pstrdup("OK");
+}
+
 PG_FUNCTION_INFO_V1(bm25_test_segment_format);
+
+typedef struct TpTestDictCodec
+{
+	TpSegmentReader reader;
+	int				operation;
+	const char	   *probe;
+} TpTestDictCodec;
+
+static void
+tp_test_dict_write(void *arg, const void *bytes, Size length)
+{
+	BufFileWrite((BufFile *)arg, bytes, length);
+}
+
+static uint32
+tp_test_dict_df(uint32 ordinal)
+{
+	static const uint32 values[] =
+			{0, 1, 2, 127, 128, 129, 256, 257, 16383, 16384};
+
+	return ordinal < 64 ? 0 : values[ordinal % lengthof(values)];
+}
+
+static TpTermKey
+tp_test_dict_key(uint32 ordinal, uint32 count, bool long_keys)
+{
+	uint32 per_field = (count + 1) / 2;
+	char  *lexeme;
+
+	if (long_keys)
+	{
+		lexeme = palloc(TP_MAX_TERM_LENGTH + 1);
+		memset(lexeme, 'a' + ordinal, TP_MAX_TERM_LENGTH);
+		lexeme[TP_MAX_TERM_LENGTH] = '\0';
+	}
+	else
+		lexeme = psprintf("key%05u", (ordinal % per_field) * 2);
+	return tp_term_key_make(
+			long_keys ? 0 : ordinal / per_field, lexeme, strlen(lexeme));
+}
+
+static void
+tp_test_dict_codec_reader(TpTestDictCodec *test, uint32 count, bool long_keys)
+{
+	TpSegmentHeader *header		 = palloc0(sizeof(*header));
+	TpDictEncoder	*encoder	 = tp_dict_encoder_create(count);
+	uint64			 skips		 = 0;
+	uint8			 zeros[8192] = {0};
+	uint64			 remaining;
+
+	memset(test, 0, sizeof(*test));
+	for (uint32 i = 0; i < count; i++)
+		skips += tp_posting_block_count(tp_test_dict_df(i));
+	header->num_terms		  = count;
+	header->field_count		  = 2;
+	header->skip_index_offset = sizeof(*header);
+	header->dictionary_offset = sizeof(*header) + skips * sizeof(TpSkipEntry);
+	header->strings_offset	  = header->dictionary_offset +
+							 tp_dict_index_size(count);
+	test->reader.header			 = header;
+	test->reader.segment_version = TP_SEGMENT_FORMAT_VERSION_6;
+	test->reader.buffile		 = BufFileCreateTemp(false);
+	remaining					 = header->dictionary_offset;
+	while (remaining > 0)
+	{
+		Size amount = (Size)Min(remaining, (uint64)sizeof(zeros));
+
+		BufFileWrite(test->reader.buffile, zeros, amount);
+		remaining -= amount;
+	}
+	for (uint32 i = 0; i < count; i++)
+	{
+		TpTermKey key = tp_test_dict_key(i, count, long_keys);
+		uint32	  df  = tp_test_dict_df(i);
+
+		tp_dict_encoder_add(
+				encoder, &key, df, (uint32)tp_posting_block_count(df));
+		pfree((char *)key.lexeme);
+	}
+	header->entries_offset = header->dictionary_offset +
+							 tp_dict_encoder_finish(
+									 encoder,
+									 tp_test_dict_write,
+									 test->reader.buffile);
+	header->field_stats_offset = header->entries_offset;
+	header->data_size		   = header->entries_offset;
+}
+
+static void
+tp_test_dict_codec_close(TpTestDictCodec *test)
+{
+	BufFileClose(test->reader.buffile);
+	pfree(test->reader.header);
+}
+
+static void
+tp_test_dict_codec_walk(void *arg)
+{
+	TpTestDictCodec *test = arg;
+	TpDictCursor	*cursor;
+	TpTermKey		 key;
+	TpDictEntry		 entry;
+
+	switch (test->operation)
+	{
+	case 1:
+		tp_dict_lookup(
+				&test->reader,
+				0,
+				test->probe != NULL ? test->probe : "key00000",
+				8,
+				NULL,
+				NULL);
+		return;
+	case 2:
+		tp_dict_lower_bound(
+				&test->reader,
+				0,
+				test->probe != NULL ? test->probe : "key00000",
+				8);
+		return;
+	case 3:
+		tp_dict_key_at(&test->reader, 0, &key);
+		pfree((char *)key.lexeme);
+		return;
+	case 4:
+		tp_dict_entry_at(&test->reader, 0, &entry);
+		return;
+	default:
+		break;
+	}
+	cursor = tp_dict_cursor_open(&test->reader, 0);
+	while (tp_dict_cursor_next(cursor, &key, &entry))
+		pfree((char *)key.lexeme);
+	tp_dict_cursor_close(cursor);
+}
+
+static void
+tp_test_dict_patch(
+		TpTestDictCodec *test, uint64 offset, const void *bytes, Size length)
+{
+	int				fileno;
+	TpBufFileOffset position;
+
+	tp_buffile_decompose_offset(offset, &fileno, &position);
+	if (BufFileSeek(test->reader.buffile, fileno, position, SEEK_SET) != 0)
+		elog(ERROR, "could not seek dictionary test file");
+	BufFileWrite(test->reader.buffile, bytes, length);
+}
+
+static void
+tp_test_vector_varint_overflow(void *arg)
+{
+	const uint8 *bytes	= arg;
+	const uint8 *cursor = bytes;
+
+	tpvector_varint_decode(&cursor, bytes + 5);
+}
+
+static char *
+tp_test_dict_codec(Relation index)
+{
+	static const uint32 shapes[] = {0, 1, 2, 63, 64, 65, 129, 2050};
+
+	static const struct
+	{
+		const char *name;
+		uint32		count;
+		const uint8 bytes[14];
+		Size		length;
+		uint32		skips;
+	} bad_data[] = {
+			{"first_shared", 1, {1, 3, 0, 0, 'a', 0}, 6, 0},
+			{"shared_too_long", 2, {0, 3, 0, 0, 'a', 0, 4, 0, 0}, 9, 0},
+			{"short_key", 1, {0, 1, 0, 0}, 4, 0},
+			{"long_key", 1, {0, 0xff, 0xff, 0xff, 0x7f}, 5, 0},
+			{"suffix_truncated", 1, {0, 3, 0}, 3, 0},
+			{"varint_truncated", 1, {0x80}, 1, 0},
+			{"varint_six_bytes", 1, {0x80, 0x80, 0x80, 0x80, 0x80, 0}, 6, 0},
+			{"varint_fifth_overflow", 1, {0x80, 0x80, 0x80, 0x80, 0x10}, 5, 0},
+			{"varint_nonminimal", 1, {0x80, 0, 3, 0, 0, 'a', 0}, 7, 0},
+			{"lexeme_nul", 1, {0, 3, 0, 0, 0, 0}, 6, 0},
+			{"bad_field", 1, {0, 3, 0, 2, 'a', 0}, 6, 0},
+			{"df_overflow",
+			 1,
+			 {0, 3, 0, 0, 'a', 0xff, 0xff, 0xff, 0xff, 0x10},
+			 10,
+			 0},
+			{"df_skip_overrun", 1, {0, 3, 0, 0, 'a', 1}, 6, 0},
+			{"df_skip_underrun", 1, {0, 3, 0, 0, 'a', 0}, 6, 1},
+			{"duplicate_key", 2, {0, 3, 0, 0, 'a', 0, 3, 0, 0}, 9, 0},
+			{"descending_key", 2, {0, 3, 0, 0, 'b', 0, 2, 1, 'a', 0}, 10, 0},
+			{"extra_bytes", 1, {0, 3, 0, 0, 'a', 0, 0}, 7, 0},
+			{"too_few_terms", 2, {0, 3, 0, 0, 'a', 0}, 6, 0},
+	};
+
+	(void)index;
+	{
+		uint8 invalid[] = {0xff, 0xff, 0xff, 0xff, 0x10};
+		char *result	= tp_test_expect_error(
+				   tp_test_vector_varint_overflow,
+				   invalid,
+				   ERRCODE_DATA_CORRUPTED,
+				   "bm25vector varint exceeds 32 bits");
+
+		if (strcmp(result, "OK") != 0)
+			return result;
+		pfree(result);
+	}
+	for (Size shape = 0; shape <= lengthof(shapes); shape++)
+	{
+		bool			long_keys = shape == lengthof(shapes);
+		uint32			count	  = long_keys ? 2 : shapes[shape];
+		TpTestDictCodec test;
+		TpDictCursor   *cursor;
+		uint64			skips = 0;
+		TpTermKey		key;
+
+		tp_test_dict_codec_reader(&test, count, long_keys);
+		tp_dict_validate_layout(test.reader.header);
+		cursor = tp_dict_cursor_open(&test.reader, 0);
+		for (uint32 i = 0; i < count; i++)
+		{
+			TpTermKey	expected = tp_test_dict_key(i, count, long_keys);
+			TpTermKey	at;
+			TpDictEntry entry;
+			TpDictEntry at_entry;
+			TpDictEntry found;
+			uint32		ordinal = PG_UINT32_MAX;
+
+			if (!tp_dict_cursor_next(cursor, &key, &entry))
+				return psprintf("FAIL: codec cursor ended at %u/%u", i, count);
+			tp_dict_key_at(&test.reader, i, &at);
+			tp_dict_entry_at(&test.reader, i, &at_entry);
+			if (tp_term_key_compare(&expected, &key) != 0 ||
+				tp_term_key_compare(&at, &key) != 0 ||
+				at.lexeme == key.lexeme ||
+				tp_dict_cursor_ordinal(cursor) != i ||
+				entry.doc_freq != tp_test_dict_df(i) ||
+				entry.block_count != tp_posting_block_count(entry.doc_freq) ||
+				entry.skip_index_offset !=
+						test.reader.header->skip_index_offset +
+								skips * sizeof(TpSkipEntry) ||
+				entry.doc_freq != at_entry.doc_freq ||
+				entry.skip_index_offset != at_entry.skip_index_offset ||
+				!tp_dict_lookup(
+						&test.reader,
+						key.field_id,
+						key.lexeme,
+						key.lexeme_len,
+						&ordinal,
+						&found) ||
+				ordinal != i || found.doc_freq != entry.doc_freq ||
+				found.skip_index_offset != entry.skip_index_offset ||
+				tp_dict_lower_bound(
+						&test.reader,
+						key.field_id,
+						key.lexeme,
+						key.lexeme_len) != i)
+				return psprintf("FAIL: codec API at %u/%u", i, count);
+			skips += entry.block_count;
+			if (!long_keys)
+			{
+				char *missing =
+						psprintf("key%05u", (i % ((count + 1) / 2)) * 2 + 1);
+
+				if (tp_dict_lookup(
+							&test.reader,
+							key.field_id,
+							missing,
+							strlen(missing),
+							NULL,
+							NULL) ||
+					tp_dict_lower_bound(
+							&test.reader,
+							key.field_id,
+							missing,
+							strlen(missing)) != i + 1)
+					return psprintf("FAIL: codec miss at %u/%u", i, count);
+				pfree(missing);
+			}
+			pfree((char *)expected.lexeme);
+			pfree((char *)at.lexeme);
+			pfree((char *)key.lexeme);
+		}
+		if (tp_dict_cursor_next(cursor, &key, NULL) ||
+			tp_dict_lower_bound(&test.reader, 0, "", 0) != 0 ||
+			tp_dict_lower_bound(&test.reader, 1, "z", 1) != count ||
+			tp_dict_lookup(&test.reader, 1, "z", 1, NULL, NULL))
+			return psprintf("FAIL: codec end/miss for %u terms", count);
+		tp_dict_cursor_close(cursor);
+		/* Nonzero starts, including the final position, use absolute ordinals.
+		 */
+		for (uint32 start = 0; start <= count;
+			 start += (start < count ? Min(63U, count - start) : 1))
+		{
+			cursor = tp_dict_cursor_open(&test.reader, start);
+			if (start < count)
+			{
+				if (!tp_dict_cursor_next(cursor, &key, NULL) ||
+					tp_dict_cursor_ordinal(cursor) != start)
+					return psprintf("FAIL: codec nonzero start %u", start);
+				pfree((char *)key.lexeme);
+			}
+			else if (tp_dict_cursor_next(cursor, &key, NULL))
+				return pstrdup("FAIL: codec end cursor returned a term");
+			tp_dict_cursor_close(cursor);
+		}
+		tp_test_dict_codec_close(&test);
+	}
+	/* Exercise short/padded and colliding signposts across block boundaries.
+	 */
+	for (int pattern = 0; pattern < 3; pattern++)
+	{
+		const uint32	 count	= 514;
+		const char		*prefix = pattern == 0 ? ""
+								: pattern == 1 ? "abcdef"
+											   : "abcde\303\251";
+		TpTestDictCodec	 test;
+		TpDictEncoder	*encoder = tp_dict_encoder_create(count);
+		TpSegmentHeader *header;
+		TpDictCursor	*cursor;
+
+		tp_test_dict_codec_reader(&test, count, false);
+		header					  = test.reader.header;
+		header->dictionary_offset = header->skip_index_offset;
+		header->strings_offset	  = header->dictionary_offset +
+								 tp_dict_index_size(count);
+		if (BufFileSeek(
+					test.reader.buffile,
+					0,
+					header->dictionary_offset,
+					SEEK_SET) != 0)
+			elog(ERROR, "could not seek signpost test file");
+		for (uint32 i = 0; i < count; i++)
+		{
+			char	 *lexeme = psprintf("%s%04u", prefix, (i % 257) * 2);
+			TpTermKey key = tp_term_key_make(i / 257, lexeme, strlen(lexeme));
+
+			tp_dict_encoder_add(encoder, &key, 0, 0);
+			pfree(lexeme);
+		}
+		header->entries_offset = header->dictionary_offset +
+								 tp_dict_encoder_finish(
+										 encoder,
+										 tp_test_dict_write,
+										 test.reader.buffile);
+		header->field_stats_offset = header->data_size =
+				header->entries_offset;
+		cursor = tp_dict_cursor_open(&test.reader, 0);
+		for (uint32 i = 0; i < count; i++)
+		{
+			char	 *lexeme  = psprintf("%s%04u", prefix, (i % 257) * 2);
+			char	 *missing = psprintf("%s%04u", prefix, (i % 257) * 2 + 1);
+			TpTermKey key;
+			TpDictEntry entry;
+			uint32		ordinal;
+
+			if (!tp_dict_lookup(
+						&test.reader,
+						i / 257,
+						lexeme,
+						strlen(lexeme),
+						&ordinal,
+						&entry) ||
+				ordinal != i || entry.doc_freq != 0 ||
+				tp_dict_lower_bound(
+						&test.reader, i / 257, lexeme, strlen(lexeme)) != i ||
+				tp_dict_lookup(
+						&test.reader,
+						i / 257,
+						missing,
+						strlen(missing),
+						NULL,
+						NULL) ||
+				tp_dict_lower_bound(
+						&test.reader, i / 257, missing, strlen(missing)) !=
+						i + 1 ||
+				!tp_dict_cursor_next(cursor, &key, NULL) ||
+				key.field_id != i / 257 || strcmp(key.lexeme, lexeme) != 0)
+				return psprintf(
+						"FAIL: signpost pattern %d ordinal %u", pattern, i);
+			pfree((char *)key.lexeme);
+			pfree(lexeme);
+			pfree(missing);
+		}
+		tp_dict_cursor_close(cursor);
+		if (pattern == 0)
+		{
+			TpDictBlockIndexEntry entry;
+			char				 *result;
+
+			tp_segment_read(
+					&test.reader,
+					header->dictionary_offset,
+					&entry,
+					sizeof(entry));
+			entry.abbreviation[7] = 1;
+			tp_test_dict_patch(
+					&test, header->dictionary_offset, &entry, sizeof(entry));
+			result = tp_test_expect_sqlstate(
+					tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+			if (strcmp(result, "OK") != 0)
+				return psprintf("FAIL: signpost padding: %s", result);
+			pfree(result);
+		}
+		tp_test_dict_codec_close(&test);
+	}
+	/* A wrong separator can remain ordered while excluding an existing key. */
+	for (int mutation = 0; mutation < 4; mutation++)
+	{
+		for (int operation = 1; operation <= 2; operation++)
+		{
+			const char *probes[] =
+					{"key00128", "key00127", "key00080", "key00081"};
+			TpTestDictCodec		  test;
+			TpDictBlockIndexEntry entry;
+			uint64				  offset;
+			char				 *result;
+
+			tp_test_dict_codec_reader(&test, 514, false);
+			offset = test.reader.header->dictionary_offset + sizeof(entry);
+			tp_segment_read(&test.reader, offset, &entry, sizeof(entry));
+			entry.abbreviation[7] = mutation < 2 ? '2' : '0';
+			tp_test_dict_patch(&test, offset, &entry, sizeof(entry));
+			test.operation = operation;
+			test.probe	   = probes[mutation];
+			result		   = tp_test_expect_sqlstate(
+					tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+			tp_test_dict_codec_close(&test);
+			if (strcmp(result, "OK") != 0)
+				return psprintf(
+						"FAIL: excluding signpost mutation %d operation %d: "
+						"%s",
+						mutation,
+						operation,
+						result);
+			pfree(result);
+		}
+	}
+	for (int bad = 0; bad < 4; bad++)
+	{
+		for (int operation = 0; operation < 5; operation++)
+		{
+			TpTestDictCodec		  test;
+			TpDictBlockIndexEntry entry;
+			char				 *result;
+
+			tp_test_dict_codec_reader(&test, bad == 3 ? 129 : 1, false);
+			tp_segment_read(
+					&test.reader,
+					test.reader.header->dictionary_offset,
+					&entry,
+					sizeof(entry));
+			if (bad == 0)
+				entry.abbreviation[1] = 2;
+			else if (bad == 1)
+				entry.abbreviation[2] ^= 1;
+			else if (bad == 2)
+				entry.abbreviation[7] ^= 1;
+			else
+				memset(entry.abbreviation + 2, 'z', 6);
+			tp_test_dict_patch(
+					&test,
+					test.reader.header->dictionary_offset,
+					&entry,
+					sizeof(entry));
+			test.operation = operation;
+			result		   = tp_test_expect_sqlstate(
+					tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+			tp_test_dict_codec_close(&test);
+			if (strcmp(result, "OK") != 0)
+				return psprintf(
+						"FAIL: signpost corruption %d operation %d: %s",
+						bad,
+						operation,
+						result);
+			pfree(result);
+		}
+	}
+	{
+		const char		*lexemes[] = {"a", "a\303\251", "a\303\252"};
+		TpTestDictCodec	 test;
+		TpDictEncoder	*encoder = tp_dict_encoder_create(lengthof(lexemes));
+		TpDictCursor	*cursor;
+		TpSegmentHeader *header;
+
+		tp_test_dict_codec_reader(&test, lengthof(lexemes), false);
+		header = test.reader.header;
+		if (BufFileSeek(
+					test.reader.buffile,
+					0,
+					header->dictionary_offset,
+					SEEK_SET) != 0)
+			elog(ERROR, "could not seek dictionary test file");
+		for (Size i = 0; i < lengthof(lexemes); i++)
+		{
+			TpTermKey key =
+					tp_term_key_make(0, lexemes[i], strlen(lexemes[i]));
+
+			tp_dict_encoder_add(encoder, &key, 0, 0);
+		}
+		header->entries_offset = header->dictionary_offset +
+								 tp_dict_encoder_finish(
+										 encoder,
+										 tp_test_dict_write,
+										 test.reader.buffile);
+		header->field_stats_offset = header->data_size =
+				header->entries_offset;
+		cursor = tp_dict_cursor_open(&test.reader, 0);
+		for (Size i = 0; i < lengthof(lexemes); i++)
+		{
+			TpTermKey key;
+
+			if (!tp_dict_cursor_next(cursor, &key, NULL) ||
+				strcmp(key.lexeme, lexemes[i]) != 0 ||
+				!tp_dict_lookup(
+						&test.reader,
+						0,
+						lexemes[i],
+						strlen(lexemes[i]),
+						NULL,
+						NULL))
+				return pstrdup(
+						"FAIL: codec UTF8 split or term-prefix ordering");
+			pfree((char *)key.lexeme);
+		}
+		if (tp_dict_lower_bound(&test.reader, 0, "aa", 2) != 1)
+			return pstrdup("FAIL: codec UTF8 lower bound");
+		tp_dict_cursor_close(cursor);
+		tp_test_dict_codec_close(&test);
+	}
+	/* Put a two-byte shared length or df across the 8 KiB read window. */
+	for (int boundary = 0; boundary < 2; boundary++)
+	{
+		TpTestDictCodec	 test;
+		TpDictEncoder	*encoder = tp_dict_encoder_create(2);
+		TpDictCursor	*cursor;
+		TpSegmentHeader *header;
+		uint32			 length = 8192 - (boundary == 0 ? 7 : 11);
+		char			*lexeme = palloc(length + 1);
+		TpTermKey		 key	= tp_term_key_make(0, lexeme, length);
+		TpDictEntry		 entry;
+		uint32			 ordinal;
+
+		tp_test_dict_codec_reader(&test, 2, false);
+		header					  = test.reader.header;
+		header->dictionary_offset = header->skip_index_offset +
+									sizeof(TpSkipEntry);
+		header->strings_offset = header->dictionary_offset +
+								 tp_dict_index_size(2);
+		memset(lexeme, 'a', length);
+		lexeme[length] = '\0';
+		tp_dict_encoder_add(encoder, &key, 0, 0);
+		lexeme[length - 1] = 'b';
+		tp_dict_encoder_add(encoder, &key, 128, 1);
+		if (BufFileSeek(
+					test.reader.buffile,
+					0,
+					header->dictionary_offset,
+					SEEK_SET) != 0)
+			elog(ERROR, "could not seek dictionary boundary test file");
+		header->entries_offset = header->dictionary_offset +
+								 tp_dict_encoder_finish(
+										 encoder,
+										 tp_test_dict_write,
+										 test.reader.buffile);
+		header->field_stats_offset = header->data_size =
+				header->entries_offset;
+		if (!tp_dict_lookup(
+					&test.reader, 0, lexeme, length, &ordinal, &entry) ||
+			ordinal != 1 || entry.doc_freq != 128 || entry.block_count != 1)
+			return psprintf("FAIL: codec window boundary %d lookup", boundary);
+		cursor = tp_dict_cursor_open(&test.reader, 0);
+		for (int i = 0; i < 2; i++)
+		{
+			TpTermKey decoded;
+
+			if (!tp_dict_cursor_next(cursor, &decoded, &entry) ||
+				decoded.lexeme_len != length ||
+				decoded.lexeme[length - 1] != 'a' + i ||
+				entry.doc_freq != (i == 0 ? 0 : 128))
+				return psprintf(
+						"FAIL: codec window boundary %d cursor", boundary);
+			pfree((char *)decoded.lexeme);
+		}
+		tp_dict_cursor_close(cursor);
+		pfree(lexeme);
+		tp_test_dict_codec_close(&test);
+	}
+	for (Size bad = 0; bad < lengthof(bad_data); bad++)
+	{
+		for (int operation = 0; operation < 5; operation++)
+		{
+			TpTestDictCodec	 test;
+			TpSegmentHeader *header;
+			char			*result;
+
+			tp_test_dict_codec_reader(&test, 1, false);
+			header					  = test.reader.header;
+			header->num_terms		  = bad_data[bad].count;
+			header->dictionary_offset = header->skip_index_offset +
+										bad_data[bad].skips *
+												sizeof(TpSkipEntry);
+			header->strings_offset = header->dictionary_offset +
+									 tp_dict_index_size(header->num_terms);
+			header->entries_offset = header->strings_offset +
+									 bad_data[bad].length;
+			header->field_stats_offset = header->data_size =
+					header->entries_offset;
+			{
+				TpDictBlockIndexEntry entry = {0};
+
+				if (bad_data[bad].length >= 5)
+					memcpy(entry.abbreviation, bad_data[bad].bytes + 2, 3);
+				tp_test_dict_patch(
+						&test,
+						header->dictionary_offset,
+						&entry,
+						sizeof(entry));
+			}
+			tp_test_dict_patch(
+					&test,
+					header->strings_offset,
+					bad_data[bad].bytes,
+					bad_data[bad].length);
+			test.operation = operation;
+			result		   = tp_test_expect_sqlstate(
+					tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+			tp_test_dict_codec_close(&test);
+			if (strcmp(result, "OK") != 0)
+				return psprintf(
+						"FAIL: codec %s operation %d: %s",
+						bad_data[bad].name,
+						operation,
+						result);
+			pfree(result);
+		}
+	}
+	for (int bad = 0; bad < 16; bad++)
+	{
+		TpTestDictCodec		  test;
+		TpSegmentHeader		 *header;
+		TpDictBlockIndexEntry entry;
+		char				 *result;
+
+		tp_test_dict_codec_reader(
+				&test, bad == 13 || bad == 15 ? 0 : 129, false);
+		header = test.reader.header;
+		if (header->num_terms > 0)
+			tp_segment_read(
+					&test.reader,
+					header->dictionary_offset + sizeof(entry),
+					&entry,
+					sizeof(entry));
+		switch (bad)
+		{
+		case 0:
+			header->dictionary_offset = header->skip_index_offset - 1;
+			break;
+		case 1:
+			header->dictionary_offset++;
+			break;
+		case 2:
+			header->strings_offset++;
+			break;
+		case 3:
+			header->entries_offset = header->strings_offset - 1;
+			break;
+		case 4:
+			header->field_stats_offset--;
+			break;
+		case 5:
+			header->num_terms = 0;
+			break;
+		case 6:
+		case 7:
+		{
+			TpDictBlockIndexEntry first =
+					{.data_offset	   = bad == 6 ? 1 : 0,
+					 .first_skip_index = bad == 7 ? 1 : 0};
+
+			tp_test_dict_patch(
+					&test, header->dictionary_offset, &first, sizeof(first));
+			break;
+		}
+		case 8:
+			entry.data_offset = 0;
+			break;
+		case 9:
+			entry.data_offset = PG_UINT32_MAX;
+			break;
+		case 10:
+			entry.first_skip_index = PG_UINT32_MAX;
+			break;
+		case 11:
+			entry.first_skip_index = 1;
+			break;
+		case 12:
+		{
+			/* key00128 (ordinal64) becomes key00126 (ordinal63). */
+			const uint8 duplicate = '6';
+
+			tp_test_dict_patch(
+					&test,
+					header->strings_offset + entry.data_offset + 2 + 2 + 7,
+					&duplicate,
+					1);
+			break;
+		}
+		case 13:
+			header->entries_offset++;
+			header->field_stats_offset++;
+			header->data_size++;
+			break;
+		case 14:
+			header->entries_offset = header->strings_offset +
+									 TP_MAX_DICT_DATA_BYTES + 1;
+			header->field_stats_offset = header->data_size =
+					header->entries_offset;
+			break;
+		case 15:
+			header->dictionary_offset += sizeof(TpSkipEntry);
+			header->strings_offset			   = header->entries_offset =
+					header->field_stats_offset = header->data_size =
+							header->dictionary_offset;
+			break;
+		}
+		if (bad >= 8 && bad <= 11)
+			tp_test_dict_patch(
+					&test,
+					header->dictionary_offset + sizeof(entry),
+					&entry,
+					sizeof(entry));
+		result = tp_test_expect_sqlstate(
+				tp_test_dict_codec_walk, &test, ERRCODE_INDEX_CORRUPTED);
+		tp_test_dict_codec_close(&test);
+		if (strcmp(result, "OK") != 0)
+			return psprintf(
+					"FAIL: codec block corruption %d: %s", bad, result);
+		pfree(result);
+	}
+	return pstrdup("OK");
+}
+
+static char *
+tp_test_dict_shapes(Relation index)
+{
+	static const uint32 shapes[] = {0, 1, 63, 64, 65, 129, 2050, 70000, 2};
+	MemoryContext		owner	 = CurrentMemoryContext;
+
+	for (Size shape = 0; shape < lengthof(shapes); shape++)
+	{
+		MemoryContext context = AllocSetContextCreate(
+				owner, "Dictionary writer shape", ALLOCSET_DEFAULT_SIZES);
+		uint32			 count	   = shapes[shape];
+		bool			 long_keys = shape + 1 == lengthof(shapes);
+		uint32			 docs	   = 16385;
+		TermInfo		*terms;
+		ItemPointerData *ctids;
+		int32			*freqs;
+		uint32			*lengths;
+		TpDocMapBuilder *docmap;
+		TpSegmentReader *reader;
+		TpDictCursor	*cursor;
+		TpDictSize		 measured;
+		TpTermKey		 key;
+		uint64			 skips = 0;
+		BlockNumber		 root;
+
+		MemoryContextSwitchTo(context);
+		terms	= palloc0_array(TermInfo, count);
+		ctids	= palloc_array(ItemPointerData, docs);
+		freqs	= palloc_array(int32, docs);
+		lengths = palloc0_array(uint32, 2 * docs);
+		for (uint32 d = 0; d < docs; d++)
+		{
+			ItemPointerSet(&ctids[d], 100 + d / 128, 1 + d % 128);
+			freqs[d] = 1;
+		}
+		for (uint32 i = 0; i < count; i++)
+		{
+			uint32 df = count == 70000 ? 0 : i < 129 ? tp_test_dict_df(i) : 1;
+
+			if (count == 70000 && i == 0)
+				df = 1;
+			if (long_keys && i == 0)
+				df = 128;
+			terms[i].key   = tp_test_dict_key(i, count, long_keys);
+			terms[i].ctids = ctids;
+			terms[i].freqs = freqs;
+			terms[i].count = terms[i].doc_freq = df;
+			for (uint32 d = 0; d < df; d++)
+				lengths[terms[i].key.field_id * docs + d]++;
+		}
+		docmap = tp_docmap_create(2);
+		for (uint32 d = 0; d < docs; d++)
+		{
+			uint32 id = tp_docmap_add(docmap, &ctids[d]);
+
+			for (uint32 f = 0; f < 2; f++)
+				tp_docmap_set_fieldnorm(docmap, id, f, lengths[f * docs + d]);
+		}
+		tp_docmap_finalize(docmap);
+		root   = tp_write_segment(index, terms, count, docmap);
+		reader = tp_segment_open(index, root);
+		if (long_keys)
+		{
+			uint64 df_position = tp_dict_data_offset(reader->header) + 1 +
+								 tp_varint_size(TP_MAX_TERM_LENGTH + 2) + 2 +
+								 TP_MAX_TERM_LENGTH;
+			uint32 shorten = (df_position - (SEGMENT_DATA_PER_PAGE - 1)) %
+							 SEGMENT_DATA_PER_PAGE;
+
+			tp_segment_close(reader);
+			terms[0].key.lexeme_len -= shorten;
+			((char *)terms[0].key.lexeme)[terms[0].key.lexeme_len] = '\0';
+			root		= tp_write_segment(index, terms, count, docmap);
+			reader		= tp_segment_open(index, root);
+			df_position = tp_dict_data_offset(reader->header) + 1 +
+						  tp_varint_size(terms[0].key.lexeme_len + 2) + 2 +
+						  terms[0].key.lexeme_len;
+			if (df_position % SEGMENT_DATA_PER_PAGE !=
+				SEGMENT_DATA_PER_PAGE - 1)
+				return pstrdup("FAIL: writer df varint did not cross a page");
+		}
+		tp_docmap_destroy(docmap);
+		if (reader->header->num_terms != count ||
+			reader->header->num_docs != docs ||
+			tp_segment_get_fieldnorm(reader, 0, docs - 1) != 0 ||
+			tp_segment_get_fieldnorm(reader, 1, docs - 1) != 0)
+			return psprintf(
+					"FAIL: writer shape %u lost terms or empty docs", count);
+		tp_dict_measure(reader, &measured);
+		if (measured.index_bytes + measured.text_bytes +
+					measured.field_prefix_bytes + measured.metadata_bytes !=
+			tp_dict_data_end(reader->header) -
+					tp_dict_index_offset(reader->header))
+			return psprintf("FAIL: writer shape %u byte accounting", count);
+		if (count == 70000 && (measured.index_bytes <= SEGMENT_DATA_PER_PAGE ||
+							   tp_dict_index_offset(reader->header) %
+											   sizeof(TpDictBlockIndexEntry) ==
+									   0))
+			return pstrdup("FAIL: large writer index did not cross a page");
+		cursor = tp_dict_cursor_open(reader, 0);
+		for (uint32 i = 0; i < count; i++)
+		{
+			TpDictEntry entry;
+			uint32		df = terms[i].doc_freq;
+
+			if (!tp_dict_cursor_next(cursor, &key, &entry) ||
+				tp_dict_cursor_ordinal(cursor) != i ||
+				tp_term_key_compare(&key, &terms[i].key) != 0 ||
+				entry.doc_freq != df ||
+				entry.block_count != tp_posting_block_count(df) ||
+				entry.skip_index_offset != reader->header->skip_index_offset +
+												   skips * sizeof(TpSkipEntry))
+				return psprintf("FAIL: writer cursor at %u/%u", i, count);
+			skips += entry.block_count;
+			if (count < 2050 || i % 64 == 0 || i % 64 == 32 || i % 64 == 63 ||
+				i + 1 == count)
+			{
+				TpTermKey	at;
+				TpDictEntry found;
+				TpDictEntry at_entry;
+				uint32		ordinal;
+
+				tp_dict_key_at(reader, i, &at);
+				tp_dict_entry_at(reader, i, &at_entry);
+				if (tp_term_key_compare(&at, &key) != 0 ||
+					!tp_dict_lookup(
+							reader,
+							key.field_id,
+							key.lexeme,
+							key.lexeme_len,
+							&ordinal,
+							&found) ||
+					ordinal != i || found.doc_freq != df ||
+					at_entry.doc_freq != df ||
+					found.skip_index_offset != entry.skip_index_offset ||
+					at_entry.skip_index_offset != entry.skip_index_offset ||
+					tp_dict_lower_bound(
+							reader,
+							key.field_id,
+							key.lexeme,
+							key.lexeme_len) != i)
+					return psprintf("FAIL: writer API at %u/%u", i, count);
+				pfree((char *)at.lexeme);
+				if (!long_keys)
+				{
+					char *missing = psprintf(
+							"key%05u", (i % ((count + 1) / 2)) * 2 + 1);
+
+					if (tp_dict_lookup(
+								reader,
+								key.field_id,
+								missing,
+								strlen(missing),
+								NULL,
+								NULL) ||
+						tp_dict_lower_bound(
+								reader,
+								key.field_id,
+								missing,
+								strlen(missing)) != i + 1)
+						return psprintf(
+								"FAIL: writer miss at %u/%u", i, count);
+					pfree(missing);
+				}
+				if (df > 0)
+				{
+					TpSkipEntry last;
+
+					tp_segment_read_skip_entry(
+							reader,
+							entry.skip_index_offset,
+							entry.block_count - 1,
+							&last);
+					if (last.last_doc_id != df - 1 ||
+						last.doc_count != 1 + (df - 1) % TP_BLOCK_SIZE)
+						return psprintf(
+								"FAIL: writer skip at %u/%u", i, count);
+				}
+			}
+			pfree((char *)key.lexeme);
+		}
+		if (tp_dict_cursor_next(cursor, &key, NULL) ||
+			tp_dict_lower_bound(reader, 0, "", 0) != 0 ||
+			tp_dict_lower_bound(reader, 1, "z", 1) != count ||
+			tp_dict_lookup(reader, 0, "", 0, NULL, NULL) ||
+			tp_dict_lookup(reader, 1, "z", 1, NULL, NULL))
+			return psprintf("FAIL: writer end/absence for %u terms", count);
+		tp_dict_cursor_close(cursor);
+		if (!long_keys)
+		{
+			for (int length = 0; length <= 8; length++)
+			{
+				TpSegmentPrefixCandidates candidates;
+				uint32					  expected = 0;
+				uint32					  matching = 0;
+
+				for (uint32 i = 0; length > 0 && i < count; i++)
+					if (terms[i].key.field_id == 0 &&
+						memcmp(terms[i].key.lexeme, "key00000", length) == 0)
+					{
+						expected = Max(expected, terms[i].doc_freq);
+						matching++;
+					}
+				tp_segment_prefix_candidates_init(
+						reader, 0, "key00000", length, 1, &candidates);
+				if (candidates.estimate != expected ||
+					(matching > 1 && candidates.doc_bitmap == NULL))
+					return psprintf(
+							"FAIL: writer prefix %d/%u", length, count);
+				tp_test_free_prefix_candidates(&candidates);
+			}
+		}
+		tp_segment_close(reader);
+		MemoryContextSwitchTo(owner);
+		MemoryContextDelete(context);
+	}
+	return pstrdup("OK");
+}
 
 static const struct
 {
@@ -1545,6 +2665,10 @@ static const struct
 		{"v6_merge_field_mismatch", tp_test_v6_merge_field_mismatch},
 		{"v6_unknown_version", tp_test_v6_unknown_version},
 		{"v6_serial_fieldnorms", tp_test_verify_serial_fieldnorms},
+		{"dict_api", tp_test_dict_api},
+		{"dict_codec", tp_test_dict_codec},
+		{"v6_dict_shapes", tp_test_dict_shapes},
+		{"v6_dictionary_merge_bound", tp_test_dictionary_merge_bound},
 };
 
 Datum
@@ -2292,20 +3416,12 @@ typedef struct TermBlockInfo
 static void
 validate_terms(TermInfo *terms, uint32 num_terms)
 {
-	uint64 string_pos	= 0;
 	uint64 skip_entries = 0;
 	uint32 i;
 
-	if (!tp_dictionary_offsets_fit(num_terms))
-		ereport(ERROR,
-				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("pg_textsearch: segment dictionary exceeds %u terms",
-						TP_MAX_DICTIONARY_TERMS)));
-
 	for (i = 0; i < num_terms; i++)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
-		uint64 blocks	  = tp_posting_block_count(terms[i].count);
+		uint64 blocks = tp_posting_block_count(terms[i].count);
 
 		if (terms[i].key.field_id == TP_FIELD_ID_INVALID)
 			ereport(ERROR,
@@ -2321,13 +3437,6 @@ validate_terms(TermInfo *terms, uint32 num_terms)
 		/* Older writers could append uncapped counts to L0. */
 		for (uint32 j = 0; j < terms[i].count; j++)
 			terms[i].freqs[j] = tp_posting_frequency(terms[i].freqs[j]);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
-			ereport(ERROR,
-					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: segment string pool exceeds the "
-							"4 GiB format limit")));
-		string_pos += entry_size;
 
 		if (blocks > TP_MAX_GROWABLE_CAPACITY - skip_entries)
 			ereport(ERROR,
@@ -2352,11 +3461,17 @@ validate_terms(TermInfo *terms, uint32 num_terms)
  *     `tp_docmap_destroy`).  The arrays inside TermInfo are presumed
  *     to live in a memory context the caller drops as a whole.
  *
- * Layout: [header] -> [dictionary] -> [postings] -> [skip index] ->
- *         [field stats] -> [term starts] -> [fieldnorm] -> [ctid map]
+ * Layout: [header] -> [postings] -> [skip index] -> [dictionary index] ->
+ *         [dictionary blocks] -> [field stats] -> [fieldnorm] -> [ctid map]
  *
  * This matches the merge format: postings written before skip index.
  */
+static void
+segment_dict_write(void *arg, const void *bytes, Size length)
+{
+	tp_segment_writer_write(arg, bytes, length);
+}
+
 BlockNumber
 tp_write_segment(
 		Relation		 index,
@@ -2364,20 +3479,20 @@ tp_write_segment(
 		uint32			 num_terms,
 		TpDocMapBuilder *docmap)
 {
-	BlockNumber		  header_block;
-	BlockNumber		  page_index_root;
-	TpSegmentWriter	  writer;
-	TpSegmentHeader	  header;
-	TpDictionary	  dict;
-	TpFieldTermStarts fields = {0};
+	BlockNumber		header_block;
+	BlockNumber		page_index_root;
+	TpSegmentWriter writer;
+	TpSegmentHeader header;
+	TpDictionary	dict;
+	TpDictEncoder  *encoder = NULL;
 
-	uint32			*string_offsets;
+	uint32			*string_offsets = NULL;
 	uint64			 string_pos;
 	uint32			 i;
 	Buffer			 header_buf;
 	Page			 header_page;
 	TpSegmentHeader *existing_header;
-	TermBlockInfo	*term_blocks;
+	TermBlockInfo	*term_blocks = NULL;
 
 	/* Accumulated skip entries for all terms */
 	TpSkipEntry *all_skip_entries;
@@ -2421,7 +3536,8 @@ tp_write_segment(
 	header.field_stats_offset = 0;
 
 	/* Dictionary immediately follows header */
-	header.dictionary_offset = sizeof(TpSegmentHeader);
+	if (write_legacy)
+		header.dictionary_offset = sizeof(TpSegmentHeader);
 
 	/*
 	 * Placeholder per-segment counts; header.num_docs and
@@ -2438,67 +3554,81 @@ tp_write_segment(
 	/* Write placeholder header */
 	tp_segment_writer_write(&writer, &header, sizeof(TpSegmentHeader));
 
-	/* Write dictionary section */
-	dict.num_terms = num_terms;
-	tp_segment_writer_write(
-			&writer, &dict, offsetof(TpDictionary, string_offsets));
-
-	/* Build string offsets */
-	string_offsets = palloc_extended(
-			num_terms * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
-	string_pos = 0;
-	for (i = 0; i < num_terms; i++)
+	/* Only the injected V4 compatibility writer retains this layout. */
+	if (write_legacy)
 	{
-		uint64 entry_size = tp_string_pool_entry_size(terms[i].key.lexeme_len);
-
-		if (tp_string_pool_offset_overflows(string_pos, entry_size))
+		if ((uint64)num_terms * sizeof(TpDictEntry) > TP_MAX_DICT_DATA_BYTES)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-					 errmsg("pg_textsearch: segment string pool exceeds the "
-							"4 GiB format limit"),
-					 errhint("The corpus vocabulary is too large for a "
-							 "single segment.")));
+					 errmsg("pg_textsearch: legacy dictionary exceeds 4 "
+							"GiB")));
+		/* Write dictionary section */
+		dict.num_terms = num_terms;
+		tp_segment_writer_write(
+				&writer, &dict, offsetof(TpDictionary, string_offsets));
 
-		string_offsets[i] = (uint32)string_pos;
-		string_pos += entry_size;
-	}
-
-	/* Write string offsets array */
-	tp_segment_writer_write(
-			&writer, string_offsets, num_terms * sizeof(uint32));
-
-	/* Write string pool */
-	header.strings_offset = writer.current_offset;
-	for (i = 0; i < num_terms; i++)
-	{
-		uint32 length	   = terms[i].key.lexeme_len;
-		uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
-
-		tp_record_field_start(&fields, terms[i].key.field_id, i);
-		tp_segment_writer_write(&writer, &length, sizeof(uint32));
-		tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
-		tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
-	}
-
-	/* Record entries offset - dict entries written after postings loop */
-	header.entries_offset = writer.current_offset;
-
-	/* Write placeholder dict entries - we'll fill them in after streaming */
-	{
-		TpDictEntry placeholder;
-		memset(&placeholder, 0, sizeof(TpDictEntry));
+		/* Build string offsets */
+		string_offsets = palloc_extended(
+				num_terms * sizeof(uint32), MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+		string_pos = 0;
 		for (i = 0; i < num_terms; i++)
-			tp_segment_writer_write(
-					&writer, &placeholder, sizeof(TpDictEntry));
+		{
+			uint64 entry_size = sizeof(TpStringEntry) +
+								(uint64)terms[i].key.lexeme_len +
+								sizeof(uint32);
+			if (tp_dictionary_data_overflows(string_pos, entry_size))
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("pg_textsearch: segment string pool exceeds "
+								"the "
+								"4 GiB format limit"),
+						 errhint("The corpus vocabulary is too large for a "
+								 "single segment.")));
+
+			string_offsets[i] = (uint32)string_pos;
+			string_pos += entry_size;
+		}
+
+		/* Write string offsets array */
+		tp_segment_writer_write(
+				&writer, string_offsets, num_terms * sizeof(uint32));
+
+		/* Write string pool */
+		header.strings_offset = writer.current_offset;
+		for (i = 0; i < num_terms; i++)
+		{
+			uint32 length	   = terms[i].key.lexeme_len;
+			uint32 dict_offset = (uint32)((uint64)i * sizeof(TpDictEntry));
+
+			tp_segment_writer_write(&writer, &length, sizeof(uint32));
+			tp_segment_writer_write(&writer, terms[i].key.lexeme, length);
+			tp_segment_writer_write(&writer, &dict_offset, sizeof(uint32));
+		}
+
+		/* Record entries offset - dict entries written after postings loop */
+		header.entries_offset = writer.current_offset;
+
+		/* Write placeholder dict entries - we'll fill them in after streaming
+		 */
+		{
+			TpDictEntry placeholder;
+			memset(&placeholder, 0, sizeof(TpDictEntry));
+			for (i = 0; i < num_terms; i++)
+				tp_segment_writer_write(
+						&writer, &placeholder, sizeof(TpDictEntry));
+		}
 	}
+	else
+		encoder = tp_dict_encoder_create_replay(num_terms);
 
 	/* Postings start here - streaming format writes postings first */
 	header.postings_offset = writer.current_offset;
 
 	/* Initialize per-term tracking and skip entry accumulator */
-	term_blocks = palloc_extended(
-			num_terms * sizeof(TermBlockInfo),
-			MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
+	if (write_legacy)
+		term_blocks = palloc_extended(
+				num_terms * sizeof(TermBlockInfo),
+				MCXT_ALLOC_HUGE | MCXT_ALLOC_ZERO);
 
 	skip_entries_capacity = 1024;
 	skip_entries_count	  = 0;
@@ -2513,20 +3643,29 @@ tp_write_segment(
 		uint32			block_idx;
 		uint32			num_blocks;
 		TpBlockPosting *block_postings = NULL;
+		uint32			skip_start	   = skip_entries_count;
 
 		/* Record where this term's postings start */
-		term_blocks[i].posting_offset	= writer.current_offset;
-		term_blocks[i].skip_entry_start = skip_entries_count;
-		term_blocks[i].doc_freq			= terms[i].doc_freq;
+		if (write_legacy)
+		{
+			term_blocks[i].posting_offset	= writer.current_offset;
+			term_blocks[i].skip_entry_start = skip_entries_count;
+			term_blocks[i].doc_freq			= terms[i].doc_freq;
+		}
 
 		if (doc_count == 0)
 		{
-			term_blocks[i].block_count = 0;
+			if (write_legacy)
+				term_blocks[i].block_count = 0;
+			else
+				tp_dict_encoder_add(
+						encoder, &terms[i].key, terms[i].doc_freq, 0);
 			continue;
 		}
 
-		num_blocks				   = (uint32)tp_posting_block_count(doc_count);
-		term_blocks[i].block_count = num_blocks;
+		num_blocks = (uint32)tp_posting_block_count(doc_count);
+		if (write_legacy)
+			term_blocks[i].block_count = num_blocks;
 
 		/* Convert postings to block format */
 		block_postings = palloc(doc_count * sizeof(TpBlockPosting));
@@ -2656,6 +3795,12 @@ tp_write_segment(
 		}
 
 		pfree(block_postings);
+		if (!write_legacy)
+			tp_dict_encoder_add(
+					encoder,
+					&terms[i].key,
+					terms[i].doc_freq,
+					skip_entries_count - skip_start);
 	}
 
 	/* Skip index starts here - after all postings */
@@ -2672,16 +3817,31 @@ tp_write_segment(
 
 	pfree(all_skip_entries);
 
+	if (!write_legacy)
+	{
+		header.dictionary_offset = writer.current_offset;
+		header.strings_offset	 = header.dictionary_offset +
+								tp_dict_index_size(num_terms);
+		tp_dict_encoder_replay(encoder, segment_dict_write, &writer);
+		for (i = 0; i < num_terms; i++)
+		{
+			tp_dict_encoder_add(
+					encoder,
+					&terms[i].key,
+					terms[i].doc_freq,
+					(uint32)tp_posting_block_count(terms[i].doc_freq));
+			CHECK_FOR_INTERRUPTS();
+		}
+		tp_dict_encoder_finish(encoder, segment_dict_write, &writer);
+		header.entries_offset = writer.current_offset;
+	}
+
 	/* Write per-field statistics */
 	header.field_stats_offset = writer.current_offset;
 	tp_segment_writer_write(
 			&writer,
 			docmap->field_stats,
 			docmap->field_count * sizeof(TpSegmentFieldStats));
-	tp_segment_writer_write(
-			&writer,
-			tp_finish_field_starts(&fields, &header),
-			docmap->field_count * sizeof(uint32));
 
 	/* Write fieldnorm table */
 	header.fieldnorm_offset = writer.current_offset;
@@ -2754,7 +3914,7 @@ tp_write_segment(
 	header.num_pages = writer.pages_allocated;
 
 	/*
-	 * Now write the dictionary entries with correct skip_index_offset values.
+	 * The injected V4 writer alone backpatches fixed dictionary entries.
 	 * Do this BEFORE tp_segment_writer_finish so writer.pages is still valid.
 	 *
 	 * Each per-page batch of patches is logged as a GenericXLog delta record
@@ -2762,6 +3922,7 @@ tp_write_segment(
 	 * the cost of a full-page WAL image for what amounts to a small number
 	 * of 16-byte dict-entry updates per page.
 	 */
+	if (write_legacy)
 	{
 		Buffer			  dict_buf	 = InvalidBuffer;
 		Page			  dict_page	 = NULL;
@@ -2927,6 +4088,7 @@ tp_write_segment(
 			uint64 v5_total_tokens = tp_injected_v5_segment_total_len(
 					header.total_tokens);
 
+			existing_header->dictionary_offset	 = header.dictionary_offset;
 			existing_header->strings_offset		 = header.strings_offset;
 			existing_header->entries_offset		 = header.entries_offset;
 			existing_header->postings_offset	 = header.postings_offset;
@@ -3063,6 +4225,22 @@ tp_segment_free_pages(Relation index, BlockNumber *pages, uint32 num_pages)
  * Unified segment dump function using DumpOutput abstraction.
  * This allows dumping to either StringInfo (SQL return) or FILE.
  */
+static void
+dump_segment_range(DumpOutput *out, const char *name, uint64 start, uint64 end)
+{
+	if (end < start)
+		tp_segment_error_corrupted("dump section offsets are reversed");
+	if (end == start)
+		dump_printf(out, "%s: empty\n", name);
+	else
+		dump_printf(
+				out,
+				"%s: pages %u-%u\n",
+				name,
+				(uint32)(start / SEGMENT_DATA_PER_PAGE),
+				(uint32)((end - 1) / SEGMENT_DATA_PER_PAGE));
+}
+
 void
 tp_dump_segment_to_output(
 		Relation index, BlockNumber segment_root, DumpOutput *out)
@@ -3195,8 +4373,18 @@ tp_dump_segment_to_output(
 	dump_printf(out, "\n=== SECTION OFFSETS ===\n");
 	dump_printf(
 			out, "Dictionary offset: %" PRIu64 "\n", header.dictionary_offset);
-	dump_printf(out, "Strings offset: %" PRIu64 "\n", header.strings_offset);
-	dump_printf(out, "Entries offset: %" PRIu64 "\n", header.entries_offset);
+	dump_printf(
+			out,
+			header.version >= TP_SEGMENT_FORMAT_VERSION_6
+					? "Dictionary data offset: %" PRIu64 "\n"
+					: "Strings offset: %" PRIu64 "\n",
+			header.strings_offset);
+	dump_printf(
+			out,
+			header.version >= TP_SEGMENT_FORMAT_VERSION_6
+					? "Dictionary data end: %" PRIu64 "\n"
+					: "Entries offset: %" PRIu64 "\n",
+			header.entries_offset);
 	dump_printf(
 			out, "Skip index offset: %" PRIu64 "\n", header.skip_index_offset);
 	dump_printf(out, "Postings offset: %" PRIu64 "\n", header.postings_offset);
@@ -3215,7 +4403,80 @@ tp_dump_segment_to_output(
 			header.ctid_offsets_offset);
 
 	/* Page layout summary */
-	if (header.data_size > 0)
+	if (header.version >= TP_SEGMENT_FORMAT_VERSION_6)
+	{
+		TpSegmentReader *reader = tp_segment_open(index, segment_root);
+		TpDictSize		 size;
+		BlockNumber		*pages;
+		uint32			 page_count;
+		uint64			 physical_bytes;
+		uint64			 dictionary_bytes;
+
+		tp_dict_measure(reader, &size);
+		dictionary_bytes = size.index_bytes + size.text_bytes +
+						   size.field_prefix_bytes + size.metadata_bytes;
+		if (dictionary_bytes !=
+			tp_dict_data_end(&header) - tp_dict_index_offset(&header))
+			tp_segment_error_corrupted("dictionary byte accounting mismatch");
+		page_count	   = tp_segment_collect_pages(index, segment_root, &pages);
+		physical_bytes = (uint64)page_count * BLCKSZ;
+		pfree(pages);
+		if (physical_bytes < header.data_size)
+			tp_segment_error_corrupted("segment data exceeds allocated pages");
+		dump_printf(out, "\n=== DICTIONARY STORAGE ===\n");
+		dump_printf(out, "Dictionary bytes: %" PRIu64 "\n", dictionary_bytes);
+		dump_printf(out, "Block index bytes: %" PRIu64 "\n", size.index_bytes);
+		dump_printf(
+				out,
+				"  Included signpost bytes: %" PRIu64 "\n",
+				size.index_bytes / sizeof(TpDictBlockIndexEntry) *
+						sizeof(((TpDictBlockIndexEntry *)0)->abbreviation));
+		dump_printf(out, "Text suffix bytes: %" PRIu64 "\n", size.text_bytes);
+		dump_printf(
+				out,
+				"Field-prefix bytes: %" PRIu64 "\n",
+				size.field_prefix_bytes);
+		dump_printf(
+				out,
+				"Metadata varint bytes: %" PRIu64 "\n",
+				size.metadata_bytes);
+		dump_printf(
+				out, "Logical segment bytes: %" PRIu64 "\n", header.data_size);
+		dump_printf(
+				out, "Physical segment bytes: %" PRIu64 "\n", physical_bytes);
+		dump_printf(
+				out,
+				"Segment page overhead bytes: %" PRIu64 "\n",
+				physical_bytes - header.data_size);
+		dump_printf(out, "\n=== PAGE LAYOUT ===\n");
+		dump_segment_range(
+				out,
+				"Postings",
+				header.postings_offset,
+				header.skip_index_offset);
+		dump_segment_range(
+				out,
+				"Skips",
+				header.skip_index_offset,
+				tp_dict_index_offset(&header));
+		dump_segment_range(
+				out,
+				"Dictionary index",
+				tp_dict_index_offset(&header),
+				tp_dict_data_offset(&header));
+		dump_segment_range(
+				out,
+				"Dictionary blocks",
+				tp_dict_data_offset(&header),
+				tp_dict_data_end(&header));
+		dump_segment_range(
+				out,
+				"Document metadata",
+				header.field_stats_offset,
+				header.data_size);
+		tp_segment_close(reader);
+	}
+	else if (header.data_size > 0)
 	{
 		dump_printf(out, "\n=== PAGE LAYOUT ===\n");
 		dump_printf(
@@ -3251,8 +4512,7 @@ tp_dump_segment_to_output(
 	if (header.num_terms > 0 && header.dictionary_offset > 0)
 	{
 		TpSegmentReader *reader;
-		TpDictionary	 dict_header;
-		uint32			*string_offsets;
+		TpDictCursor	*cursor;
 		uint32			 i;
 
 		/* Validate offsets */
@@ -3271,20 +4531,7 @@ tp_dump_segment_to_output(
 
 		reader = tp_segment_open(index, segment_root);
 
-		/* Read dictionary header */
-		tp_segment_read(
-				reader,
-				header.dictionary_offset,
-				&dict_header,
-				sizeof(dict_header.num_terms));
-
-		/* Read string offsets */
-		string_offsets = palloc(sizeof(uint32) * dict_header.num_terms);
-		tp_segment_read(
-				reader,
-				header.dictionary_offset + sizeof(dict_header.num_terms),
-				string_offsets,
-				sizeof(uint32) * dict_header.num_terms);
+		cursor = tp_dict_cursor_open(reader, 0);
 
 		/* In full mode show all terms; otherwise limit */
 		terms_to_show = out->full_dump ? header.num_terms
@@ -3292,23 +4539,14 @@ tp_dump_segment_to_output(
 
 		for (i = 0; i < terms_to_show; i++)
 		{
-			TpTermKey key;
+			TpTermKey	key;
+			TpDictEntry entry;
 
-			tp_segment_read_term_key_at_index(
-					reader, i, &string_offsets[i], &key);
-
-			if (strlen(key.lexeme) > 1024)
-			{
-				dump_printf(out, "  [%u] ERROR: Invalid string length\n", i);
-				pfree((char *)key.lexeme);
-				continue;
-			}
+			if (!tp_dict_cursor_next(cursor, &key, &entry))
+				elog(ERROR, "segment dictionary ended before term %u", i);
 
 			{
 				/* Block-based storage */
-				TpDictEntry entry;
-				tp_segment_read_dict_entry(reader, &header, i, &entry);
-
 				dump_printf(
 						out,
 						"  [%04u] field=%u '%-30s' (docs=%4u, blocks=%4u)\n",
@@ -3398,7 +4636,7 @@ tp_dump_segment_to_output(
 					header.num_terms - terms_to_show);
 		}
 
-		pfree(string_offsets);
+		tp_dict_cursor_close(cursor);
 		tp_segment_close(reader);
 	}
 

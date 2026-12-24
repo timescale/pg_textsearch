@@ -188,7 +188,7 @@ FROM generate_series(151, 300) AS i;
 SELECT bm25_spill_index('mixed_idx');
  bm25_spill_index 
 ------------------
-                8
+                7
 (1 row)
 
 -- Query should work across mixed compressed/uncompressed segments
@@ -223,7 +223,7 @@ FROM generate_series(301, 450) AS i;
 SELECT bm25_spill_index('mixed_idx');
  bm25_spill_index 
 ------------------
-               13
+               12
 (1 row)
 
 -- Now we have: compressed segment, uncompressed segment, compressed segment

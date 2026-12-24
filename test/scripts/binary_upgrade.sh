@@ -104,20 +104,22 @@ sed -i "s/$guard/IF lib_ver OPERATOR(pg_catalog.<>) '$CURRENT_VERSION' THEN/" \
 # Pre-1.6 projections now use float4 index scores; BMW display precision
 # follows today's suite. Release patches adapt intentional planner/storage
 # changes and replace direct calls to the now-private scoring stub.
+# Dictionary compression changes spill root pages. Its smaller output
+# also needs a larger low-frequency fixture to exceed the same merge cap.
 # Never regenerate expected output or ignore a failing test at runtime.
 patches=()
 case "$OLD_VERSION" in
   1.4.0)
-    patches=(pre-1.6 1.4.0)
+    patches=(pre-1.6 1.4.0 dictionary)
     ;;
   1.5.0|1.5.1)
-    patches=(pre-1.6 1.5)
+    patches=(pre-1.6 1.5 dictionary dictionary-1.5)
     ;;
   1.6.0)
-    patches=(1.6.0 ranked-boolean-generic-plan)
+    patches=(1.6.0 ranked-boolean-generic-plan dictionary dictionary-1.5)
     ;;
   1.6.1)
-    patches=(ranked-boolean-generic-plan)
+    patches=(ranked-boolean-generic-plan dictionary dictionary-1.5)
     ;;
   1.7.0)
     ;;

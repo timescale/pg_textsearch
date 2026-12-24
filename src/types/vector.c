@@ -29,6 +29,7 @@
 #include "index/metapage.h"
 #include "index/resolve.h"
 #include "types/vector.h"
+#include "varint.h"
 
 #if SIZEOF_VOID_P == 4
 #define CURSOR_END(cursor) ((const uint8 *)UINT32_MAX)
@@ -58,55 +59,30 @@
 size_t
 tpvector_varint_encode(uint32 v, uint8 *out)
 {
-	size_t n = 0;
-
-	while (v >= 0x80)
-	{
-		out[n++] = (uint8)(v | 0x80);
-		v >>= 7;
-	}
-	out[n++] = (uint8)v;
-	return n;
+	return tp_varint_encode(v, out);
 }
 
 uint32
 tpvector_varint_decode(const uint8 **cursor, const uint8 *end)
 {
-	uint32		 result = 0;
-	int			 shift	= 0;
-	const uint8 *p		= *cursor;
+	uint32		   result;
+	TpVarintStatus status = tp_varint_decode(cursor, end, &result);
 
-	while (p < end && (*p & 0x80) != 0)
-	{
-		result |= ((uint32)(*p & 0x7F)) << shift;
-		shift += 7;
-		p++;
-		if (shift >= 32)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("bm25vector varint exceeds 32 bits")));
-	}
-	if (p >= end)
+	if (status == TP_VARINT_OVERFLOW)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("bm25vector varint exceeds 32 bits")));
+	if (status == TP_VARINT_TRUNCATED)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("bm25vector varint truncated")));
-	result |= ((uint32)*p) << shift;
-	p++;
-	*cursor = p;
 	return result;
 }
 
 size_t
 tpvector_varint_size(uint32 v)
 {
-	size_t n = 1;
-
-	while (v >= 0x80)
-	{
-		v >>= 7;
-		n++;
-	}
-	return n;
+	return tp_varint_size(v);
 }
 
 /* ---------------------------------------------------------------------
