@@ -574,7 +574,47 @@ SELECT o.id, (
 FROM implicit_outer o
 WHERE o.id = 4;
 
-DROP TABLE implicit_outer, implicit_inner CASCADE;
+SELECT o.id, (
+  SELECT ROUND((o.content <@> to_bm25query('blue'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+
+-- The same cases on a text[] column
+CREATE TABLE implicit_outer_arr (id INT PRIMARY KEY, tags TEXT[]);
+INSERT INTO implicit_outer_arr
+SELECT i, ARRAY['red', CASE WHEN i % 4 = 0 THEN 'blue' ELSE 'green' END]
+FROM generate_series(1, 8) i;
+CREATE INDEX implicit_outer_arr_idx ON implicit_outer_arr USING bm25(tags)
+    WITH (text_config='english');
+
+SELECT id, ROUND((tags <@> to_bm25query('blue', 'implicit_outer_arr_idx'))::numeric, 4) as score
+FROM implicit_outer_arr
+WHERE id = 4;
+
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> to_bm25query('blue', 'implicit_outer_arr_idx'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> 'blue')::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> to_bm25query('blue'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+
+DROP TABLE implicit_outer, implicit_outer_arr, implicit_inner CASCADE;
 
 -- Cleanup
 DROP TABLE implicit_types CASCADE;

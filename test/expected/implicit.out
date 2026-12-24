@@ -717,7 +717,62 @@ WHERE o.id = 4;
 ERROR:  no BM25 index found for text <@> text expression
 DETAIL:  Create a BM25 index on the column or use ORDER BY.
 HINT:  SELECT col <@> to_bm25query('q', 'idx') AS score
-DROP TABLE implicit_outer, implicit_inner CASCADE;
+SELECT o.id, (
+  SELECT ROUND((o.content <@> to_bm25query('blue'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer o
+WHERE o.id = 4;
+ERROR:  text <@> tpquery operator requires index
+HINT:  Use to_tpquery(text, index_name) for standalone scoring
+-- The same cases on a text[] column
+CREATE TABLE implicit_outer_arr (id INT PRIMARY KEY, tags TEXT[]);
+INSERT INTO implicit_outer_arr
+SELECT i, ARRAY['red', CASE WHEN i % 4 = 0 THEN 'blue' ELSE 'green' END]
+FROM generate_series(1, 8) i;
+CREATE INDEX implicit_outer_arr_idx ON implicit_outer_arr USING bm25(tags)
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation implicit_outer_arr_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 8 documents, avg_length=2.00
+SELECT id, ROUND((tags <@> to_bm25query('blue', 'implicit_outer_arr_idx'))::numeric, 4) as score
+FROM implicit_outer_arr
+WHERE id = 4;
+ id |  score  
+----+---------
+  4 | -1.2809
+(1 row)
+
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> to_bm25query('blue', 'implicit_outer_arr_idx'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+ id |  score  
+----+---------
+  4 | -1.2809
+(1 row)
+
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> 'blue')::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+ERROR:  no BM25 index found for text[] <@> text expression
+DETAIL:  Create a BM25 index on the column or use ORDER BY.
+HINT:  SELECT col <@> to_bm25query('q', 'idx') AS score
+SELECT o.id, (
+  SELECT ROUND((o.tags <@> to_bm25query('blue'))::numeric, 4)
+  FROM implicit_inner LIMIT 1
+) as score
+FROM implicit_outer_arr o
+WHERE o.id = 4;
+ERROR:  text <@> tpquery operator requires index
+HINT:  Use to_tpquery(text, index_name) for standalone scoring
+DROP TABLE implicit_outer, implicit_outer_arr, implicit_inner CASCADE;
 -- Cleanup
 DROP TABLE implicit_types CASCADE;
 DROP DOMAIN implicit_label;
