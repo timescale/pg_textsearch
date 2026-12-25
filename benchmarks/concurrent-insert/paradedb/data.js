@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798096984220,
+  "lastUpdate": 1798183241145,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (ParadeDB)": [
@@ -16372,6 +16372,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "ParadeDB INSERT latency (c=8)",
             "value": 0.915,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "580faeaf0b0d6d955ddadf658eab24914e67208b",
+          "message": "Keep Cranfield queries for the ParadeDB concurrent benchmark (#680)\n\nThe ParadeDB Cranfield concurrent-insert setup dropped\n`cranfield_paradedb_queries` without recreating it, so the follow-up\nquery step failed. The failure was hidden by `psql | tee` until #659\nmade workflow steps run with `pipefail`; the nightly\n`paradedb-benchmark` job has failed since 12-21.\n\nKeep the queries in the setup script, as the pg_textsearch concurrent\nsetup already does.\n\nVerified with a dispatched `paradedb`/`cranfield` run on this branch:\nall Cranfield steps, including concurrent insert queries, pass.",
+          "timestamp": "2026-12-24T19:37:55Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/580faeaf0b0d6d955ddadf658eab24914e67208b"
+        },
+        "date": 1798183152997,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ParadeDB INSERT TPS (c=1)",
+            "value": 2697.936919,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=1)",
+            "value": 0.371,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=2)",
+            "value": 5079.396181,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=2)",
+            "value": 0.394,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=4)",
+            "value": 8128.933125,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=4)",
+            "value": 0.492,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=8)",
+            "value": 12120.590543,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=8)",
+            "value": 0.66,
             "unit": "ms"
           }
         ]
