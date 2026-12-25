@@ -260,7 +260,38 @@ SELECT bm25_spill_index('mf_legacy_dense_compact_idx') > 0;
 INSERT INTO mf_legacy_dense_compact VALUES (3, 'gamma delta'), (4, 'epsilon');
 SELECT bm25_spill_index('mf_legacy_dense_compact_idx') > 0;
 
+BEGIN;
 DELETE FROM mf_legacy_dense_compact WHERE id = 1;
+SELECT set_config('mf.deleting_xid', pg_current_xact_id()::text, false)
+       IS NOT NULL AS recorded;
+COMMIT;
+
+-- VACUUM keeps the deleted row while another snapshot in this database,
+-- such as one held by an autovacuum ANALYZE, can still see it.  Wait
+-- until no other backend's xmin precedes the DELETE.
+DO $$
+DECLARE
+    deleting xid := current_setting('mf.deleting_xid')::xid8::xid;
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT 1
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND backend_xmin IS NOT NULL
+              AND age(backend_xmin) >= age(deleting)
+        );
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for older snapshots';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END
+$$;
+
 VACUUM mf_legacy_dense_compact;
 
 SET pg_textsearch.segments_per_level = 2;
