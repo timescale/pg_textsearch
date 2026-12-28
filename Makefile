@@ -112,7 +112,8 @@ INJECTION_REGRESS = scoring_injection merge_injection compaction_injection \
 	compaction_error_injection cache_error_injection \
 	force_merge_injection segment_reclaim_injection tombstone_bounds_injection \
 	vacuum_rebuild_injection query_hint_roundtrip memtable_stale_tail_injection \
-	standalone_reclaim_injection text_config_remap_injection
+	standalone_reclaim_injection text_config_remap_injection \
+	segment_corruption_injection
 REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
