@@ -497,127 +497,227 @@ fill_len_norms(float4 *len_norms, float4 b, float4 avg_doc_len)
 				(int32)decode_fieldnorm((uint8)i), b, avg_doc_len);
 }
 
-typedef struct TpZeroScoreState
+/*
+ * Filter-only documents scored 0.0, streamed after the positive results.
+ *
+ * BMW visits ranking postings only.  When every positive-score candidate
+ * fits in the batch, all of them are known, and the remaining matches are
+ * the filter's other documents, which tie at 0.0 and need no ranking.
+ * Instead of re-scoring ever larger batches to reach them, the scan pulls
+ * them from this cursor, which keeps its position across batches.
+ *
+ * The memtable is bounded, so its candidates are collected up front and
+ * its source is released with the scoring pass.  Segments are read
+ * lazily from the scoring snapshot; between batches an open reader keeps
+ * only its header pin, never a content lock or the per-index LWLock.  Memory
+ * is bounded by the positive results plus the memtable's candidates.
+ */
+struct TpZeroTail
 {
-	TpTopKHeap	 *heap;
+	Relation				index;
+	TpSegmentGraphSnapshot *snapshot;
+	TpBMWFilter			   *filter;
+	HTAB				   *excluded;
+	ItemPointerData		   *memtable_ctids;
+	int						memtable_count;
+	int						memtable_capacity;
+	int						memtable_pos;
+	uint32					level;
+	uint32					root_idx;
+	TpSegmentReader		   *reader;
+	uint32					minimum;
+	uint8				   *returned_docs; /* repeatable candidates only */
+};
+
+typedef struct TpZeroTailMemtable
+{
+	TpZeroTail	 *tail;
 	TpDataSource *source;
-	TpBMWFilter	 *filter;
-	TpBMWStats	 *stats;
-	HTAB		 *seen;
-} TpZeroScoreState;
+} TpZeroTailMemtable;
 
 static bool
-add_zero_score_result(TpZeroScoreState *state, ItemPointer ctid)
+zero_tail_memtable_document(ItemPointer ctid, void *arg)
 {
-	bool found;
+	TpZeroTailMemtable *walk = arg;
+	TpZeroTail		   *tail = walk->tail;
+	bool				found;
 
-	if (state->heap->size >= state->heap->capacity)
-		return false;
-	hash_search(state->seen, ctid, HASH_ENTER, &found);
+	CHECK_FOR_INTERRUPTS();
+	if (!tail->filter
+				 ->memtable_matches(tail->filter->state, walk->source, ctid))
+		return true;
+	hash_search(tail->excluded, ctid, HASH_ENTER, &found);
 	if (found)
-		return false;
-	tp_topk_add_resolved(state->heap, *ctid, 0.0);
+		return true;
+	if (tail->memtable_count == tail->memtable_capacity)
+	{
+		tail->memtable_capacity *= 2;
+		tail->memtable_ctids = repalloc(
+				tail->memtable_ctids,
+				tail->memtable_capacity * sizeof(ItemPointerData));
+	}
+	tail->memtable_ctids[tail->memtable_count++] = *ctid;
 	return true;
 }
 
-static bool
-add_memtable_zero_score(ItemPointer ctid, void *arg)
-{
-	TpZeroScoreState *state = arg;
-
-	CHECK_FOR_INTERRUPTS();
-	if (state->heap->size < state->heap->capacity &&
-		state->filter->memtable_matches(
-				state->filter->state, state->source, ctid) &&
-		add_zero_score_result(state, ctid) && state->stats != NULL)
-		state->stats->memtable_docs++;
-
-	return state->heap->size < state->heap->capacity;
-}
-
-/*
- * BMW visits ranking postings only. Once every positive-score candidate fits
- * in the batch, fill the remaining slots from the Boolean index candidates.
- * The seen set excludes positives without reopening their ranking postings.
- */
-static void
-fill_zero_score_results(
-		TpTopKHeap					 *heap,
+TpZeroTail *
+tp_zero_tail_create(
 		Relation					  index,
 		const TpSegmentGraphSnapshot *snapshot,
 		TpDataSource				 *memtable_src,
-		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter)
+		TpBMWFilter					 *filter,
+		const ItemPointerData		 *positives,
+		int							  positive_count)
 {
-	HASHCTL			 hash_ctl = {0};
-	TpZeroScoreState state	  = {
-			   .heap   = heap,
-			   .source = memtable_src,
-			   .filter = filter,
-			   .stats  = stats,
-	   };
+	HASHCTL		  hash_ctl = {0};
+	TpZeroTail	 *tail;
+	MemoryContext old;
 
-	if (filter == NULL || !filter->include_zero_scores ||
-		heap->size >= heap->capacity)
-		return;
+	if (filter == NULL || !filter->include_zero_scores)
+		return NULL;
+
+	/* The cursor lives exactly as long as the filter it drives. */
+	old			 = MemoryContextSwitchTo(GetMemoryChunkContext(filter));
+	tail		 = palloc0(sizeof(*tail));
+	tail->index	 = index;
+	tail->filter = filter;
+
+	/* Keep this pass's roots even if the statement snapshot goes away. */
+	tail->snapshot	= palloc(sizeof(*snapshot));
+	*tail->snapshot = *snapshot;
+	if (snapshot->root_count > 0)
+	{
+		tail->snapshot->roots = palloc(
+				snapshot->root_count * sizeof(BlockNumber));
+		memcpy(tail->snapshot->roots,
+			   snapshot->roots,
+			   snapshot->root_count * sizeof(BlockNumber));
+	}
 
 	hash_ctl.keysize   = sizeof(ItemPointerData);
 	hash_ctl.entrysize = sizeof(ItemPointerData);
 	hash_ctl.hcxt	   = CurrentMemoryContext;
-	state.seen		   = hash_create(
-			"Boolean zero-score candidates",
-			Max(heap->size, 128),
+	tail->excluded	   = hash_create(
+			"BM25 zero-score tail",
+			Max(positive_count, 128),
 			&hash_ctl,
 			HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	for (int i = 0; i < heap->size; i++)
-		hash_search(state.seen, &heap->ctids[i], HASH_ENTER, NULL);
+	for (int i = 0; i < positive_count; i++)
+		hash_search(tail->excluded, &positives[i], HASH_ENTER, NULL);
 
+	tail->memtable_capacity = 64;
+	tail->memtable_ctids	= palloc(
+			   tail->memtable_capacity * sizeof(ItemPointerData));
 	if (memtable_src != NULL)
 	{
+		TpZeroTailMemtable walk = {.tail = tail, .source = memtable_src};
+
 		tp_source_foreach_document(
-				memtable_src, add_memtable_zero_score, &state);
+				memtable_src, zero_tail_memtable_document, &walk);
 		filter->reset(filter->state);
 	}
+	MemoryContextSwitchTo(old);
+	return tail;
+}
 
-	for (uint32 level = 0;
-		 level < TP_MAX_LEVELS && heap->size < heap->capacity;
-		 level++)
+/* Done with the current segment: release its reader and dedupe state. */
+static void
+zero_tail_release_segment(TpZeroTail *tail)
+{
+	if (tail->reader != NULL)
 	{
-		uint32			   root_count;
-		const BlockNumber *roots =
-				tp_segment_graph_snapshot_level(snapshot, level, &root_count);
-
-		for (uint32 root_idx = 0;
-			 root_idx < root_count && heap->size < heap->capacity;
-			 root_idx++)
-		{
-			TpSegmentReader *reader	 = tp_segment_open(index, roots[root_idx]);
-			uint32			 minimum = 0;
-
-			while (heap->size < heap->capacity)
-			{
-				uint32			doc_id;
-				ItemPointerData ctid;
-
-				CHECK_FOR_INTERRUPTS();
-				if (!filter->segment_next(
-							filter->state, reader, minimum, &doc_id, false))
-					elog(ERROR, "BM25 Boolean candidate traversal declined");
-				if (doc_id == UINT32_MAX)
-					break;
-				minimum = doc_id + 1;
-				if (!tp_segment_is_alive(reader, doc_id))
-					continue;
-				tp_segment_lookup_ctid(reader, doc_id, &ctid);
-				if (ItemPointerIsValid(&ctid) &&
-					add_zero_score_result(&state, &ctid) && stats != NULL)
-					stats->segment_docs_scored++;
-			}
-			filter->reset(filter->state);
-			tp_segment_close(reader);
-		}
+		tail->filter->reset(tail->filter->state);
+		tp_segment_close(tail->reader);
+		tail->reader = NULL;
 	}
-	hash_destroy(state.seen);
+	if (tail->returned_docs != NULL)
+	{
+		pfree(tail->returned_docs);
+		tail->returned_docs = NULL;
+	}
+}
+
+/*
+ * Fill `ctids` with up to `max` further zero-score results; 0 means the
+ * tail is exhausted.
+ */
+int
+tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max)
+{
+	TpBMWFilter *filter = tail->filter;
+	int			 count	= 0;
+
+	while (count < max && tail->memtable_pos < tail->memtable_count)
+		ctids[count++] = tail->memtable_ctids[tail->memtable_pos++];
+
+	while (count < max && tail->level < TP_MAX_LEVELS)
+	{
+		uint32			doc_id;
+		ItemPointerData ctid;
+		bool			found;
+
+		if (tail->reader == NULL)
+		{
+			uint32			   root_count;
+			const BlockNumber *roots = tp_segment_graph_snapshot_level(
+					tail->snapshot, tail->level, &root_count);
+
+			if (tail->root_idx >= root_count)
+			{
+				tail->level++;
+				tail->root_idx = 0;
+				continue;
+			}
+			tail->reader = tp_segment_open(tail->index, roots[tail->root_idx]);
+			if (filter->candidates_may_repeat)
+				tail->returned_docs = palloc0(
+						(tail->reader->header->num_docs + 7) / 8);
+		}
+
+		CHECK_FOR_INTERRUPTS();
+		if (!filter->segment_next(
+					filter->state,
+					tail->reader,
+					tail->minimum,
+					&doc_id,
+					false))
+			elog(ERROR, "BM25 Boolean candidate traversal declined");
+		if (doc_id == UINT32_MAX)
+		{
+			zero_tail_release_segment(tail);
+			tail->root_idx++;
+			tail->minimum = 0;
+			continue;
+		}
+		tail->minimum = doc_id + 1;
+		if (tail->returned_docs != NULL)
+		{
+			uint8 bit = (uint8)(1 << (doc_id % 8));
+
+			if (tail->returned_docs[doc_id / 8] & bit)
+				continue;
+			tail->returned_docs[doc_id / 8] |= bit;
+		}
+		if (!tp_segment_is_alive(tail->reader, doc_id))
+			continue;
+		tp_segment_lookup_ctid(tail->reader, doc_id, &ctid);
+		if (!ItemPointerIsValid(&ctid))
+			continue;
+		hash_search(tail->excluded, &ctid, HASH_FIND, &found);
+		if (!found)
+			ctids[count++] = ctid;
+	}
+
+	/* Between batches the open reader keeps only its header pin. */
+	if (tail->reader != NULL)
+		tp_segment_release_page_pins(tail->reader);
+	return count;
+}
+
+void
+tp_zero_tail_close(TpZeroTail *tail)
+{
+	zero_tail_release_segment(tail);
 }
 
 /*
@@ -974,8 +1074,6 @@ tp_score_single_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
-	fill_zero_score_results(
-			&heap, index, snapshot, memtable_src, stats, filter);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);
@@ -2322,8 +2420,6 @@ tp_score_multi_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
-	fill_zero_score_results(
-			&heap, index, snapshot, memtable_src, stats, filter);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);

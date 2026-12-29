@@ -60,6 +60,10 @@ typedef struct TpScanOpaqueData
 	/* CTIDs already emitted; used across limit-doubling re-execs. */
 	struct HTAB *returned_ctids;
 
+	/* Filter-only results at score 0.0, after every positive result. */
+	struct TpZeroTail *zero_tail;
+	bool			   emitting_zero_tail;
+
 	/* Typed fields this scan has authorized, and for which user. */
 	Bitmapset *authorized_fields;
 	Oid		   authorized_user;

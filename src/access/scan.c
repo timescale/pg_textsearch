@@ -212,6 +212,14 @@ tp_rescan_cleanup_results(TpScanOpaque so)
 		BufFileClose(so->boolean_results);
 		so->boolean_results = NULL;
 	}
+
+	if (so->zero_tail)
+	{
+		tp_zero_tail_close(so->zero_tail);
+		so->zero_tail		   = NULL;
+		so->emitting_zero_tail = false;
+		MemoryContextReset(so->boolean_context);
+	}
 }
 
 /* Release decoded clauses, term strings, filters and tokenizer scratch. */
@@ -902,6 +910,26 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 		if (so->current_pos >= so->result_count || so->eof_reached)
 		{
 			/*
+			 * Every positive result has been returned; the remaining
+			 * matches all score 0.0 and stream without re-scoring.
+			 */
+			if (so->zero_tail != NULL && !so->eof_reached)
+			{
+				so->result_count = tp_zero_tail_next(
+						so->zero_tail, so->result_ctids, so->max_results_used);
+				so->current_pos = 0;
+				if (so->result_count == 0)
+				{
+					so->eof_reached = true;
+					return false;
+				}
+				for (int i = 0; i < so->result_count; i++)
+					so->result_scores[i] = 0.0f;
+				so->emitting_zero_tail = true;
+				continue;
+			}
+
+			/*
 			 * If result_count hit the internal limit, there may be
 			 * more documents.  Double the limit and re-execute the
 			 * scoring query.
@@ -926,7 +954,7 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 
 				so->limit = new_limit;
 				if (tp_execute_scoring_query(scan) &&
-					so->result_count > old_count)
+					(so->result_count > old_count || so->zero_tail != NULL))
 				{
 					/*
 					 * Re-scoring can reorder concurrent results, so
@@ -959,8 +987,13 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 			continue;
 		}
 
-		/* Skip CTIDs already emitted by an earlier pass (dedup) */
-		if (tp_ctid_seen_or_mark(so, &so->result_ctids[so->current_pos]))
+		/*
+		 * Skip CTIDs already emitted by an earlier pass (dedup).  The tail
+		 * excludes every positive result and never repeats itself, so its
+		 * rows need no tracking.
+		 */
+		if (!so->emitting_zero_tail &&
+			tp_ctid_seen_or_mark(so, &so->result_ctids[so->current_pos]))
 		{
 			so->current_pos++;
 			continue;

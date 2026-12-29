@@ -147,7 +147,9 @@ typedef struct TpBMWFilter
 	const bool		  *required;
 	int				   term_count;
 	bool			   include_zero_scores;
-	void			  *state;
+	/* segment_next may return a document again (unordered prefixes). */
+	bool  candidates_may_repeat;
+	void *state;
 	bool (*memtable_matches)(
 			void *state, TpDataSource *source, ItemPointer ctid);
 	bool (*segment_matches)(
@@ -161,6 +163,23 @@ typedef struct TpBMWFilter
 			bool			 selective);
 	void (*reset)(void *state);
 } TpBMWFilter;
+
+/*
+ * Cursor over a filter's documents that score 0.0 (see bmw.c).  Created
+ * after a scoring pass whose positive results did not fill the batch.
+ */
+typedef struct TpZeroTail TpZeroTail;
+
+extern TpZeroTail *tp_zero_tail_create(
+		Relation					  index,
+		const TpSegmentGraphSnapshot *snapshot,
+		TpDataSource				 *memtable_src,
+		TpBMWFilter					 *filter,
+		const ItemPointerData		 *positives,
+		int							  positive_count);
+extern int
+tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max);
+extern void tp_zero_tail_close(TpZeroTail *tail);
 
 /*
  * Score documents using single-term Block-Max WAND.

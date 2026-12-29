@@ -1749,6 +1749,28 @@ tp_segment_lookup_ctid(
 	ItemPointerSet(ctid_out, page, offset);
 }
 
+/*
+ * Drop the reader's cached data and CTID page pins; later reads pin them
+ * again.  Lets a reader kept open across executor calls retain only its
+ * header pin.
+ */
+void
+tp_segment_release_page_pins(TpSegmentReader *reader)
+{
+	if (BufferIsValid(reader->current_buffer))
+		ReleaseBuffer(reader->current_buffer);
+	reader->current_buffer		 = InvalidBuffer;
+	reader->current_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_pages_buffer))
+		ReleaseBuffer(reader->ctid_pages_buffer);
+	reader->ctid_pages_buffer		= InvalidBuffer;
+	reader->ctid_pages_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_offsets_buffer))
+		ReleaseBuffer(reader->ctid_offsets_buffer);
+	reader->ctid_offsets_buffer		  = InvalidBuffer;
+	reader->ctid_offsets_logical_page = UINT32_MAX;
+}
+
 void
 tp_segment_close(TpSegmentReader *reader)
 {
