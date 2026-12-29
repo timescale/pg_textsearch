@@ -23,6 +23,7 @@
 #include <utils/memutils.h>
 
 #include "access/am.h"
+#include "debug/injection.h"
 #include "index/metapage.h"
 #include "index/registry.h"
 #include "segment/io.h"
@@ -302,6 +303,8 @@ tp_registry_get_dsa(void)
 		elog(ERROR,
 			 "Tapir registry not initialized. "
 			 "Is pg_textsearch in shared_preload_libraries?");
+
+	TP_INJECTION_POINT(TP_INJECTION_REGISTRY_GET_DSA);
 
 	/* Check if DSA exists, create if needed */
 	LWLockAcquire(&tapir_registry->lock, LW_EXCLUSIVE);

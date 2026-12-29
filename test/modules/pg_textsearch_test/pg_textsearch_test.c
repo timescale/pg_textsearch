@@ -28,6 +28,7 @@ PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_panic);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_worker_panic);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_dsm_failure);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_segment_limit);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_reclaim_horizon_hold);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_legacy_segment);
@@ -294,6 +295,24 @@ pg_textsearch_test_attach_worker_panic(PG_FUNCTION_ARGS)
 			point,
 			"pg_textsearch",
 			"tp_injection_panic",
+			&condition,
+			sizeof(condition));
+
+	PG_RETURN_VOID();
+}
+
+Datum
+pg_textsearch_test_attach_dsm_failure(PG_FUNCTION_ARGS)
+{
+	TpInjectionDsmFailure condition = {
+			.pid		   = MyProcPid,
+			.lose_resowner = PG_GETARG_BOOL(1),
+	};
+
+	InjectionPointAttach(
+			text_to_cstring(PG_GETARG_TEXT_PP(0)),
+			"pg_textsearch",
+			"tp_injection_dsm_failure",
 			&condition,
 			sizeof(condition));
 

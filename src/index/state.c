@@ -72,7 +72,8 @@ static bool shutdown_hook_registered = false;
 static void
 tp_shutdown_spill_one(LocalStateCacheEntry *entry)
 {
-	Relation index_rel = NULL;
+	Relation	  index_rel = NULL;
+	ResourceOwner owner		= CurrentResourceOwner;
 
 	if (entry->local_state == NULL)
 		return;
@@ -93,6 +94,8 @@ tp_shutdown_spill_one(LocalStateCacheEntry *entry)
 	}
 	PG_CATCH();
 	{
+		/* A failed DSA segment create or map leaves it NULL. */
+		CurrentResourceOwner = owner;
 		/* Don't leak the per-index LWLock to racing shutdown hooks */
 		if (entry->local_state->lock_held)
 			tp_release_index_lock(entry->local_state);
@@ -541,12 +544,9 @@ tp_cleanup_build_mode_on_abort(void)
 {
 	HASH_SEQ_STATUS		  status;
 	LocalStateCacheEntry *entry;
-	dsa_area			 *global_dsa;
 
 	if (local_state_cache == NULL)
 		return;
-
-	global_dsa = tp_registry_get_dsa();
 
 	hash_seq_init(&status, local_state_cache);
 	while ((entry = hash_seq_search(&status)) != NULL)
@@ -559,7 +559,12 @@ tp_cleanup_build_mode_on_abort(void)
 		if (!local_state->build_created_shared_state)
 			continue;
 
-		cleanup_owned_build_state(entry, global_dsa);
+		/*
+		 * Owning build state means this backend already attached to the
+		 * area.  Fetching it unconditionally would retry a failed first
+		 * attach from inside abort, which errors again and recurses.
+		 */
+		cleanup_owned_build_state(entry, tp_registry_get_dsa());
 	}
 }
 
@@ -623,12 +628,9 @@ tp_cleanup_subxact_abort(SubTransactionId mySubid)
 {
 	HASH_SEQ_STATUS		  status;
 	LocalStateCacheEntry *entry;
-	dsa_area			 *global_dsa;
 
 	if (local_state_cache == NULL)
 		return;
-
-	global_dsa = tp_registry_get_dsa();
 
 	hash_seq_init(&status, local_state_cache);
 	while ((entry = hash_seq_search(&status)) != NULL)
@@ -653,7 +655,8 @@ tp_cleanup_subxact_abort(SubTransactionId mySubid)
 		if (ls->build_created_shared_state)
 		{
 			ls->terms_added_this_xact = 0;
-			cleanup_owned_build_state(entry, global_dsa);
+			/* Attached already; see tp_cleanup_build_mode_on_abort(). */
+			cleanup_owned_build_state(entry, tp_registry_get_dsa());
 		}
 		else
 		{
