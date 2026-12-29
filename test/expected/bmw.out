@@ -346,7 +346,7 @@ FROM generate_series(501, 1000) i;
 SELECT bm25_spill_index('bmw_hybrid_idx');
  bm25_spill_index 
 ------------------
-               13
+               11
 (1 row)
 
 -- Insert recent data (stays in memtable)
@@ -1387,7 +1387,7 @@ FROM generate_series(301, 600) i;
 SELECT bm25_spill_index('bmw_multiseg_idx');
  bm25_spill_index 
 ------------------
-               10
+                9
 (1 row)
 
 -- Batch 3 -> memtable (not spilled)

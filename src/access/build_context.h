@@ -69,7 +69,8 @@ typedef struct TpBuildContext
 	ItemPointerData *ctids;		  /* Heap CTID per doc */
 	uint32			 num_docs;	  /* Documents in current batch */
 	uint32			 docs_capacity;
-	uint32			 num_terms;		 /* Vocabulary in current batch */
+	uint32			 num_terms; /* Vocabulary in current batch */
+	uint32			 max_term_length;
 	uint64			 posting_blocks; /* Serialized posting-block count */
 
 	/* Corpus statistics for this batch */

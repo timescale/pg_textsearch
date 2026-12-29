@@ -159,9 +159,9 @@ typedef struct TpSegmentHeader
 	uint64		data_size;			 /* Total data bytes */
 	uint32		level;				 /* Storage level (0 for memtable flush) */
 	BlockNumber next_segment;		 /* Next segment in chain */
-	uint64		dictionary_offset;	 /* Offset to TpDictionary */
-	uint64		strings_offset;		 /* Offset to string pool */
-	uint64		entries_offset;		 /* Offset to TpDictEntry array */
+	uint64		dictionary_offset;	 /* V6 block index; legacy TpDictionary */
+	uint64		strings_offset;		 /* V6 block data; legacy string pool */
+	uint64		entries_offset;		 /* V6 data end; legacy fixed entries */
 	uint64		postings_offset;	 /* Offset to posting data (blocks) */
 	uint64		skip_index_offset;	 /* Offset to skip index */
 	uint64		fieldnorm_offset;	 /* Offset to fieldnorm table */
@@ -177,8 +177,7 @@ typedef struct TpSegmentHeader
 	/* V6 append-only tail */
 	uint16 field_count;
 	uint16 _field_padding;
-	/* TpSegmentFieldStats[field_count], then uint32 term starts[field_count].
-	 */
+	/* TpSegmentFieldStats[field_count]. */
 	uint64 field_stats_offset;
 } TpSegmentHeader;
 
@@ -186,12 +185,49 @@ typedef struct TpSegmentHeader
 #define TP_SEGMENT_V5_PREFIX_SIZE offsetof(TpSegmentHeader, field_count)
 
 /*
- * Dictionary structure for fast term lookup
+ * V6 dictionary: fixed blocks of 64 front-coded BE16(field_id)||lexeme
+ * keys. V3-V5 retain the legacy string pool and fixed entries below.
+ */
+#define TP_DICT_BLOCK_TERMS 64
+
+typedef struct TpDictBlockIndexEntry
+{
+	uint32 data_offset;
+	uint32 first_skip_index;
+	/* First key's byte prefix, zero-padded; equal prefixes need full keys. */
+	uint8 abbreviation[8];
+} TpDictBlockIndexEntry;
+
+static inline uint64
+tp_dict_index_offset(const TpSegmentHeader *header)
+{
+	return header->dictionary_offset;
+}
+
+static inline uint64
+tp_dict_data_offset(const TpSegmentHeader *header)
+{
+	return header->strings_offset;
+}
+
+static inline uint64
+tp_dict_data_end(const TpSegmentHeader *header)
+{
+	return header->entries_offset;
+}
+
+static inline uint64
+tp_dict_index_size(uint32 num_terms)
+{
+	return ((uint64)num_terms / TP_DICT_BLOCK_TERMS +
+			(num_terms % TP_DICT_BLOCK_TERMS != 0)) *
+		   sizeof(TpDictBlockIndexEntry);
+}
+
+/*
+ * Released V3-V5 dictionary structure for fast term lookup
  *
- * String offsets are sorted by (field, lexeme). V6 stores each field's
- * first term ordinal after the field statistics. The next start (or
- * num_terms) is the exclusive end; equal bounds denote an empty field.
- * V3-V5 have one implicit field starting at zero.
+ * String offsets are sorted by lexeme, with one implicit field zero.
  * Each string is stored as:
  * [length:uint32][text:char*][dict_entry_offset:uint32] This allows us to
  * quickly find a term and jump to its TpDictEntry.
@@ -204,15 +240,7 @@ typedef struct TpDictionary
 } TpDictionary;
 
 /*
- * String entry in string pool
- *
- * TODO: Optimize storage for short strings. Current overhead is 8 bytes per
- * term (4-byte length + 4-byte dict_entry_offset). Since most stemmed terms
- * are short (3-10 chars), this overhead is significant. Options:
- * - Use 1-byte length (terms rarely > 255 chars), saves 3 bytes/term
- * - Eliminate dict_entry_offset by computing from term index, saves 4
- *   bytes/term
- * - Use varint encoding for length
+ * Released V3-V5 string-pool entry, followed by its dictionary-entry offset.
  */
 typedef struct TpStringEntry
 {
@@ -233,7 +261,7 @@ typedef struct TpDictEntryV3
 } pg_attribute_aligned(4) TpDictEntryV3;
 
 /*
- * Dictionary entry - 16 bytes, block-based storage (V4: uint64 offset)
+ * Decoded entry; on disk only in released V4-V5 (uint64 offset).
  *
  * Points to skip index instead of raw postings. The skip index
  * contains block_count TpSkipEntry structures, each pointing to

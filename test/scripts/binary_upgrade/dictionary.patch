@@ -1,0 +1,42 @@
+--- a/test/expected/bmw.out
++++ b/test/expected/bmw.out
+@@ -346,7 +346,7 @@
+ SELECT bm25_spill_index('bmw_hybrid_idx');
+  bm25_spill_index 
+ ------------------
+-               13
++               11
+ (1 row)
+ 
+ -- Insert recent data (stays in memtable)
+@@ -1387,7 +1387,7 @@
+ SELECT bm25_spill_index('bmw_multiseg_idx');
+  bm25_spill_index 
+ ------------------
+-               10
++                9
+ (1 row)
+ 
+ -- Batch 3 -> memtable (not spilled)
+--- a/test/expected/compression.out
++++ b/test/expected/compression.out
+@@ -188,7 +188,7 @@
+ SELECT bm25_spill_index('mixed_idx');
+  bm25_spill_index 
+ ------------------
+-                8
++                7
+ (1 row)
+ 
+ -- Query should work across mixed compressed/uncompressed segments
+--- a/test/expected/vacuum_extended.out
++++ b/test/expected/vacuum_extended.out
+@@ -454,7 +454,7 @@
+ SELECT bm25_spill_index('merge_long_idx');
+  bm25_spill_index 
+ ------------------
+-               35
++               23
+ (1 row)
+ 
+ -- Sanity: both batches merged into a single L1 segment.
