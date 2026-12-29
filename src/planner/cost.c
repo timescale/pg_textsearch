@@ -386,7 +386,13 @@ tp_costestimate(
 	bool			has_boolean		  = path->indexclauses != NIL;
 	bool			boolean_full_scan = false;
 
+	/*
+	 * With Boolean pushdown off, no path evaluates @@ in the index.  The
+	 * set_rel_pathlist hook adds the clause-free ordered path that ranked
+	 * queries then use, checking @@ as a heap filter.
+	 */
 	if ((!has_orderby && !has_boolean) ||
+		(has_boolean && !tp_enable_boolean_pushdown) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
 		(has_orderby && list_length(path->indexorderbys) != 1) ||

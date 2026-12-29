@@ -916,5 +916,88 @@ row_ranked_ids
 (1 row)
 DROP TABLE ranked_field_docs;
 \pset format aligned
+-- enable_boolean_pushdown = off restores the pre-1.7 plans: ranked scans
+-- keep their ordered index scan with @@ as a heap filter, and unordered @@
+-- queries do not use the BM25 index.  Results match either way.
+CREATE TABLE pushdown_guc_docs (id int PRIMARY KEY, body text);
+INSERT INTO pushdown_guc_docs
+SELECT g, CASE WHEN g % 3 = 0 THEN 'alpha beta' || repeat(' pad', g)
+                ELSE 'alpha gamma' END
+FROM generate_series(1, 300) g;
+CREATE INDEX pushdown_guc_idx ON pushdown_guc_docs USING bm25(body)
+WITH (text_config = 'simple');
+SET pg_textsearch.default_limit = 1000;
+EXPLAIN (COSTS OFF)
+SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha & !gamma'::tsquery
+ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Limit
+   ->  Index Scan using pushdown_guc_idx on pushdown_guc_docs
+         Index Cond: (body @@ '''alpha'' & !''gamma'''::tsquery)
+         Order By: (body <@> 'pg_textsearch.query.v2:public.pushdown_guc_idx:beta'::bm25query)
+(4 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery;
+                       QUERY PLAN                       
+--------------------------------------------------------
+ Index Scan using pushdown_guc_idx on pushdown_guc_docs
+   Index Cond: (body @@ '''beta'''::tsquery)
+(2 rows)
+
+SELECT array_agg(id) AS ranked_ids FROM (
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha & !gamma'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5
+) s;
+  ranked_ids   
+---------------
+ {3,6,9,12,15}
+(1 row)
+
+SELECT count(*) FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery;
+ count 
+-------
+   100
+(1 row)
+
+SET pg_textsearch.enable_boolean_pushdown = off;
+EXPLAIN (COSTS OFF)
+SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha & !gamma'::tsquery
+ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5;
+                                          QUERY PLAN                                           
+-----------------------------------------------------------------------------------------------
+ Limit
+   ->  Index Scan using pushdown_guc_idx on pushdown_guc_docs
+         Order By: (body <@> 'pg_textsearch.query.v2:public.pushdown_guc_idx:beta'::bm25query)
+         Filter: (body @@ '''alpha'' & !''gamma'''::tsquery)
+(4 rows)
+
+RESET enable_seqscan;
+EXPLAIN (COSTS OFF)
+SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery;
+               QUERY PLAN                
+-----------------------------------------
+ Seq Scan on pushdown_guc_docs
+   Filter: (body @@ '''beta'''::tsquery)
+(2 rows)
+
+SELECT array_agg(id) AS ranked_ids FROM (
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha & !gamma'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5
+) s;
+  ranked_ids   
+---------------
+ {3,6,9,12,15}
+(1 row)
+
+SELECT count(*) FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery;
+ count 
+-------
+   100
+(1 row)
+
+RESET pg_textsearch.enable_boolean_pushdown;
+DROP TABLE pushdown_guc_docs;
 DROP TABLE ranked_disjoint_docs;
 DROP EXTENSION pg_textsearch;

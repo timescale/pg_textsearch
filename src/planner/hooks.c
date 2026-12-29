@@ -6178,6 +6178,46 @@ authorize_bm25_ranked_fields(
 }
 
 /*
+ * With pg_textsearch.enable_boolean_pushdown off, costing disables every
+ * BM25 path that holds a @@ index clause.  Core builds one path per index
+ * from all matching clauses, so a ranked query would lose its ordered scan.
+ * Add the pre-pushdown path instead: the same ordering with no index
+ * clauses, leaving @@ to the heap filter.
+ */
+static void
+add_ranked_paths_without_boolean(
+		PlannerInfo *root, RelOptInfo *rel, Oid bm25_am_oid)
+{
+	ListCell *lc;
+
+	if (tp_enable_boolean_pushdown)
+		return;
+	foreach (lc, list_copy(rel->pathlist))
+	{
+		IndexPath *path = (IndexPath *)lfirst(lc);
+
+		if (!IsA(path, IndexPath) || path->indexinfo->relam != bm25_am_oid ||
+			path->indexclauses == NIL || path->indexorderbys == NIL ||
+			path->path.param_info != NULL)
+			continue;
+		add_path(
+				rel,
+				(Path *)create_index_path(
+						root,
+						path->indexinfo,
+						NIL,
+						path->indexorderbys,
+						path->indexorderbycols,
+						path->path.pathkeys,
+						ForwardScanDirection,
+						false,
+						NULL,
+						1.0,
+						false));
+	}
+}
+
+/*
  * set_rel_pathlist_hook: Replace BM25 IndexPaths that use the wrong index.
  *
  * When a query specifies an explicit BM25 index via to_bm25query(), we need
@@ -6226,6 +6266,7 @@ tp_set_rel_pathlist_hook(
 	}
 	if (!has_bm25_index)
 		return;
+	add_ranked_paths_without_boolean(root, rel, oids->bm25_am_oid);
 	requirements =
 			get_explicit_index_requirements(root, current_planning_context);
 	if (rel->reloptkind == RELOPT_BASEREL && requirements != NIL)

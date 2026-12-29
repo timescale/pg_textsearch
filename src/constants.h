@@ -246,6 +246,7 @@ extern int	  tp_max_segment_size_mb;
 extern bool	  tp_filtered_seed;
 extern double tp_filtered_seed_margin;
 extern bool	  tp_compress_segments;
+extern bool	  tp_enable_boolean_pushdown;
 extern bool	  tp_memtable_cache_enabled;
 extern bool	  tp_log_cache_state;
 extern int	  tp_memory_limit_kb;

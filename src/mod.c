@@ -122,6 +122,9 @@ static const relopt_enum_elt_def compaction_mode_options[] =
  */
 bool tp_compress_segments = true;
 
+/* Plan BM25 index scans that evaluate text @@ tsquery (1.7 pushdown). */
+bool tp_enable_boolean_pushdown = true;
+
 /*
  * Selectivity-seeded top-K for filtered BM25 search.
  * tp_filtered_seed gates expansion when the scan reads its query hint;
@@ -681,6 +684,21 @@ _PG_init(void)
 			&tp_compress_segments,
 			true,		 /* default on - benchmarks show net benefit */
 			PGC_USERSET, /* Can be changed per session */
+			0,
+			NULL,
+			NULL,
+			NULL);
+
+	DefineCustomBoolVariable(
+			"pg_textsearch.enable_boolean_pushdown",
+			"Let BM25 indexes evaluate text @@ tsquery predicates.",
+			"When off, the planner never uses a BM25 index to evaluate "
+			"@@: ranked queries scan the index in score order and check "
+			"@@ as a heap filter, and unordered @@ queries use other "
+			"access paths.  Checked at plan time.",
+			&tp_enable_boolean_pushdown,
+			true,
+			PGC_USERSET,
 			0,
 			NULL,
 			NULL,

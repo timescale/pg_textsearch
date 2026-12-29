@@ -521,6 +521,7 @@ Setting | Default | Description
 --- | --- | ---
 `pg_textsearch.default_limit` | 1000 | Initial scoring batch when no SQL LIMIT is available
 `pg_textsearch.compress_segments` | on | Compress posting blocks in new segments
+`pg_textsearch.enable_boolean_pushdown` | on | Let BM25 indexes evaluate `text @@ tsquery`; when off, ranked scans check `@@` as a heap filter and unordered `@@` queries use other paths
 `pg_textsearch.segments_per_level` | 8 | Count-triggered compaction threshold and maximum inputs per opportunistic merge (2-64)
 `pg_textsearch.max_segment_size` | 4095MB | Conservative size budget for newly merged multi-source segments (1-4095MB)
 `pg_textsearch.background_compaction_schedule` | `*/5 * * * *` | Default cron schedule captured by indexes entering managed background mode
