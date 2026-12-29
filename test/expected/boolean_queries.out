@@ -1072,7 +1072,8 @@ INSERT INTO boolean_recheck_docs
 SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
           ELSE 'word' || g END, 'beta'
 FROM generate_series(101, 120) g;
--- 36 empty titles are rechecked; the 12 NULL ones are dropped.
+-- The 36 zero-term titles (12 NULL, 12 empty, 12 stopword-only) are
+-- rechecked; the heap drops the NULL ones.
 SELECT * FROM pg_temp.recheck_calls(
     'SELECT id FROM boolean_recheck_docs'
     ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery');
