@@ -651,19 +651,16 @@ tp_costestimate(
 									: *indexTotalCost;
 
 	/*
-	 * Calculate selectivity based on LIMIT if available, otherwise default
+	 * Ranked scans use LIMIT as an upper bound when available.  Unordered
+	 * Boolean scans that must visit every document cover all of them.
 	 */
 	if (boolean_full_scan)
 	{
 		*indexSelectivity = 1.0;
 	}
-	else if (has_boolean)
-	{
-		*indexSelectivity = TP_DEFAULT_INDEX_SELECTIVITY;
-	}
 	else if (
-			root && root->limit_tuples > 0 && root->limit_tuples < INT_MAX &&
-			num_tuples > 0)
+			has_orderby && root && root->limit_tuples > 0 &&
+			root->limit_tuples < INT_MAX && num_tuples > 0)
 	{
 		/* Use LIMIT as upper bound for selectivity calculation */
 		double limit_selectivity = Min(1.0, root->limit_tuples / num_tuples);
@@ -682,6 +679,19 @@ tp_costestimate(
 	 */
 	if (path->indexinfo->rel->tuples > num_tuples)
 		*indexSelectivity *= num_tuples / path->indexinfo->rel->tuples;
+
+	/*
+	 * A Boolean scan returns only the documents matching its tsquery, so
+	 * use the clause selectivity genericcostestimate() derived from the
+	 * operator's restriction estimator.  That is already a fraction of the
+	 * heap and includes a partial index's predicate.  A ranked scan stops
+	 * at its LIMIT, so it is never charged more than the same ranked scan
+	 * without the filter, which can only shorten its output.
+	 */
+	if (has_boolean && !boolean_full_scan)
+		*indexSelectivity = has_orderby ? Min(*indexSelectivity,
+											  costs.indexSelectivity)
+										: costs.indexSelectivity;
 
 	*indexCorrelation = 0.0; /* No correlation assumptions */
 	*indexPages		  = Max(1.0, num_tuples / 100.0); /* Rough page estimate */

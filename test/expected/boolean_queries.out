@@ -1239,4 +1239,57 @@ RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE u_b;
+-- Unordered Boolean scans are costed from the clause's estimated selectivity:
+-- a rare term plans the BM25 index, a term in half the rows a seq scan.  A
+-- tiny effective_cache_size makes every heap fetch a page read, as on a table
+-- much larger than cache; a fixed 10% estimate would then always seq scan.
+SET default_text_search_config = 'english';
+CREATE TABLE boolean_sel (id int, body text);
+INSERT INTO boolean_sel
+SELECT g, 'row ' || g
+       || CASE WHEN g % 1000 = 0 THEN ' zebra' ELSE '' END
+       || CASE WHEN g % 2 = 0 THEN ' common' ELSE '' END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_idx ON boolean_sel USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel;
+SET max_parallel_workers_per_gather = 0;
+SET effective_cache_size = '8kB';
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Index Scan using boolean_sel_idx on boolean_sel
+   Index Cond: (body @@ '''zebra'''::tsquery)
+(2 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery LIMIT 5;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Limit
+   ->  Index Scan using boolean_sel_idx on boolean_sel
+         Index Cond: (body @@ '''zebra'''::tsquery)
+(3 rows)
+
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'common'::tsquery;
+                QUERY PLAN                 
+-------------------------------------------
+ Seq Scan on boolean_sel
+   Filter: (body @@ '''common'''::tsquery)
+(2 rows)
+
+SELECT count(*) FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+ count 
+-------
+    20
+(1 row)
+
+RESET effective_cache_size;
+RESET max_parallel_workers_per_gather;
+RESET default_text_search_config;
+DROP TABLE boolean_sel;
 DROP EXTENSION pg_textsearch;
