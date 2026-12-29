@@ -56,6 +56,13 @@ SELECT count(*) AS limited_matches FROM (
 ) s;
 SELECT bm25_debug_scoring_passes(true) = 1 AS boolean_limit_seeded;
 
+-- A tiebreak column puts an Incremental Sort between Limit and the scan.
+SELECT id FROM ranked_boolean_docs
+WHERE body @@ 'alpha & beta'::tsquery
+ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx'), id
+LIMIT 3;
+SELECT bm25_debug_scoring_passes(true) = 1 AS tiebreak_limit_seeded;
+
 SET pg_textsearch.filtered_seed = on;
 SELECT count(*) AS residual_matches FROM (
     SELECT id FROM ranked_boolean_docs
