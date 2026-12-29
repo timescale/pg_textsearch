@@ -40,6 +40,7 @@ typedef struct TpScanOpaqueData
 	MemoryContext boolean_context;
 	bool		  is_boolean_scan;
 	bool		  boolean_recheck;
+	bool		  boolean_row_recheck; /* current Boolean row needs recheck */
 	bool		  orderby_is_null;
 	TpFieldId	  boolean_field_id; /* index key ordinal the @@ key binds */
 	BufFile		 *boolean_results;
@@ -63,6 +64,7 @@ typedef struct TpScanOpaqueData
 	/* Filter-only results at score 0.0, after every positive result. */
 	struct TpZeroTail *zero_tail;
 	bool			   emitting_zero_tail;
+	bool			  *zero_tail_recheck; /* per tail row in result_ctids */
 
 	/* Typed fields this scan has authorized, and for which user. */
 	Bitmapset *authorized_fields;

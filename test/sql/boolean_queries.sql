@@ -669,11 +669,11 @@ RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE boolean_multi_cfg;
 
--- NULL and empty are different documents, but both are stored with a
--- zero-length vector, so postings cannot tell them apart.  SQL says
+-- NULL and empty are different documents, but a multi-field index stores
+-- a NULL field as empty, so postings cannot tell them apart.  SQL says
 -- `NULL @@ tsquery` is NULL (no match) while `'' @@ !x` is true, so a
--- query that can be satisfied without matching any term must request a
--- heap recheck instead of returning its NULL rows.
+-- query that can be satisfied without matching any term must ask the heap
+-- about rows whose field is empty instead of returning its NULL rows.
 CREATE TABLE boolean_null_docs (
     id integer PRIMARY KEY,
     title text,
@@ -738,8 +738,8 @@ FROM boolean_null_docs WHERE title @@ '!foo'::tsquery;
 RESET enable_seqscan;
 DROP TABLE boolean_null_docs;
 
--- The same rule holds for a single-key index: CREATE INDEX stores a
--- NULL row as a zero-length document too.
+-- A single-key index never stores a NULL row (build and INSERT skip it),
+-- so a negation's empty-document candidates all match.
 CREATE TABLE boolean_null_single (
     id integer PRIMARY KEY,
     body text
@@ -767,6 +767,89 @@ FROM boolean_null_single WHERE body @@ '!foo'::tsquery AND id < 10;
 RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE boolean_null_single;
+
+-- Only rows whose field is empty need the heap, and only on a multi-field
+-- index.  An expression key that bumps a sequence counts the rechecks.
+SET default_text_search_config = 'pg_catalog.english';
+CREATE SEQUENCE boolean_recheck_calls;
+CREATE FUNCTION boolean_recheck_counted(t text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    PERFORM nextval('public.boolean_recheck_calls');
+    RETURN t;
+END $$;
+CREATE FUNCTION pg_temp.recheck_calls(query text, OUT rows bigint,
+                                      OUT calls bigint)
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM setval('public.boolean_recheck_calls', 1, false);
+    EXECUTE format('SELECT count(*) FROM (%s) q', query) INTO rows;
+    calls := nextval('public.boolean_recheck_calls') - 1;
+END $$;
+
+-- Per ten ids: a NULL, an empty and a stopword-only title.
+CREATE TABLE boolean_recheck_docs (id integer PRIMARY KEY, title text,
+                                   body text);
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(1, 100) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_recheck_single_idx ON boolean_recheck_docs
+USING bm25 ((boolean_recheck_counted(title)))
+WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+-- Memtable-resident rows of each kind.
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(101, 120) g;
+
+SET enable_seqscan = off;
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery');
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery'
+    ' ORDER BY boolean_recheck_counted(title) <@>'
+    '     to_bm25query(''word5'', ''boolean_recheck_single_idx''), id'
+    ' LIMIT 50');
+DROP INDEX boolean_recheck_single_idx;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_recheck_multi_idx ON boolean_recheck_docs
+USING bm25 ((boolean_recheck_counted(title)), body)
+WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+DELETE FROM boolean_recheck_docs WHERE id > 100;
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(101, 120) g;
+
+-- 36 empty titles are rechecked; the 12 NULL ones are dropped.
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery');
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery'
+    ' ORDER BY boolean_recheck_counted(title) <@>'
+    '     to_bm25query(''word5'', ''boolean_recheck_multi_idx''), id'
+    ' LIMIT 200');
+SELECT bool_and(title IS NOT NULL) AS no_null_titles
+FROM (SELECT title FROM boolean_recheck_docs
+      WHERE boolean_recheck_counted(title) @@ '!foo'::tsquery
+      ORDER BY boolean_recheck_counted(title) <@>
+          to_bm25query('word5', 'boolean_recheck_multi_idx'), id
+      LIMIT 200) q;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_recheck_docs;
+DROP FUNCTION boolean_recheck_counted(text);
+DROP SEQUENCE boolean_recheck_calls;
 
 -- An implicit ORDER BY keeps its index when SELECT names another.
 -- Before the fix, this scanned u_r, which cannot evaluate 'simple'.

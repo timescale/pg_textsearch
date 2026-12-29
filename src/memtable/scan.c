@@ -13,6 +13,7 @@
 #include <utils/memutils.h>
 
 #include "access/boolean.h"
+#include "index/fields.h"
 #include "index/limit.h"
 #include "index/metapage.h"
 #include "index/state.h"
@@ -92,6 +93,7 @@ tp_memtable_search(
 				so->boolean_query,
 				(const char *const *)query_terms,
 				entry_count,
+				tp_index_field_count(scan->indexRelation),
 				&so->boolean_recheck);
 		MemoryContextSwitchTo(oldcontext);
 	}

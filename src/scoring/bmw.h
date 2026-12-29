@@ -148,7 +148,9 @@ typedef struct TpBMWFilter
 	int				   term_count;
 	bool			   include_zero_scores;
 	/* segment_next may return a document again (unordered prefixes). */
-	bool  candidates_may_repeat;
+	bool candidates_may_repeat;
+	/* Zero-score documents with an empty key 0 need a heap recheck. */
+	bool  recheck_empty_field;
 	void *state;
 	bool (*memtable_matches)(
 			void *state, TpDataSource *source, ItemPointer ctid);
@@ -170,8 +172,8 @@ typedef struct TpBMWFilter
  */
 typedef struct TpZeroTail TpZeroTail;
 
-extern int
-tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max);
+extern int tp_zero_tail_next(
+		TpZeroTail *tail, ItemPointerData *ctids, bool *recheck, int max);
 extern void tp_zero_tail_close(TpZeroTail *tail);
 
 /*

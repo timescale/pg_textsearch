@@ -521,6 +521,7 @@ struct TpZeroTail
 	TpBMWFilter			   *filter;
 	HTAB				   *excluded;
 	ItemPointerData		   *memtable_ctids;
+	bool				   *memtable_recheck;
 	int						memtable_count;
 	int						memtable_capacity;
 	int						memtable_pos;
@@ -557,7 +558,14 @@ zero_tail_memtable_document(ItemPointer ctid, void *arg)
 		tail->memtable_ctids = repalloc(
 				tail->memtable_ctids,
 				tail->memtable_capacity * sizeof(ItemPointerData));
+		tail->memtable_recheck = repalloc(
+				tail->memtable_recheck,
+				tail->memtable_capacity * sizeof(bool));
 	}
+	/* -1 (no length recorded) also defers to the heap. */
+	tail->memtable_recheck[tail->memtable_count] =
+			tail->filter->recheck_empty_field &&
+			tp_source_get_doc_length(walk->source, 0, ctid) <= 0;
 	tail->memtable_ctids[tail->memtable_count++] = *ctid;
 	return true;
 }
@@ -616,6 +624,7 @@ zero_tail_begin(
 	tail->memtable_capacity = 64;
 	tail->memtable_ctids	= palloc(
 			   tail->memtable_capacity * sizeof(ItemPointerData));
+	tail->memtable_recheck = palloc(tail->memtable_capacity * sizeof(bool));
 	MemoryContextSwitchTo(old);
 	return tail;
 }
@@ -680,17 +689,22 @@ zero_tail_finish(
 }
 
 /*
- * Fill `ctids` with up to `max` further zero-score results; 0 means the
- * tail is exhausted.
+ * Fill `ctids` with up to `max` further zero-score results, and `recheck`
+ * with whether the heap must decide each one; 0 means the tail is
+ * exhausted.
  */
 int
-tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max)
+tp_zero_tail_next(
+		TpZeroTail *tail, ItemPointerData *ctids, bool *recheck, int max)
 {
 	TpBMWFilter *filter = tail->filter;
 	int			 count	= 0;
 
 	while (count < max && tail->memtable_pos < tail->memtable_count)
+	{
+		recheck[count] = tail->memtable_recheck[tail->memtable_pos];
 		ctids[count++] = tail->memtable_ctids[tail->memtable_pos++];
+	}
 
 	while (count < max && tail->level < TP_MAX_LEVELS)
 	{
@@ -746,8 +760,11 @@ tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max)
 		if (!ItemPointerIsValid(&ctid))
 			continue;
 		hash_search(tail->excluded, &ctid, HASH_FIND, &found);
-		if (!found)
-			ctids[count++] = ctid;
+		if (found)
+			continue;
+		recheck[count] = filter->recheck_empty_field &&
+						 tp_segment_field_is_empty(tail->reader, 0, doc_id);
+		ctids[count++] = ctid;
 	}
 
 	/* Between batches the open reader keeps only its header pin. */
