@@ -219,7 +219,9 @@ bit. Standalone `to_bm25query()` keeps double-precision term arithmetic
 and uses the first field, as do plain search strings.
 
 An ordered scan returns posting hits, including hits whose weight is zero
-or underflows. It breaks ties by ascending CTID. If the scan applies an
+or underflows. Equal scores are unordered: a full top-k heap admits only a
+strictly higher score, so the scorers can skip blocks whose bound only ties
+the threshold and never look up a CTID while scoring. If the scan applies an
 `@@` filter, every row that passes qualifies. Rows without a ranking hit
 score zero. A heap sort can include nonmatches at zero even without a
 filter. It leaves ties unordered, so `LIMIT` can select different rows.

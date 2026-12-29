@@ -142,38 +142,13 @@ heap_swap(TpTopKHeap *heap, int i, int j)
 }
 
 /*
- * Compare two heap entries for min-heap ordering.
- * Returns true if entry at position a should be closer to the root
- * (i.e., is a weaker result that should be evicted first).
- *
- * Primary: lower score = weaker = closer to root.
- * Secondary: among equal scores, higher CTID = weaker (lower CTID wins
- * ties in the final output).
- *
- * The doc_id/seg_block fallback below only applies to entries added by
- * tp_topk_add_segment(), whose CTIDs are still unresolved.  A
- * segment-local doc ID orders documents only within one segment, so it
- * is a proxy, not an ordering: scorers that must be exact on ties
- * resolve CTIDs before insertion (tp_topk_add_resolved) and never reach
- * these branches.
+ * Min-heap ordering: lower score is weaker (closer to the root).  Equal
+ * scores are unordered; see TpTopKHeap.
  */
 static inline bool
 heap_less(TpTopKHeap *heap, int a, int b)
 {
-	if (heap->scores[a] < heap->scores[b])
-		return true;
-	if (heap->scores[a] > heap->scores[b])
-		return false;
-
-	/* Equal scores: higher CTID is weaker (closer to root) */
-	if (ItemPointerIsValid(&heap->ctids[a]) &&
-		ItemPointerIsValid(&heap->ctids[b]))
-		return ItemPointerCompare(&heap->ctids[a], &heap->ctids[b]) > 0;
-
-	/* Segment entries: doc_id proxy (higher doc_id = weaker) */
-	if (heap->doc_ids[a] != heap->doc_ids[b])
-		return heap->doc_ids[a] > heap->doc_ids[b];
-	return heap->seg_blocks[a] > heap->seg_blocks[b];
+	return heap->scores[a] < heap->scores[b];
 }
 
 /*
@@ -220,52 +195,6 @@ heap_sift_down(TpTopKHeap *heap, int i)
 }
 
 /*
- * Check if a candidate entry should replace the heap root.
- *
- * Higher score always wins. For equal scores, lower CTID wins
- * (matching the extraction sort order). The doc_id proxy and the
- * "don't evict" fallback below are only reachable for entries added
- * with deferred CTID resolution; see heap_less().
- */
-static inline bool
-heap_beats_root(
-		TpTopKHeap *heap, float8 score, ItemPointerData *ctid, uint32 doc_id)
-{
-	if (score > heap->scores[0])
-		return true;
-	if (score < heap->scores[0])
-		return false;
-
-	/* Equal score: lower CTID beats higher CTID */
-	if (ctid && ItemPointerIsValid(ctid) &&
-		ItemPointerIsValid(&heap->ctids[0]))
-		return ItemPointerCompare(ctid, &heap->ctids[0]) < 0;
-
-	/* Both segment entries: lower doc_id proxy */
-	if (ctid == NULL && !ItemPointerIsValid(&heap->ctids[0]))
-		return doc_id < heap->doc_ids[0];
-
-	/* Mixed memtable/segment: can't compare, don't evict */
-	return false;
-}
-
-/*
- * True when a segment document whose doc_id is at least first_doc_id cannot
- * enter a full heap by tying the root's score. Mirrors heap_beats_root for
- * a deferred-CTID candidate: a tie never evicts a resolved root, and evicts
- * another deferred-CTID entry only with a lower doc_id.
- */
-static inline bool
-heap_ties_lose_from(TpTopKHeap *heap, uint32 first_doc_id)
-{
-	if (heap->size < heap->capacity)
-		return false;
-	if (ItemPointerIsValid(&heap->ctids[0]))
-		return true;
-	return first_doc_id >= heap->doc_ids[0];
-}
-
-/*
  * Add a result whose CTID is already known (memtable postings, or a
  * segment document resolved while its reader was open).
  */
@@ -282,7 +211,7 @@ tp_topk_add_resolved(TpTopKHeap *heap, ItemPointerData ctid, float8 score)
 		heap->scores[i]		= score;
 		heap_sift_up(heap, i);
 	}
-	else if (heap_beats_root(heap, score, &ctid, 0))
+	else if (score > heap->scores[0])
 	{
 		/* Heap full but new entry beats root */
 		heap->ctids[0]		= ctid;
@@ -312,7 +241,7 @@ tp_topk_add_segment(
 		heap->scores[i]		= score;
 		heap_sift_up(heap, i);
 	}
-	else if (heap_beats_root(heap, score, NULL, doc_id))
+	else if (score > heap->scores[0])
 	{
 		/* Heap full but new entry beats root */
 		ItemPointerSetInvalid(&heap->ctids[0]);
@@ -325,6 +254,25 @@ tp_topk_add_segment(
 }
 
 /*
+ * Resolve the CTIDs of the heap's entries from one open segment.  The
+ * scorers call this just before closing each reader, which costs at most k
+ * lookups per segment and spares extraction from reopening it.
+ */
+static void
+topk_resolve_segment(TpTopKHeap *heap, TpSegmentReader *reader)
+{
+	for (int i = 0; i < heap->size; i++)
+	{
+		if (heap->seg_blocks[i] == reader->root_block)
+		{
+			tp_segment_lookup_ctid(reader, heap->doc_ids[i], &heap->ctids[i]);
+			/* Mark as resolved by setting seg_block to invalid */
+			heap->seg_blocks[i] = InvalidBlockNumber;
+		}
+	}
+}
+
+/*
  * Resolve CTIDs for segment results in the heap.
  * Batches lookups by segment - opens each unique segment once, resolves all
  * CTIDs from that segment, then closes it. This avoids O(k) segment opens.
@@ -332,43 +280,26 @@ tp_topk_add_segment(
 void
 tp_topk_resolve_ctids(TpTopKHeap *heap, Relation index)
 {
-	int i, j;
-
-	for (i = 0; i < heap->size; i++)
+	for (int i = 0; i < heap->size; i++)
 	{
 		TpSegmentReader *reader;
-		BlockNumber		 seg_block;
 
 		/* Skip memtable entries and already-resolved entries */
 		if (heap->seg_blocks[i] == InvalidBlockNumber)
 			continue;
 
-		seg_block = heap->seg_blocks[i];
-
 		/* Open segment once for all entries from this segment */
-		reader = tp_segment_open_ex(index, seg_block, false);
+		reader = tp_segment_open_ex(index, heap->seg_blocks[i], false);
 		if (reader == NULL)
 			continue;
 
-		/* Resolve all CTIDs from this segment */
-		for (j = i; j < heap->size; j++)
-		{
-			if (heap->seg_blocks[j] == seg_block)
-			{
-				tp_segment_lookup_ctid(
-						reader, heap->doc_ids[j], &heap->ctids[j]);
-				/* Mark as resolved by setting seg_block to invalid */
-				heap->seg_blocks[j] = InvalidBlockNumber;
-			}
-		}
-
+		topk_resolve_segment(heap, reader);
 		tp_segment_close(reader);
 	}
 }
 
 /*
  * Compare function for qsort: sort by (score DESC, CTID ASC).
- * This matches the exhaustive path's tie-breaking for deterministic results.
  */
 static int
 compare_heap_entries(const void *a, const void *b, void *arg)
@@ -384,17 +315,15 @@ compare_heap_entries(const void *a, const void *b, void *arg)
 	if (heap->scores[i] < heap->scores[j])
 		return 1;
 
-	/* Secondary: lower CTID first (ascending) for deterministic tie-breaking
-	 */
+	/* Present the selected ties in a stable order. */
 	cmp = ItemPointerCompare(&heap->ctids[i], &heap->ctids[j]);
 	return cmp;
 }
 
 /*
- * Extract sorted results (descending by score, CTID tie-breaking).
+ * Extract sorted results (score DESC, CTID ASC).
  *
  * Note: Call tp_topk_resolve_ctids first if heap contains segment results.
- * This ensures CTIDs are available for tie-breaking to match exhaustive path.
  */
 int
 tp_topk_extract(TpTopKHeap *heap, ItemPointerData *ctids, float8 *scores)
@@ -922,28 +851,20 @@ score_segment_single_term_bmw(
 	/* Process blocks with BMW */
 	for (i = 0; i < block_count; i++)
 	{
-		float4 threshold = tp_topk_threshold(heap);
 		float4 block_max = block_max_scores[i];
 
 		CHECK_FOR_INTERRUPTS();
 
 		/*
-		 * Skip block if it can't beat threshold. Postings ascend by doc_id,
-		 * so every document in block i is above block i - 1's last doc_id.
-		 * A block that can only tie the threshold is skipped too when every
-		 * document in it would lose the tie to the root.
+		 * Skip block if it can't beat threshold.  A block that can only tie
+		 * it is skipped too: ties never evict.
 		 *
-		 * Two limits. In float4 a lower TF can round above the block maximum
-		 * (see score_bound), so a skipped block can hold a score one rounding
+		 * In float4 a lower TF can round above the block maximum (see
+		 * score_bound), so a skipped block can hold a score one rounding
 		 * step above the threshold. That needs a TF so high, or k1 and b so
-		 * extreme, that one more occurrence no longer changes the score. A
-		 * misordered segment that predates #666 and was not reindexed can
-		 * lose a tie it would have won.
+		 * extreme, that one more occurrence no longer changes the score.
 		 */
-		if (block_max < threshold ||
-			(block_max == threshold &&
-			 heap_ties_lose_from(
-					 heap, i == 0 ? 0 : block_last_doc_ids[i - 1] + 1)))
+		if (tp_topk_dominated(heap, block_max))
 		{
 			if (stats)
 				stats->blocks_skipped++;
@@ -1014,8 +935,8 @@ score_segment_single_term_bmw(
 					if (target_block == block_count)
 						goto done;
 					/* Apply the BMW gate before loading the target block. */
-					if (block_max_scores[target_block] <
-						tp_topk_threshold(heap))
+					if (tp_topk_dominated(
+								heap, block_max_scores[target_block]))
 					{
 						i = target_block - 1;
 						goto next_block;
@@ -1140,6 +1061,7 @@ tp_score_single_term_bmw(
 			if (filter != NULL)
 				filter->reset(filter->state);
 
+			topk_resolve_segment(&heap, reader);
 			tp_segment_close(reader);
 		}
 	}
@@ -1783,9 +1705,6 @@ restore_ordering(TpTermState **terms, int term_count, int ord)
  * can beat threshold. Sets *pivot_len_out to the number of terms
  * participating (terms[0..pivot_len-1]) and *pivot_doc_id_out to
  * the pivot document.
- *
- * The typed scorer includes equal bounds so CTID ties remain exact; the
- * legacy scorer keeps strict comparisons.
  */
 static bool
 find_wand_pivot(
@@ -1811,11 +1730,7 @@ find_wand_pivot(
 		if (terms[i]->required)
 			required_count--;
 		if (required_count == 0 &&
-			(!legacy_float4
-					 ? (score_bound(accumulated, term_count, legacy_float4) >=
-						threshold)
-					 : (score_bound(accumulated, term_count, legacy_float4) >
-						threshold)))
+			score_bound(accumulated, term_count, legacy_float4) > threshold)
 		{
 			/*
 			 * Found pivot: terms[i] is the pivot term.
@@ -1911,9 +1826,7 @@ shallow_skip(
 						ts->weight,
 				legacy_float4);
 		loaded_end = Min(loaded_end, ts->iter.skip_entry.last_doc_id);
-		if (!legacy_float4
-					? score_bound(loaded_bound, term_count, false) >= threshold
-					: loaded_bound >= threshold)
+		if (score_bound(loaded_bound, term_count, legacy_float4) > threshold)
 		{
 			*bound_end = Min(loaded_end, range_end);
 			*bound_score =
@@ -1963,13 +1876,13 @@ shallow_skip(
 						ts->weight,
 				legacy_float4);
 	}
-	/* Allow roundoff and retain equal scores for the CTID tie-break. */
+	/* Allow roundoff. */
 	upper_bound	 = legacy_float4
 						 ? upper_bound * (1.0 + 2.0 * term_count * FLT_EPSILON)
 						 : score_bound(upper_bound, term_count, false);
 	*bound_end	 = min_block_end;
 	*bound_score = upper_bound;
-	if (upper_bound >= threshold)
+	if (upper_bound > threshold)
 		return false;
 
 	for (i = 0;
@@ -2119,40 +2032,6 @@ score_pivot_document(
 	}
 
 	return doc_score;
-}
-
-/*
- * Insert one live segment document into the top-K heap.
- *
- * `exact_ties` resolves the document's CTID from the still-open reader
- * so every heap comparison (and the final sort) can use the only
- * ordering that is valid across sources.  A document whose CTID does
- * not resolve has no heap identity and cannot be a result, exactly like
- * in the exhaustive scorer.  Without `exact_ties` the entry keeps the
- * classic deferred resolution.
- */
-static void
-topk_add_segment_doc(
-		TpTopKHeap		*heap,
-		TpSegmentReader *reader,
-		uint32			 doc_id,
-		float8			 score,
-		bool			 exact_ties)
-{
-	if (exact_ties)
-	{
-		ItemPointerData ctid;
-
-		tp_segment_lookup_ctid(reader, doc_id, &ctid);
-		if (!ItemPointerIsValid(&ctid))
-			return;
-
-		tp_topk_add_resolved(heap, ctid, score);
-	}
-	else
-	{
-		tp_topk_add_segment(heap, reader->root_block, doc_id, score);
-	}
 }
 
 /*
@@ -2335,8 +2214,8 @@ score_segment_multi_term_bmw(
 				filters_accept_segment(filters, pivot_doc_id) &&
 				(filter == NULL ||
 				 filter->segment_matches(filter->state, reader, pivot_doc_id)))
-				topk_add_segment_doc(
-						heap, reader, pivot_doc_id, doc_score, true);
+				tp_topk_add_segment(
+						heap, reader->root_block, pivot_doc_id, doc_score);
 
 			/*
 			 * Record the document even when it lost the threshold
@@ -2488,6 +2367,7 @@ tp_score_multi_term_bmw(
 			if (filter != NULL)
 				filter->reset(filter->state);
 
+			topk_resolve_segment(&heap, reader);
 			tp_segment_close(reader);
 		}
 	}
@@ -2533,11 +2413,9 @@ tp_score_multi_term_bmw(
  * directly and inserts the documents the scoring pass did not already
  * score, which `scored_docs` records.
  *
- * The caller runs this whenever the heap threshold is still zero, which
- * is exactly the condition under which the scoring pass pruned nothing
- * and a score-zero candidate can still take a slot (either because the
- * heap has room, or because it can evict an equal-scoring entry with a
- * higher CTID).
+ * The caller runs this only while the heap has room, which is exactly
+ * when a score-zero candidate can still take a slot and the scoring pass
+ * pruned nothing.
  *
  * `filters` (may be NULL) rejects candidates before they reach the
  * heap, exactly like in the scoring pass.
@@ -2586,7 +2464,7 @@ fill_segment_zero_candidates(
 				continue;
 
 			if (!tp_topk_dominated(heap, 0.0))
-				topk_add_segment_doc(heap, reader, doc_id, 0.0, true);
+				tp_topk_add_segment(heap, reader->root_block, doc_id, 0.0);
 		}
 
 		tp_segment_posting_iterator_free(&iter);
@@ -2597,9 +2475,9 @@ fill_segment_zero_candidates(
  * Record every CTID currently in the top-K heap.
  *
  * The Boolean tail must not offer a document the ranked pass already
- * placed, which would duplicate it in the result.  Every weighted-path
- * heap entry carries a resolved CTID, so one snapshot covers memtable
- * and segment entries alike.
+ * placed, which would duplicate it in the result.  The caller resolves
+ * the heap's segment entries first, so one snapshot covers memtable and
+ * segment entries alike.
  */
 static HTAB *
 collect_heap_ctids(TpTopKHeap *heap)
@@ -2664,11 +2542,10 @@ cheapest_filter(const TpFilterSet *set, bool segment)
  * creation), so its stream is a superset of its matches and the
  * enumeration is complete.
  *
- * The caller runs this only while the heap threshold is 0.0.  That is
- * precisely when a zero-score row can still take a slot: with a
- * positive threshold every score-zero document is dominated.  It is
- * also what makes the pass exact -- while the threshold is zero nothing
- * was pruned, so `seen` really does hold every already-placed document.
+ * The caller runs this only while the heap has room.  That is precisely
+ * when a zero-score row can still take a slot.  It is also what makes
+ * the pass exact -- while the heap has room nothing was pruned or
+ * evicted, so `seen` really does hold every already-placed document.
  */
 static void
 fill_boolean_tail(
@@ -2678,8 +2555,11 @@ fill_boolean_tail(
 		const TpSegmentGraphSnapshot *snapshot,
 		const TpFilterSet			 *filters)
 {
-	HTAB  *seen = collect_heap_ctids(heap);
+	HTAB  *seen;
 	uint32 root;
+
+	tp_topk_resolve_ctids(heap, index);
+	seen = collect_heap_ctids(heap);
 
 	if (memtable_source != NULL)
 	{
@@ -3040,16 +2920,6 @@ score_filtered_bmw(
 		if (reader == NULL)
 			break;
 
-		/*
-		 * Every scored document's CTID is resolved before it enters
-		 * the heap, so give the reader the sliding CTID-map window
-		 * the exhaustive scorer uses.  WAND visits doc IDs in
-		 * ascending order within a segment, so the window advances
-		 * monotonically and costs a couple of page reads per
-		 * thousand documents.
-		 */
-		tp_segment_enable_ctid_lookup_cache(reader);
-
 		for (i = 0; i < filter_set.count; i++)
 			tp_boolean_filter_open_segment(filter_set.filters[i], reader);
 
@@ -3084,19 +2954,15 @@ score_filtered_bmw(
 
 		/*
 		 * Zero-contribution clauses can only take a slot while the
-		 * heap threshold is still zero: either the heap has room, or
-		 * it is full of score-zero entries one of which a lower CTID
-		 * can evict.  A positive threshold dominates every
-		 * score-zero candidate, so the pass is pure waste then.
+		 * heap has room; a full heap dominates every score-zero
+		 * candidate, so the pass is pure waste then.
 		 *
-		 * A zero threshold is also exactly the condition under which
-		 * the scoring pass above pruned nothing (every positive
-		 * bound beats a zero threshold, and the block-max skip needs
-		 * a bound below it), so `scored_docs` holds every document
-		 * the scoring terms could have scored and this pass adds
-		 * only genuinely score-zero documents.
+		 * Room in the heap is also exactly the condition under which
+		 * the scoring pass above pruned nothing, so `scored_docs`
+		 * holds every document the scoring terms could have scored
+		 * and this pass adds only genuinely score-zero documents.
 		 */
-		if (candidate_count > 0 && tp_topk_threshold(&heap) == 0.0)
+		if (candidate_count > 0 && !tp_topk_dominated(&heap, 0.0))
 			fill_segment_zero_candidates(
 					&heap,
 					reader,
@@ -3111,16 +2977,17 @@ score_filtered_bmw(
 		for (i = 0; i < filter_set.count; i++)
 			tp_boolean_filter_close_segment(filter_set.filters[i]);
 
+		topk_resolve_segment(&heap, reader);
 		tp_segment_close(reader);
 	}
 
 	/*
 	 * Exact zero-score tail: a document every filter accepts is a
 	 * result even when nothing ranked it.  Only reachable while the
-	 * threshold is zero, which is also what makes it exact -- see
+	 * heap has room, which is also what makes it exact -- see
 	 * fill_boolean_tail().
 	 */
-	if (filter_set.count > 0 && tp_topk_threshold(&heap) == 0.0)
+	if (filter_set.count > 0 && !tp_topk_dominated(&heap, 0.0))
 		fill_boolean_tail(
 				&heap, index, memtable_source, snapshot, &filter_set);
 
@@ -3130,11 +2997,10 @@ score_filtered_bmw(
 		pfree(filter_set.filters);
 
 	/*
-	 * No deferred CTIDs to resolve: every entry was inserted with its
-	 * heap-tuple CTID already known, which is what makes the
-	 * (score DESC, CTID ASC) ordering exact across sources.  The caller's
-	 * context can outlive many rescans, so release this pass's scratch.
+	 * The caller's context can outlive many rescans, so release this
+	 * pass's scratch.
 	 */
+	tp_topk_resolve_ctids(&heap, index);
 	result_count = tp_topk_extract(&heap, result_ctids, result_scores);
 	tp_topk_free(&heap);
 	pfree(states);
