@@ -206,7 +206,7 @@ init_memtable(TpMemtable *memtable)
 static dsa_pointer
 allocate_memtable(dsa_area *dsa)
 {
-	dsa_pointer memtable_dp = dsa_allocate(dsa, sizeof(TpMemtable));
+	dsa_pointer memtable_dp = tp_dsa_allocate(dsa, sizeof(TpMemtable));
 	TpMemtable *memtable;
 
 	if (!DsaPointerIsValid(memtable_dp))
@@ -365,7 +365,7 @@ create_or_attach_index_state(
 
 	dsa = tp_registry_get_dsa();
 
-	shared_dp = dsa_allocate(dsa, sizeof(TpSharedIndexState));
+	shared_dp = tp_dsa_allocate(dsa, sizeof(TpSharedIndexState));
 	if (!DsaPointerIsValid(shared_dp))
 		elog(ERROR,
 			 "Failed to allocate DSA memory for shared state (index OID: %u, "

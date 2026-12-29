@@ -159,6 +159,7 @@ test-injection-shell: test-replication-transport
 	@cd test/scripts && ./alive_bitset_recovery.sh
 	@cd test/scripts && ./parallel_vacuum.sh injection
 	@cd test/scripts && ./standby_reclaim.sh
+	@cd test/scripts && ./dsm_failure.sh
 else
 install-test-injection test-injection-sql test-injection-shell:
 	@echo "PostgreSQL injection points are disabled; skipping $@"

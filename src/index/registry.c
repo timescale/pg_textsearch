@@ -21,6 +21,7 @@
 #include <storage/shmem.h>
 #include <utils/dsa.h>
 #include <utils/memutils.h>
+#include <utils/resowner.h>
 
 #include "access/am.h"
 #include "debug/injection.h"
@@ -185,6 +186,69 @@ get_registry_params(dshash_parameters *params)
 	params->tranche_id		 = tp_tranche_id(TP_REGISTRY_HASH_TRANCHE_ID);
 }
 
+dsa_pointer
+tp_dsa_allocate(dsa_area *area, size_t size)
+{
+	ResourceOwner owner = CurrentResourceOwner;
+	dsa_pointer	  dp;
+
+	PG_TRY();
+	{
+		TP_INJECTION_POINT(TP_INJECTION_DSA_SEGMENT);
+		dp = dsa_allocate(area, size);
+	}
+	PG_CATCH();
+	{
+		CurrentResourceOwner = owner;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return dp;
+}
+
+dshash_table *
+tp_dshash_create(dsa_area *area, const dshash_parameters *params, void *arg)
+{
+	ResourceOwner owner = CurrentResourceOwner;
+	dshash_table *table;
+
+	PG_TRY();
+	{
+		TP_INJECTION_POINT(TP_INJECTION_DSA_SEGMENT);
+		table = dshash_create(area, params, arg);
+	}
+	PG_CATCH();
+	{
+		CurrentResourceOwner = owner;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return table;
+}
+
+void *
+tp_dshash_find_or_insert(dshash_table *table, const void *key, bool *found)
+{
+	ResourceOwner owner = CurrentResourceOwner;
+	void		 *entry;
+
+	PG_TRY();
+	{
+		TP_INJECTION_POINT(TP_INJECTION_DSA_SEGMENT);
+		entry = dshash_find_or_insert(table, key, found);
+	}
+	PG_CATCH();
+	{
+		CurrentResourceOwner = owner;
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+
+	return entry;
+}
+
 /*
  * Create the registry dshash table
  */
@@ -194,7 +258,7 @@ registry_create(dsa_area *area)
 	dshash_parameters params;
 
 	get_registry_params(&params);
-	return dshash_create(area, &params, NULL);
+	return tp_dshash_create(area, &params, NULL);
 }
 
 /*
@@ -294,8 +358,13 @@ tp_registry_shmem_startup(void)
 dsa_area *
 tp_registry_get_dsa(void)
 {
-	/* Quick check if already attached in this backend */
-	if (tapir_dsa != NULL)
+	/*
+	 * Quick check if already attached in this backend.  The registry
+	 * handle is published once, under the lock, after the area; a stale
+	 * read only sends us down the locked path.
+	 */
+	if (tapir_dsa != NULL && tapir_registry != NULL &&
+		tapir_registry->registry_handle != DSHASH_HANDLE_INVALID)
 		return tapir_dsa;
 
 	/* Registry must be initialized via shared_preload_libraries */
@@ -306,14 +375,12 @@ tp_registry_get_dsa(void)
 
 	TP_INJECTION_POINT(TP_INJECTION_REGISTRY_GET_DSA);
 
-	/* Check if DSA exists, create if needed */
 	LWLockAcquire(&tapir_registry->lock, LW_EXCLUSIVE);
 
 	if (tapir_registry->dsa_handle == DSA_HANDLE_INVALID)
 	{
 		/* First backend - create the DSA */
 		MemoryContext oldcontext;
-		dshash_table *registry_hash;
 
 		oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 
@@ -339,14 +406,8 @@ tp_registry_get_dsa(void)
 
 		/* Store handle for other backends */
 		tapir_registry->dsa_handle = dsa_get_handle(tapir_dsa);
-
-		/* Create the registry dshash */
-		registry_hash					= registry_create(tapir_dsa);
-		tapir_registry->registry_handle = dshash_get_hash_table_handle(
-				registry_hash);
-		dshash_detach(registry_hash);
 	}
-	else
+	else if (tapir_dsa == NULL)
 	{
 		/* DSA exists - attach to it */
 		MemoryContext oldcontext;
@@ -365,6 +426,20 @@ tp_registry_get_dsa(void)
 
 		/* Pin the mapping for this backend */
 		dsa_pin_mapping(tapir_dsa);
+	}
+
+	/*
+	 * Create the registry dshash separately from the area, so that a
+	 * backend failing here leaves the next caller to retry instead of
+	 * every backend finding an area without a registry.
+	 */
+	if (tapir_registry->registry_handle == DSHASH_HANDLE_INVALID)
+	{
+		dshash_table *registry_hash = registry_create(tapir_dsa);
+
+		tapir_registry->registry_handle = dshash_get_hash_table_handle(
+				registry_hash);
+		dshash_detach(registry_hash);
 	}
 
 	LWLockRelease(&tapir_registry->lock);
@@ -407,7 +482,7 @@ tp_registry_register(
 
 	/* Insert or update the entry */
 	entry = (TpRegistryEntry *)
-			dshash_find_or_insert(registry_hash, &key, &found);
+			tp_dshash_find_or_insert(registry_hash, &key, &found);
 	entry->key			   = key;
 	entry->shared_state_dp = shared_dp;
 	dshash_release_lock(registry_hash, entry);
@@ -448,7 +523,7 @@ tp_registry_register_if_absent(
 		elog(ERROR, "Failed to attach to registry hash table");
 
 	entry = (TpRegistryEntry *)
-			dshash_find_or_insert(registry_hash, &key, &found);
+			tp_dshash_find_or_insert(registry_hash, &key, &found);
 	if (found)
 	{
 		if (existing_dp)

@@ -64,6 +64,9 @@
 #define TP_INJECTION_CACHE_INSERT_TERM	 "pg-textsearch-cache-insert-term"
 #define TP_INJECTION_CACHE_ALLOC_ENTRIES "pg-textsearch-cache-alloc-entries"
 
+/* Each DSA call that can create a segment (see tp_dsa_allocate()). */
+#define TP_INJECTION_DSA_SEGMENT "pg-textsearch-dsa-segment"
+
 /* First attach to (or creation of) the shared DSA area in a backend. */
 #define TP_INJECTION_REGISTRY_GET_DSA "pg-textsearch-registry-get-dsa"
 
