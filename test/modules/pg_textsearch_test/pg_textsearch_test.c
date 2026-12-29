@@ -17,6 +17,7 @@
 #include <utils/plancache.h>
 #include <varatt.h>
 
+#include "constants.h"
 #include "debug/injection.h"
 #include "index/metapage.h"
 #include "segment/format.h"
@@ -33,6 +34,7 @@ PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_legacy_segment);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_v5_segment_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_vacuum_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_set_tombstone_link);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_corrupt_segment);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_set_text_config);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_move_level);
 
@@ -193,6 +195,67 @@ pg_textsearch_test_set_tombstone_link(PG_FUNCTION_ARGS)
 				(BlockNumber)block;
 	else
 		tp_tombstone_page(page)->next_page = (BlockNumber)block;
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+	index_close(index, AccessExclusiveLock);
+	PG_RETURN_VOID();
+}
+
+/*
+ * Corrupt the first level-0 segment: either add one to its header's page
+ * count, so its page index ends early, or clear the magic of its first
+ * page index page.
+ */
+Datum
+pg_textsearch_test_corrupt_segment(PG_FUNCTION_ARGS)
+{
+	Oid				  index_oid	 = PG_GETARG_OID(0);
+	bool			  page_count = PG_GETARG_BOOL(1);
+	Relation		  index;
+	Buffer			  buf;
+	Page			  page;
+	TpIndexMetaPage	  metap;
+	TpSegmentHeader	 *header;
+	BlockNumber		  root;
+	BlockNumber		  page_index;
+	GenericXLogState *state;
+
+	if (!superuser())
+		elog(ERROR, "must be superuser to corrupt a segment");
+
+	index = index_open(index_oid, AccessExclusiveLock);
+	buf	  = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	metap = (TpIndexMetaPage)PageGetContents(BufferGetPage(buf));
+	if (metap->magic != TP_METAPAGE_MAGIC ||
+		metap->version != TP_METAPAGE_VERSION)
+		elog(ERROR, "expected a current BM25 metapage");
+	root = metap->level_heads[0];
+	UnlockReleaseBuffer(buf);
+	if (root == InvalidBlockNumber)
+		elog(ERROR, "expected a level-0 segment");
+
+	buf = ReadBuffer(index, root);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	header = (TpSegmentHeader *)PageGetContents(BufferGetPage(buf));
+	if (header->magic != TP_SEGMENT_MAGIC ||
+		header->version != TP_SEGMENT_FORMAT_VERSION)
+		elog(ERROR, "expected a current segment header");
+	page_index = header->page_index;
+
+	if (!page_count)
+	{
+		UnlockReleaseBuffer(buf);
+		buf = ReadBuffer(index, page_index);
+		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	}
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+	if (page_count)
+		((TpSegmentHeader *)PageGetContents(page))->num_pages++;
+	else
+		((TpPageIndexSpecial *)PageGetSpecialPointer(page))->magic = 0;
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buf);
 	index_close(index, AccessExclusiveLock);

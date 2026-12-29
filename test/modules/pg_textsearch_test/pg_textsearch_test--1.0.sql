@@ -12,6 +12,12 @@ RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_set_tombstone_link'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_corrupt_segment(
+    idx regclass, page_count boolean)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_corrupt_segment'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_set_text_config(
     idx regclass, cfg regconfig, legacy boolean)
 RETURNS void
