@@ -35,6 +35,12 @@ RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_worker_panic'
 LANGUAGE C PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_attach_dsm_failure(
+    point text, lose_resowner boolean)
+RETURNS void
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_dsm_failure'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_attach_segment_limit(limit_value integer)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_segment_limit'

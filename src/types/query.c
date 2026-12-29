@@ -2102,10 +2102,11 @@ tp_standalone_prepare_cache(
 Datum
 bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 {
-	text	*text_arg = NULL;
-	TpQuery *query;
-	char	*query_text;
-	Oid		 index_oid;
+	text		 *text_arg = NULL;
+	TpQuery		 *query;
+	char		 *query_text;
+	Oid			  index_oid;
+	ResourceOwner owner = CurrentResourceOwner;
 
 	/*
 	 * Reassigned inside PG_TRY and read by PG_CATCH, so they must survive
@@ -2546,6 +2547,11 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	}
 	PG_CATCH();
 	{
+		/*
+		 * dsa.c leaves CurrentResourceOwner NULL when it fails to create
+		 * or map a segment of our pinned area.
+		 */
+		CurrentResourceOwner = owner;
 		if (memtable_src != NULL)
 			tp_source_close(memtable_src);
 		if (index_rel)
