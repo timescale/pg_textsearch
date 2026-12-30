@@ -643,10 +643,22 @@ tp_costestimate(
 	genericcostestimate(root, path, loop_count, &costs);
 
 	/* Override with BM25-specific estimates */
-	*indexTotalCost	  = boolean_full_scan
-							  ? costs.indexTotalCost +
-										cpu_operator_cost * num_tuples
-							  : costs.indexTotalCost * TP_INDEX_SCAN_COST_FACTOR;
+	*indexTotalCost = boolean_full_scan
+							? costs.indexTotalCost +
+									  cpu_operator_cost * num_tuples
+							: costs.indexTotalCost * TP_INDEX_SCAN_COST_FACTOR;
+	/*
+	 * An unordered Boolean scan decodes its candidates' postings before
+	 * returning a row.  They are compressed and contiguous, so charge CPU
+	 * per candidate and their own pages, not the proportional share of every
+	 * index page genericcostestimate() assumes.  That share made the whole
+	 * index scan look slower than a LIMIT's prefix of a sequential scan.
+	 */
+	if (has_boolean && !has_orderby && !boolean_full_scan)
+		*indexTotalCost = costs.numIndexTuples * cpu_operator_cost +
+						  ceil(costs.numIndexTuples * TP_POSTING_COST_BYTES /
+							   BLCKSZ) *
+								  seq_page_cost;
 	*indexStartupCost = has_orderby ? costs.indexStartupCost + 0.01
 									: *indexTotalCost;
 

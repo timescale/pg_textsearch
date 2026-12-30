@@ -161,6 +161,8 @@
 #define TP_INDEX_SCAN_COST_FACTOR	 0.1
 #define TP_DEFAULT_INDEX_SELECTIVITY 0.1
 #define TP_DEFAULT_INDEX_PAGES		 1000.0
+/* Upper bound on a compressed posting's size, for Boolean scan costing */
+#define TP_POSTING_COST_BYTES 8.0
 
 /*
  * Fixed LWLock tranche IDs.
