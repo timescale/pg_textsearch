@@ -1160,6 +1160,11 @@ score_sum(float8 sum, float8 contribution, bool legacy_float4)
  * roundings on each side (numerator, denominator, division, IDF, query
  * frequency), then for the two float8 summation orders. Tiny weights can
  * make the sum subnormal, where a relative allowance alone isn't enough.
+ *
+ * Legacy bounds sum term maxima in cursor order, but documents are scored
+ * in query order. Rounding each float4 addition, the two orders can
+ * differ by up to (n - 1) * FLT_EPSILON of the sum, plus an absolute
+ * rounding per addition when the sum is subnormal.
  */
 static inline float8
 score_bound(float8 sum, int term_count, bool legacy_float4)
@@ -1167,7 +1172,8 @@ score_bound(float8 sum, int term_count, bool legacy_float4)
 	double roundoff = 8.0 * FLT_EPSILON + 4.0 * term_count * DBL_EPSILON;
 
 	if (legacy_float4)
-		return sum;
+		return sum * (1.0 + 2.0 * term_count * FLT_EPSILON) +
+			   term_count * FLT_TRUE_MIN;
 	return nextafter(Max(sum, DBL_MIN) / (1.0 - roundoff), INFINITY);
 }
 
@@ -1876,10 +1882,7 @@ shallow_skip(
 						ts->weight,
 				legacy_float4);
 	}
-	/* Allow roundoff. */
-	upper_bound	 = legacy_float4
-						 ? upper_bound * (1.0 + 2.0 * term_count * FLT_EPSILON)
-						 : score_bound(upper_bound, term_count, false);
+	upper_bound	 = score_bound(upper_bound, term_count, legacy_float4);
 	*bound_end	 = min_block_end;
 	*bound_score = upper_bound;
 	if (upper_bound > threshold)
