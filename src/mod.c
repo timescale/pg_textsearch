@@ -693,9 +693,9 @@ _PG_init(void)
 			"pg_textsearch.enable_boolean_pushdown",
 			"Let BM25 indexes evaluate text @@ tsquery predicates.",
 			"When off, the planner never uses a BM25 index to evaluate "
-			"@@: ranked queries scan the index in score order and check "
-			"@@ as a heap filter, and unordered @@ queries use other "
-			"access paths.  Checked at plan time.",
+			"@@.  A ranked query whose filter implies a ranking term "
+			"scans the index in score order and checks @@ on the heap; "
+			"other @@ queries use non-BM25 plans.  Checked at plan time.",
 			&tp_enable_boolean_pushdown,
 			true,
 			PGC_USERSET,

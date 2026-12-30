@@ -6182,11 +6182,13 @@ authorize_bm25_ranked_fields(
  * BM25 path that holds a @@ index clause.  Core builds one path per index
  * from all matching clauses, so a ranked query would lose its ordered scan.
  * Add the pre-pushdown path instead: the same ordering with no index
- * clauses, leaving @@ to the heap filter.
+ * clauses, leaving @@ to the heap filter.  That scan yields only rows
+ * holding a ranking term, so it is complete only when the filter implies
+ * one; otherwise the query keeps a non-BM25 plan that scores every match.
  */
 static void
 add_ranked_paths_without_boolean(
-		PlannerInfo *root, RelOptInfo *rel, Oid bm25_am_oid)
+		PlannerInfo *root, RelOptInfo *rel, BM25OidCache *oids)
 {
 	ListCell *lc;
 
@@ -6196,9 +6198,15 @@ add_ranked_paths_without_boolean(
 	{
 		IndexPath *path = (IndexPath *)lfirst(lc);
 
-		if (!IsA(path, IndexPath) || path->indexinfo->relam != bm25_am_oid ||
-			path->indexclauses == NIL || path->indexorderbys == NIL ||
-			path->path.param_info != NULL)
+		if (!IsA(path, IndexPath) ||
+			path->indexinfo->relam != oids->bm25_am_oid ||
+			path->indexclauses == NIL ||
+			list_length(path->indexorderbys) != 1 ||
+			path->path.param_info != NULL ||
+			!IsA(linitial(path->indexorderbys), OpExpr) ||
+			linitial_node(OpExpr, path->indexorderbys)->opno !=
+					oids->text_tpquery_operator_oid ||
+			!tp_boolean_filter_implies_ranking_term(path))
 			continue;
 		add_path(
 				rel,
@@ -6266,7 +6274,7 @@ tp_set_rel_pathlist_hook(
 	}
 	if (!has_bm25_index)
 		return;
-	add_ranked_paths_without_boolean(root, rel, oids->bm25_am_oid);
+	add_ranked_paths_without_boolean(root, rel, oids);
 	requirements =
 			get_explicit_index_requirements(root, current_planning_context);
 	if (rel->reloptkind == RELOPT_BASEREL && requirements != NIL)
