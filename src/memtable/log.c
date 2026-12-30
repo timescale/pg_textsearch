@@ -892,7 +892,7 @@ tp_spill_finalize(
 }
 
 /*
- * WAL-log DEAD + dead_fxid on one memtable page (delta record).
+ * WAL-log the retirement stamp and horizon on one memtable page.
  * Caller must hold an exclusive lock on buf.
  */
 static void
