@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798611462626,
+  "lastUpdate": 1798611468016,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -457810,6 +457810,78 @@ window.BENCHMARK_DATA = {
           {
             "name": "msmarco_vacuum - Query Latency After Update VACUUM",
             "value": 8.04,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "6563d8921d6cfe4ade8fe6bc6f7906e2fbe98569",
+          "message": "Fail cleanly when a shared memory segment cannot be created (#688)\n\nWhen a DSA segment could not be created (for example, a full\n`/dev/shm`), several paths crashed the backend instead of failing the\nstatement:\n\n- **Cleanup after a failed allocation.** `dsa.c` installs the area's\nresource owner around `dsm_create()` and does not restore it when that\nraises; for our pinned mapping that owner is NULL. Any\n`PG_CATCH`/`PG_FINALLY` that then closed a relation crashed. This was\nseen in standalone scoring (`bm25_text_bm25query_score()`) and also\nreachable from a compaction step. Every DSA call that can create a\nsegment (`dsa_allocate`, `dshash_create`, `dshash_find_or_insert`) now\ngoes through a wrapper that restores the caller's owner before\nrethrowing. The handlers in `bm25_text_bm25query_score()` and\n`tp_shutdown_spill_one()` also restore it, which covers a failed attach\nto an existing segment.\n- **First attach to the shared area.** If a backend's first\n`tp_registry_get_dsa()` failed, the transaction and subtransaction abort\ncallbacks called it again, failed again, and recursed until\n`ERRORDATA_STACK_SIZE exceeded`. They now fetch the area only when there\nis build state to remove, which implies the backend is already attached.\n- **Registry creation.** A failure creating the registry dshash right\nafter creating the area left every backend with an area but no registry\nuntil restart. The registry is now created on its own and retried by the\nnext caller.\n\n### Testing\n\nAn injection callback fails like `dsa.c`, including the lost resource\nowner.\n\n- `dsm_failure_injection` (SQL) covers scoring, a search, an INSERT, and\nan `EXCEPTION` block.\n- `dsm_failure.sh` (shell) restarts the server and fails shared-state\ncreation inside a compaction step.\n\nEach case crashed the server before the fix. Now each returns an\nordinary error, after which the session works normally.",
+          "timestamp": "2026-12-29T17:03:17Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/6563d8921d6cfe4ade8fe6bc6f7906e2fbe98569"
+        },
+        "date": 1798611466820,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "msmarco_vacuum - Index Size",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco_vacuum - Partial VACUUM (concentrated delete)",
+            "value": 6390.967,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_vacuum - Full VACUUM (uniform delete)",
+            "value": 10998.259,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_vacuum - Full VACUUM (uniform update)",
+            "value": 8156.627,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_vacuum - Index Size After Partial VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco_vacuum - Index Size After Full VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco_vacuum - Query Latency After Partial VACUUM",
+            "value": 6.81,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_vacuum - Query Latency After Full VACUUM",
+            "value": 6.62,
+            "unit": "ms"
+          },
+          {
+            "name": "msmarco_vacuum - Index Size After Update VACUUM",
+            "value": 2435,
+            "unit": "MB"
+          },
+          {
+            "name": "msmarco_vacuum - Query Latency After Update VACUUM",
+            "value": 6.96,
             "unit": "ms"
           }
         ]
