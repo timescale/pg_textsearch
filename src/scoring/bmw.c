@@ -2101,12 +2101,12 @@ score_segment_multi_term_bmw(
 		return;
 	}
 
-	/* Keep typed contributions in query order while WAND reorders pointers. */
-	if (!legacy_float4)
-	{
-		terms = palloc_array(TpTermState *, term_count);
-		memcpy(terms, query_order, sizeof(*terms) * term_count);
-	}
+	/*
+	 * Sum contributions in query order while WAND reorders pointers, so
+	 * documents with equal contributions round to equal scores and tie.
+	 */
+	terms = palloc_array(TpTermState *, term_count);
+	memcpy(terms, query_order, sizeof(*terms) * term_count);
 
 	/* Sort terms by current doc_id for WAND traversal */
 	sort_terms_by_doc_id(terms, term_count);
@@ -2203,11 +2203,7 @@ score_segment_multi_term_bmw(
 		{
 			/* Step 5: Score the pivot document */
 			doc_score = score_pivot_document(
-					legacy_float4 ? terms : query_order,
-					legacy_float4 ? pivot_len : term_count,
-					pivot_doc_id,
-					k1,
-					legacy_float4);
+					query_order, term_count, pivot_doc_id, k1, legacy_float4);
 
 			if ((!legacy_float4 || doc_score > 0.0f) &&
 				!tp_topk_dominated(heap, doc_score) &&
@@ -2246,8 +2242,7 @@ score_segment_multi_term_bmw(
 	}
 
 	cleanup_segment_term_states(terms, term_count);
-	if (!legacy_float4)
-		pfree(terms);
+	pfree(terms);
 }
 
 /*

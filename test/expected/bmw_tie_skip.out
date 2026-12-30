@@ -283,6 +283,65 @@ SELECT 'page 2991-3030' AS page,
  page 2991-3030 | t
 (1 row)
 
+-- ============================================================
+-- Equal documents score equally under multi-term WAND
+-- ============================================================
+-- Every seventh document holds the same six terms; the rest hold varying
+-- subsets, so the WAND cursors sort into a different pivot order at each
+-- twin. A score summed in pivot order rounds differently per twin, and
+-- twins that tie under standalone scoring would not tie in the index, so
+-- a unique ORDER BY tie-break could not order them.
+CREATE TABLE bmw_tie_twins (id int PRIMARY KEY, content text);
+CREATE INDEX bmw_tie_twins_idx ON bmw_tie_twins USING bm25 (content)
+    WITH (text_config = 'english');
+INSERT INTO bmw_tie_twins
+SELECT i, CASE WHEN i % 7 = 0
+               THEN 'alpha beta gamma delta epsilon zeta'
+          ELSE concat_ws(' ',
+               CASE WHEN i % 2 = 0 THEN 'alpha' END,
+               CASE WHEN i % 3 = 0 THEN 'beta' END,
+               CASE WHEN i % 5 = 0 THEN 'gamma' END,
+               CASE WHEN i % 11 = 0 THEN 'delta' END,
+               CASE WHEN i % 13 = 0 THEN 'epsilon' END,
+               CASE WHEN i % 17 = 0 THEN 'zeta' END,
+               'filler', 'word' || (i % 50)) END
+FROM generate_series(1, 5000) i;
+-- Memtable, then one segment.
+SELECT count(*) AS twins, count(DISTINCT score) AS distinct_scores
+FROM (SELECT id, content <@> to_bm25query(
+                 'alpha beta gamma delta epsilon zeta', 'bmw_tie_twins_idx')
+                 AS score
+      FROM bmw_tie_twins
+      ORDER BY content <@> to_bm25query(
+                   'alpha beta gamma delta epsilon zeta', 'bmw_tie_twins_idx')
+      LIMIT 1000) s
+WHERE id % 7 = 0;
+ twins | distinct_scores 
+-------+-----------------
+   714 |               1
+(1 row)
+
+SELECT bm25_spill_index('bmw_tie_twins_idx') > 0 AS spilled;
+ spilled 
+---------
+ t
+(1 row)
+
+SELECT count(*) AS twins, count(DISTINCT score) AS distinct_scores
+FROM (SELECT id, content <@> to_bm25query(
+                 'alpha beta gamma delta epsilon zeta', 'bmw_tie_twins_idx')
+                 AS score
+      FROM bmw_tie_twins
+      ORDER BY content <@> to_bm25query(
+                   'alpha beta gamma delta epsilon zeta', 'bmw_tie_twins_idx')
+      LIMIT 1000) s
+WHERE id % 7 = 0;
+ twins | distinct_scores 
+-------+-----------------
+   714 |               1
+(1 row)
+
+DROP TABLE bmw_tie_twins;
 DROP TABLE bmw_tie_page_truth;
 DROP TABLE bmw_tie_page;
 DROP TABLE bmw_tie_one;
