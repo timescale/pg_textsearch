@@ -19,6 +19,9 @@ CREATE TABLE victim.expr_docs (id serial, a text, b text);
 INSERT INTO victim.expr_docs (a, b) VALUES ('alpha apple', 'beta banana');
 CREATE INDEX expr_bm25 ON victim.expr_docs USING bm25((a || ' ' || b))
     WITH (text_config='english');
+CREATE INDEX case_bm25 ON victim.expr_docs
+    USING bm25((CASE WHEN false THEN b ELSE a END))
+    WITH (text_config='english');
 
 -- Partial index whose predicate references a non-indexed column.
 CREATE TABLE victim.part_docs (id serial, body text, flag boolean);
@@ -27,6 +30,8 @@ INSERT INTO victim.part_docs (body, flag) VALUES
     ('hidden text', false);
 CREATE INDEX part_bm25 ON victim.part_docs USING bm25(body)
     WITH (text_config='english') WHERE flag;
+CREATE INDEX or_bm25 ON victim.part_docs USING bm25(body)
+    WITH (text_config='english') WHERE flag OR true;
 
 -- Idempotent role setup
 DO $$
@@ -126,6 +131,9 @@ RESET ROLE;
 SET ROLE bm25_exprreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.expr_bm25')) AS expr_denied;
+-- Authorization uses the stored definition, even for a simplified arm.
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.case_bm25')) AS case_denied;
 RESET ROLE;
 GRANT SELECT (b) ON victim.expr_docs TO bm25_exprreader;
 SET ROLE bm25_exprreader;
@@ -141,6 +149,8 @@ RESET ROLE;
 SET ROLE bm25_predreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.part_bm25')) AS pred_denied;
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.or_bm25')) AS or_denied;
 RESET ROLE;
 GRANT SELECT (flag) ON victim.part_docs TO bm25_predreader;
 SET ROLE bm25_predreader;
