@@ -26,6 +26,9 @@
 #include "constants.h"
 #include "memtable/page.h"
 
+/* Index pages do not use the heap pruning hint. */
+#define TP_MEMTABLE_RETIREMENT_MARKER ((TransactionId)0x54504d44U)
+
 /*
  * Page header is placed at PageGetContents(page), which is
  * MAXALIGN(SizeOfPageHeaderData) bytes from the start of the
@@ -369,8 +372,8 @@ tp_memtable_continuation_page_chunk(Page page, uint32 *out_len)
 }
 
 /*
- * Set DEAD + dead_fxid on a GenericXLog working copy.  Idempotent:
- * no-op if the page is already marked dead (first horizon wins).
+ * Stamp retirement on a GenericXLog working copy. Idempotent: no-op if
+ * the page is already marked dead (first horizon wins).
  */
 void
 tp_memtable_page_mark_dead(Page page, FullTransactionId horizon)
@@ -384,7 +387,8 @@ tp_memtable_page_mark_dead(Page page, FullTransactionId horizon)
 		return;
 
 	hdr->flags |= TP_MEMTABLE_PAGE_FLAG_DEAD;
-	hdr->dead_fxid = horizon;
+	hdr->dead_fxid					 = horizon;
+	((PageHeader)page)->pd_prune_xid = TP_MEMTABLE_RETIREMENT_MARKER;
 }
 
 bool
@@ -393,6 +397,18 @@ tp_memtable_page_is_dead(Page page)
 	TpMemtablePageHeader *hdr = tp_memtable_page_header(page);
 	return tp_memtable_page_is_valid(page) &&
 		   (hdr->flags & TP_MEMTABLE_PAGE_FLAG_DEAD) != 0;
+}
+
+bool
+tp_memtable_page_has_retirement_stamp(Page page)
+{
+	/*
+	 * Reclaim scans the whole fork, so a body header alone is not proof of
+	 * page type. The segment writer never writes into the standard header.
+	 */
+	return ((PageHeader)page)->pd_prune_xid == TP_MEMTABLE_RETIREMENT_MARKER &&
+		   tp_memtable_page_is_dead(page) &&
+		   FullTransactionIdIsNormal(tp_memtable_page_header(page)->dead_fxid);
 }
 
 /* ---------------------------------------------------------------------

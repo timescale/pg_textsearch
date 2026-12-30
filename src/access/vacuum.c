@@ -1397,8 +1397,7 @@ tp_reclaim_dead_memtable_pages(Relation indexrel, Relation heaprel)
 		LockBuffer(buf, BUFFER_LOCK_SHARE);
 		page = BufferGetPage(buf);
 
-		if (!tp_memtable_page_is_valid(page) ||
-			!tp_memtable_page_is_dead(page))
+		if (!tp_memtable_page_has_retirement_stamp(page))
 		{
 			UnlockReleaseBuffer(buf);
 			continue;
