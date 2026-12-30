@@ -970,6 +970,36 @@ ANALYZE boolean_sel_long;
 EXPLAIN (COSTS OFF)
 SELECT id FROM boolean_sel_long WHERE body @@ 'heron'::tsquery LIMIT 1;
 DROP TABLE boolean_sel_long;
+-- The index answers a phrase with every document holding all its terms
+-- and leaves word positions to the heap recheck, so a phrase scan fetches
+-- the same candidates as the AND of its terms and costs the same.
+CREATE TABLE boolean_sel_phrase (id int, body text);
+INSERT INTO boolean_sel_phrase
+SELECT g, CASE WHEN g % 500 = 0 THEN 'common filler word' || g % 40
+               WHEN g % 2 = 0 THEN 'common middle filler word' || g % 40
+               ELSE 'other word' || g % 40 END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_phrase_idx ON boolean_sel_phrase USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel_phrase;
+CREATE FUNCTION pg_temp.boolean_index_cost(q text) RETURNS float8
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM boolean_sel_phrase '
+                   'WHERE body @@ %L::tsquery', q) INTO plan;
+    RETURN (plan -> 0 -> 'Plan' ->> 'Total Cost')::float8;
+END $$;
+SET enable_seqscan = off;
+SELECT pg_temp.boolean_index_cost('common <-> filler')
+     = pg_temp.boolean_index_cost('common & filler') AS phrase_costs_candidates;
+RESET enable_seqscan;
+SELECT count(*) AS phrase_matches
+FROM boolean_sel_phrase WHERE body @@ 'common <-> filler'::tsquery;
+DROP TABLE boolean_sel_phrase;
 RESET effective_cache_size;
 RESET max_parallel_workers_per_gather;
 RESET default_text_search_config;

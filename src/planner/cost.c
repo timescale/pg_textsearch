@@ -10,10 +10,12 @@
 #include <catalog/pg_type_d.h>
 #include <limits.h>
 #include <miscadmin.h>
+#include <nodes/makefuncs.h>
 #include <nodes/nodeFuncs.h>
 #include <nodes/pathnodes.h>
 #include <nodes/primnodes.h>
 #include <optimizer/optimizer.h>
+#include <optimizer/plancat.h>
 #include <tsearch/ts_cache.h>
 #include <tsearch/ts_type.h>
 #include <tsearch/ts_utils.h>
@@ -269,6 +271,93 @@ tp_uses_row_ranking(IndexPath *path, bool *constant)
 	return result;
 }
 
+/* Whether a phrase operator sits beneath a NOT. */
+static bool
+tp_boolean_phrase_under_not(QueryItem *item, bool negated)
+{
+	check_stack_depth();
+	if (item->type != QI_OPR)
+		return false;
+	if (item->qoperator.oper == OP_NOT)
+		return tp_boolean_phrase_under_not(item + 1, true);
+	if (item->qoperator.oper == OP_PHRASE && negated)
+		return true;
+	return tp_boolean_phrase_under_not(item + 1, negated) ||
+		   tp_boolean_phrase_under_not(item + item->qoperator.left, negated);
+}
+
+/*
+ * The index evaluates a phrase as the AND of its terms and leaves word
+ * positions to the heap recheck, so it returns, and the heap fetches, every
+ * document holding all the terms.  Scale the clause selectivity to that
+ * candidate set: estimate each phrase clause again with its phrases relaxed
+ * to AND.  A phrase under NOT cannot be relaxed that way; keep the old fixed
+ * estimate as a floor for it.
+ */
+static Selectivity
+tp_boolean_candidate_selectivity(
+		PlannerInfo *root, IndexPath *path, Selectivity clause_selectivity)
+{
+	ListCell   *lc;
+	Selectivity exact	   = 1.0;
+	Selectivity relaxed	   = 1.0;
+	bool		has_phrase = false;
+
+	if (root == NULL)
+		return clause_selectivity;
+	foreach (lc, path->indexclauses)
+	{
+		IndexClause *index_clause = lfirst_node(IndexClause, lc);
+		OpExpr		*clause;
+		TSQuery		 query;
+		TSQuery		 relaxed_query;
+		QueryItem	*items;
+		bool		 found = false;
+
+		if (!tp_boolean_get_constant_query(index_clause, &query))
+			continue;
+		items = GETQUERY(query);
+		for (int i = 0; i < query->size && !found; i++)
+			found = items[i].type == QI_OPR &&
+					items[i].qoperator.oper == OP_PHRASE;
+		if (!found)
+			continue;
+		if (tp_boolean_phrase_under_not(items, false))
+			return Max(clause_selectivity, TP_DEFAULT_INDEX_SELECTIVITY);
+
+		relaxed_query = palloc(VARSIZE(query));
+		memcpy(relaxed_query, query, VARSIZE(query));
+		items = GETQUERY(relaxed_query);
+		for (int i = 0; i < relaxed_query->size; i++)
+			if (items[i].type == QI_OPR &&
+				items[i].qoperator.oper == OP_PHRASE)
+				items[i].qoperator.oper = OP_AND;
+
+		clause = castNode(OpExpr, index_clause->rinfo->clause);
+		exact *= restriction_selectivity(
+				root, clause->opno, clause->args, clause->inputcollid, 0);
+		relaxed *= restriction_selectivity(
+				root,
+				clause->opno,
+				list_make2(
+						linitial(clause->args),
+						makeConst(
+								TSQUERYOID,
+								-1,
+								InvalidOid,
+								-1,
+								PointerGetDatum(relaxed_query),
+								false,
+								false)),
+				clause->inputcollid,
+				0);
+		has_phrase = true;
+	}
+	if (!has_phrase || exact <= 0.0)
+		return clause_selectivity;
+	return Min(1.0, clause_selectivity * relaxed / exact);
+}
+
 static bool
 tp_row_ranking_accepts_filter(TSQuery query)
 {
@@ -465,10 +554,11 @@ tp_costestimate(
 {
 	GenericCosts	costs;
 	TpIndexMetaPage metap;
-	double			num_tuples		  = TP_DEFAULT_TUPLE_ESTIMATE;
-	bool			has_orderby		  = path->indexorderbys != NIL;
-	bool			has_boolean		  = path->indexclauses != NIL;
-	bool			boolean_full_scan = false;
+	double			num_tuples			  = TP_DEFAULT_TUPLE_ESTIMATE;
+	bool			has_orderby			  = path->indexorderbys != NIL;
+	bool			has_boolean			  = path->indexclauses != NIL;
+	bool			boolean_full_scan	  = false;
+	Selectivity		candidate_selectivity = 1.0;
 
 	/*
 	 * With Boolean pushdown off, no path evaluates @@ in the index.  The
@@ -641,6 +731,14 @@ tp_costestimate(
 	MemSet (&costs, 0, sizeof(costs))
 		;
 	genericcostestimate(root, path, loop_count, &costs);
+	if (has_boolean && !boolean_full_scan)
+	{
+		candidate_selectivity = tp_boolean_candidate_selectivity(
+				root, path, costs.indexSelectivity);
+		if (costs.indexSelectivity > 0.0)
+			costs.numIndexTuples *= candidate_selectivity /
+									costs.indexSelectivity;
+	}
 
 	/* Override with BM25-specific estimates */
 	*indexTotalCost = boolean_full_scan
@@ -695,15 +793,16 @@ tp_costestimate(
 	/*
 	 * A Boolean scan returns only the documents matching its tsquery, so
 	 * use the clause selectivity genericcostestimate() derived from the
-	 * operator's restriction estimator.  That is already a fraction of the
+	 * operator's restriction estimator, widened for phrases to the
+	 * candidates the heap rechecks.  That is already a fraction of the
 	 * heap and includes a partial index's predicate.  A ranked scan stops
 	 * at its LIMIT, so it is never charged more than the same ranked scan
 	 * without the filter, which can only shorten its output.
 	 */
 	if (has_boolean && !boolean_full_scan)
 		*indexSelectivity = has_orderby ? Min(*indexSelectivity,
-											  costs.indexSelectivity)
-										: costs.indexSelectivity;
+											  candidate_selectivity)
+										: candidate_selectivity;
 
 	*indexCorrelation = 0.0; /* No correlation assumptions */
 	*indexPages		  = Max(1.0, num_tuples / 100.0); /* Rough page estimate */
