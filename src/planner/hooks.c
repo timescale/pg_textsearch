@@ -6177,6 +6177,18 @@ authorize_bm25_ranked_fields(
 	}
 }
 
+/* Whether two BM25 indexes index the same key columns, in order. */
+static bool
+tp_index_keys_match(const IndexOptInfo *a, const IndexOptInfo *b)
+{
+	if (a->nkeycolumns != b->nkeycolumns || !equal(a->indexprs, b->indexprs))
+		return false;
+	for (int i = 0; i < a->nkeycolumns; i++)
+		if (a->indexkeys[i] != b->indexkeys[i])
+			return false;
+	return true;
+}
+
 /*
  * With pg_textsearch.enable_boolean_pushdown off, costing disables every
  * BM25 path that holds a @@ index clause.  Core builds one path per index
@@ -6185,6 +6197,10 @@ authorize_bm25_ranked_fields(
  * clauses, leaving @@ to the heap filter.  That scan yields only rows
  * holding a ranking term, so it is complete only when the filter implies
  * one; otherwise the query keeps a non-BM25 plan that scores every match.
+ *
+ * Disabled paths on indexes with the same keys tie, so add_path() keeps
+ * only one of them.  Use it as a template for every such BM25 index, so a
+ * query naming another one still gets its scan.
  */
 static void
 add_ranked_paths_without_boolean(
@@ -6197,6 +6213,7 @@ add_ranked_paths_without_boolean(
 	foreach (lc, list_copy(rel->pathlist))
 	{
 		IndexPath *path = (IndexPath *)lfirst(lc);
+		ListCell  *ilc;
 
 		if (!IsA(path, IndexPath) ||
 			path->indexinfo->relam != oids->bm25_am_oid ||
@@ -6205,23 +6222,36 @@ add_ranked_paths_without_boolean(
 			path->path.param_info != NULL ||
 			!IsA(linitial(path->indexorderbys), OpExpr) ||
 			linitial_node(OpExpr, path->indexorderbys)->opno !=
-					oids->text_tpquery_operator_oid ||
-			!tp_boolean_filter_implies_ranking_term(path))
+					oids->text_tpquery_operator_oid)
 			continue;
-		add_path(
-				rel,
-				(Path *)create_index_path(
-						root,
-						path->indexinfo,
-						NIL,
-						path->indexorderbys,
-						path->indexorderbycols,
-						path->path.pathkeys,
-						ForwardScanDirection,
-						false,
-						NULL,
-						1.0,
-						false));
+		foreach (ilc, rel->indexlist)
+		{
+			IndexOptInfo *index = lfirst_node(IndexOptInfo, ilc);
+			IndexPath	  candidate;
+
+			if (index->relam != oids->bm25_am_oid ||
+				(index->indpred != NIL && !index->predOK) ||
+				!tp_index_keys_match(index, path->indexinfo))
+				continue;
+			candidate			= *path;
+			candidate.indexinfo = index;
+			if (!tp_boolean_filter_implies_ranking_term(&candidate))
+				continue;
+			add_path(
+					rel,
+					(Path *)create_index_path(
+							root,
+							index,
+							NIL,
+							path->indexorderbys,
+							path->indexorderbycols,
+							path->path.pathkeys,
+							ForwardScanDirection,
+							false,
+							NULL,
+							1.0,
+							false));
+		}
 	}
 }
 

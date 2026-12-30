@@ -608,6 +608,16 @@ SELECT pushdown_guc_plan($$
 SELECT pushdown_guc_plan($$
     SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery$$);
 SELECT r = o AS results_match FROM pushdown_guc_results() r, pushdown_guc_on o;
+-- Disabled paths on indexes with the same key tie, and add_path keeps one.
+-- A query naming either index still gets its ordered scan.
+CREATE INDEX pushdown_guc_idx2 ON pushdown_guc_docs USING bm25(body)
+WITH (text_config = 'simple');
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5$$);
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx2') LIMIT 5$$);
 RESET pg_textsearch.enable_boolean_pushdown;
 RESET pg_textsearch.default_limit;
 DROP FUNCTION pushdown_guc_results();
