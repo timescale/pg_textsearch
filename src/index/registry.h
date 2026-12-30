@@ -96,6 +96,19 @@ extern void tp_registry_shmem_startup(void);
 /* DSA management */
 extern dsa_area *tp_registry_get_dsa(void);
 
+/*
+ * Use these for every DSA call that can create a segment.  When creation
+ * fails, dsa.c raises with CurrentResourceOwner still set to the area's
+ * owner, which is NULL because our mapping is pinned.  A PG_CATCH or
+ * PG_FINALLY that then releases a relation, buffer, or lock would crash.
+ * The wrappers restore the caller's owner before the error propagates.
+ */
+extern dsa_pointer tp_dsa_allocate(dsa_area *area, size_t size);
+extern dshash_table *
+tp_dshash_create(dsa_area *area, const dshash_parameters *params, void *arg);
+extern void *
+tp_dshash_find_or_insert(dshash_table *table, const void *key, bool *found);
+
 /* Registry operations */
 extern bool tp_registry_register(
 		TpRegistryKey		key,

@@ -10,6 +10,7 @@
 #include "debug/injection.h"
 #include "miscadmin.h"
 #include "storage/proc.h"
+#include "utils/resowner.h"
 
 static uint32 injected_segment_count_limit	   = PG_UINT16_MAX;
 static bool	  injected_reclaim_horizon_held	   = false;
@@ -29,6 +30,7 @@ static uint64 injected_vacuum_total_tokens	   = 0;
 
 #ifdef USE_INJECTION_POINTS
 extern PGDLLEXPORT void tp_injection_panic(TP_INJECTION_CALLBACK_ARGS);
+extern PGDLLEXPORT void tp_injection_dsm_failure(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void
 		tp_injection_segment_count_limit(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void
@@ -136,6 +138,26 @@ tp_injection_panic(TP_INJECTION_CALLBACK_ARGS)
 			 name);
 	else
 		elog(PANIC, "panic triggered for injection point %s", name);
+}
+
+void
+tp_injection_dsm_failure(TP_INJECTION_CALLBACK_ARGS)
+{
+	const TpInjectionDsmFailure *condition = private_data;
+
+#if PG_VERSION_NUM >= 180000
+	(void)arg;
+#endif
+	if (!tp_injection_pid_matches(condition->pid))
+		return;
+
+	if (condition->lose_resowner)
+		CurrentResourceOwner = NULL;
+	ereport(ERROR,
+			(errcode(ERRCODE_OUT_OF_MEMORY),
+			 errmsg("could not create shared memory segment for "
+					"injection point %s",
+					name)));
 }
 
 void
