@@ -100,6 +100,11 @@ SELECT * FROM dblink_get_result('fast') AS t(id int);
 SELECT dblink_disconnect('fast');
 SELECT * FROM dblink_get_result('reader') AS t(id int);
 SELECT * FROM dblink_get_result('reader') AS t(id int);
+-- Detach before reusing the name: a disconnected backend may not have run
+-- its exit cleanup yet, and a second local attach of a held name fails.
+SELECT * FROM dblink('reader',
+    $$SELECT injection_points_detach('pg-textsearch-scoring-source')$$
+) AS t(result text);
 SELECT dblink_disconnect('reader');
 
 -- Ranked scoring holds no per-index LWLock.  With the memtable read from
