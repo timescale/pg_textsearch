@@ -24,6 +24,13 @@ NOTICE:  BM25 index build started for relation expr_bm25
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 1 documents, avg_length=4.00
+CREATE INDEX case_bm25 ON victim.expr_docs
+    USING bm25((CASE WHEN false THEN b ELSE a END))
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation case_bm25
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
 -- Partial index whose predicate references a non-indexed column.
 CREATE TABLE victim.part_docs (id serial, body text, flag boolean);
 INSERT INTO victim.part_docs (body, flag) VALUES
@@ -35,6 +42,12 @@ NOTICE:  BM25 index build started for relation part_bm25
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+CREATE INDEX or_bm25 ON victim.part_docs USING bm25(body)
+    WITH (text_config='english') WHERE flag OR true;
+NOTICE:  BM25 index build started for relation or_bm25
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
 -- Idempotent role setup
 DO $$
 DECLARE
@@ -128,6 +141,10 @@ SET ROLE bm25_exprreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.expr_bm25')) AS expr_denied;
 ERROR:  permission denied for column "b" of relation "expr_docs"
+-- Authorization uses the stored definition, even for a simplified arm.
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.case_bm25')) AS case_denied;
+ERROR:  permission denied for column "b" of relation "expr_docs"
 RESET ROLE;
 GRANT SELECT (b) ON victim.expr_docs TO bm25_exprreader;
 SET ROLE bm25_exprreader;
@@ -147,6 +164,9 @@ RESET ROLE;
 SET ROLE bm25_predreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.part_bm25')) AS pred_denied;
+ERROR:  permission denied for column "flag" of relation "part_docs"
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.or_bm25')) AS or_denied;
 ERROR:  permission denied for column "flag" of relation "part_docs"
 RESET ROLE;
 GRANT SELECT (flag) ON victim.part_docs TO bm25_predreader;
