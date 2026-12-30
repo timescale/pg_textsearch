@@ -1104,3 +1104,148 @@
  -- Source matrix.  The answers above were produced from the on-disk
  -- memtable chain; every other storage state must produce them too.
  SET pg_textsearch.memtable_cache_enabled = off;
+--- a/test/sql/validation.sql
++++ b/test/sql/validation.sql
+@@ -1039,8 +1039,11 @@ $$ LANGUAGE plpgsql;
+ -- Compare the optimized field-aware scorer (Block-Max WAND, pruning) with
+ -- the exhaustive scorer (no pruning) on the SAME clause list.  The
+ -- exhaustive scorer is the correctness authority: pruning may only save
+--- work, never change the answer, so result count, CTID identity, positive
+--- float8 score and (score DESC, CTID ASC) order must all agree.
++-- work, never change the answer, so result count and the float8 score at
++-- every rank must agree.  Equal scores are unordered, so the two scorers
++-- may pick different documents from a group tied at the cutoff: every
++-- returned CTID must be distinct and carry exactly the score the
++-- exhaustive scorer gives it.  Above the cutoff that pins the CTID set.
+ --
+ -- Scores are compared with EXACT float8 equality, not rounded: both
+ -- scorers sum the same float4 per-term contributions scaled by the same
+@@ -1060,21 +1063,47 @@ CREATE OR REPLACE FUNCTION validate_field_bmw_vs_oracle(
+     p_limit integer DEFAULT 100
+ ) RETURNS boolean AS $$
+ DECLARE
+-    v_match boolean;
++    v_full_limit constant integer := 100000;
++    v_full_count bigint;
+     v_oracle_count bigint;
+     v_bmw_count bigint;
++    v_distinct bigint;
++    v_scores_match boolean;
++    v_ctids_match boolean;
+ BEGIN
++    CREATE TEMP TABLE mf_bmw_full ON COMMIT DROP AS
++    SELECT * FROM bm25_test_score_fields(p_index_name, p_clauses,
++                                         v_full_limit);
++    CREATE TEMP TABLE mf_bmw_out ON COMMIT DROP AS
++    SELECT * FROM bm25_test_score_fields_bmw(p_index_name, p_clauses,
++                                             p_limit);
++
++    SELECT count(*) INTO v_full_count FROM mf_bmw_full;
++    IF v_full_count >= v_full_limit THEN
++        RAISE EXCEPTION 'candidates reached the oracle limit %',
++                        v_full_limit;
++    END IF;
++
+     SELECT count(o.rank), count(w.rank), bool_and(
+-        o.doc_ctid IS NOT DISTINCT FROM w.doc_ctid
+-        AND o.score IS NOT DISTINCT FROM w.score
+-    ) INTO v_oracle_count, v_bmw_count, v_match
+-    FROM bm25_test_score_fields(p_index_name, p_clauses, p_limit) o
+-    FULL OUTER JOIN bm25_test_score_fields_bmw(
+-                        p_index_name, p_clauses, p_limit) w USING (rank);
++        o.score IS NOT DISTINCT FROM w.score
++    ) INTO v_oracle_count, v_bmw_count, v_scores_match
++    FROM (SELECT * FROM mf_bmw_full WHERE rank <= p_limit) o
++    FULL OUTER JOIN mf_bmw_out w USING (rank);
++
++    SELECT count(DISTINCT w.doc_ctid),
++           bool_and(f.score IS NOT DISTINCT FROM w.score)
++    INTO v_distinct, v_ctids_match
++    FROM mf_bmw_out w
++    LEFT JOIN mf_bmw_full f USING (doc_ctid);
++
++    DROP TABLE mf_bmw_full;
++    DROP TABLE mf_bmw_out;
+ 
+     RETURN v_oracle_count > 0
+        AND v_oracle_count = v_bmw_count
+-       AND COALESCE(v_match, false);
++       AND v_distinct = v_bmw_count
++       AND COALESCE(v_scores_match, false)
++       AND COALESCE(v_ctids_match, false);
+ END;
+ $$ LANGUAGE plpgsql;
+ 
+@@ -1090,10 +1119,12 @@ $$ LANGUAGE plpgsql;
+ --   * a heap row that satisfies every filter but carries no ranked
+ --     contribution enters the reference with score 0.0.
+ --
+--- The reference is then ordered (score DESC, CTID ASC) and truncated to
+--- p_limit, which is exactly the contract the C path must meet.  Scores
+--- are compared with EXACT float8 equality because the optimized scorer
+--- already agrees bit-for-bit with the oracle on unfiltered queries.
++-- The C path must return min(p_limit, reference size) rows whose scores
++-- equal the reference's top p_limit rank by rank.  Equal scores are
++-- unordered, so each returned CTID need only be distinct and carry its
++-- reference score.  Scores are compared with EXACT float8 equality
++-- because the optimized scorer already agrees bit-for-bit with the
++-- oracle on unfiltered queries.
+ --
+ -- p_columns / p_configs are ordered by index key ordinal, like
+ -- multi_field_bm25_reference().  p_filters uses the internal scaffold
+@@ -1125,7 +1156,9 @@ DECLARE
+     v_oracle_count bigint;
+     v_reference_count bigint;
+     v_bmw_count bigint;
+-    v_match boolean;
++    v_distinct bigint;
++    v_scores_match boolean;
++    v_ctids_match boolean;
+ BEGIN
+     SELECT count(*) INTO v_oracle_count
+     FROM bm25_test_score_fields(p_index_name, p_clauses, v_oracle_limit);
+@@ -1165,25 +1198,33 @@ BEGIN
+             LEFT JOIN bm25_test_score_fields(%L, %L, %s) o
+                    ON o.doc_ctid = t.ctid
+             WHERE true%s
+-            ORDER BY 2 DESC, 1
+-            LIMIT %s
+         ) s
+     $sql$, p_table_name, p_index_name, p_clauses, v_oracle_limit,
+-          v_predicates, p_limit);
++          v_predicates);
++
++    CREATE TEMP TABLE mf_filter_out ON COMMIT DROP AS
++    SELECT * FROM bm25_test_score_fields_bmw(
++                      p_index_name, p_clauses, p_limit, p_filters);
+ 
+     SELECT count(r.rank), count(w.rank), bool_and(
+-        r.doc_ctid IS NOT DISTINCT FROM w.doc_ctid
+-        AND r.score IS NOT DISTINCT FROM w.score
+-    ) INTO v_reference_count, v_bmw_count, v_match
+-    FROM mf_filter_ref r
+-    FULL OUTER JOIN bm25_test_score_fields_bmw(
+-                        p_index_name, p_clauses, p_limit, p_filters) w
+-         USING (rank);
++        r.score IS NOT DISTINCT FROM w.score
++    ) INTO v_reference_count, v_bmw_count, v_scores_match
++    FROM (SELECT * FROM mf_filter_ref WHERE rank <= p_limit) r
++    FULL OUTER JOIN mf_filter_out w USING (rank);
++
++    SELECT count(DISTINCT w.doc_ctid),
++           bool_and(r.score IS NOT DISTINCT FROM w.score)
++    INTO v_distinct, v_ctids_match
++    FROM mf_filter_out w
++    LEFT JOIN mf_filter_ref r USING (doc_ctid);
+ 
+     DROP TABLE IF EXISTS mf_filter_ref;
++    DROP TABLE IF EXISTS mf_filter_out;
+ 
+     RETURN v_reference_count > 0
+        AND v_reference_count = v_bmw_count
+-       AND COALESCE(v_match, false);
++       AND v_distinct = v_bmw_count
++       AND COALESCE(v_scores_match, false)
++       AND COALESCE(v_ctids_match, false);
+ END;
+ $$ LANGUAGE plpgsql;
