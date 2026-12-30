@@ -562,10 +562,6 @@ zero_tail_memtable_document(ItemPointer ctid, void *arg)
 				tail->memtable_recheck,
 				tail->memtable_capacity * sizeof(bool));
 	}
-	/* -1 (no length recorded) also defers to the heap. */
-	tail->memtable_recheck[tail->memtable_count] =
-			tail->filter->recheck_empty_field &&
-			tp_source_get_doc_length(walk->source, 0, ctid) <= 0;
 	tail->memtable_ctids[tail->memtable_count++] = *ctid;
 	return true;
 }
@@ -683,6 +679,18 @@ zero_tail_finish(
 				memtable_src, zero_tail_memtable_document, &walk);
 		MemoryContextSwitchTo(old);
 		tail->filter->reset(tail->filter->state);
+
+		/*
+		 * Look lengths up only after the walk: the cache source walks its
+		 * length table under a partition lock that a lookup would retake.
+		 * -1 (no length recorded) also defers to the heap.
+		 */
+		for (int i = 0; i < tail->memtable_count; i++)
+			tail->memtable_recheck[i] = tail->filter->recheck_empty_field &&
+										tp_source_get_doc_length(
+												memtable_src,
+												0,
+												&tail->memtable_ctids[i]) <= 0;
 		tp_source_close(memtable_src);
 	}
 	return tail;

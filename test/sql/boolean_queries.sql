@@ -846,6 +846,31 @@ FROM (SELECT title FROM boolean_recheck_docs
       ORDER BY boolean_recheck_counted(title) <@>
           to_bm25query('word5', 'boolean_recheck_multi_idx'), id
       LIMIT 200) q;
+-- A negation on the second key keeps its empty rows too.  The unordered
+-- scan evaluates it in the index; ranking by the first key filters on the
+-- heap.  Updated rows land in the memtable; the originals stay in their
+-- segment.
+UPDATE boolean_recheck_docs
+SET body = CASE id % 10 WHEN 3 THEN NULL WHEN 4 THEN '' ELSE 'the' END
+WHERE id % 10 IN (3, 4, 5);
+CREATE TEMP TABLE boolean_recheck_body AS
+SELECT (SELECT array_agg(id ORDER BY id) FROM boolean_recheck_docs
+        WHERE body @@ '!foo'::tsquery) AS unordered,
+       (SELECT array_agg(id ORDER BY id) FROM (
+            SELECT id FROM boolean_recheck_docs
+            WHERE body @@ '!foo'::tsquery
+            ORDER BY boolean_recheck_counted(title) <@>
+                to_bm25query('word5', 'boolean_recheck_multi_idx'), id
+            LIMIT 200) q) AS ranked;
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT unordered = oracle AS unordered_matches,
+       ranked = oracle AS ranked_matches,
+       cardinality(oracle) AS matches
+FROM boolean_recheck_body,
+     (SELECT array_agg(id ORDER BY id) AS oracle FROM boolean_recheck_docs
+      WHERE body @@ '!foo'::tsquery) o;
+RESET enable_indexscan;
 RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE boolean_recheck_docs;
