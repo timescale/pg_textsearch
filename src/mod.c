@@ -3653,15 +3653,25 @@ tp_vacuum_skip_locked_relation_indexes(Oid relation_oid, bool include_children)
 		Relation child;
 		List	*child_indexes;
 
+		if (!tp_vacuum_can_maintain_relation(child_oid))
+			continue;
 		if (child_oid != relation_oid &&
 			!ConditionalLockRelationOid(child_oid, AccessShareLock))
 			continue;
 		if (!tp_vacuum_can_maintain_relation(child_oid))
+		{
+			if (child_oid != relation_oid)
+				UnlockRelationOid(child_oid, AccessShareLock);
 			continue;
+		}
 
 		child = try_relation_open(child_oid, NoLock);
 		if (child == NULL)
+		{
+			if (child_oid != relation_oid)
+				UnlockRelationOid(child_oid, AccessShareLock);
 			continue;
+		}
 		child_indexes = list_copy(RelationGetIndexList(child));
 		relation_close(child, NoLock);
 		indexoids = list_concat_unique_oid(indexoids, child_indexes);
@@ -3678,8 +3688,7 @@ tp_vacuum_relation_indexes_locked(Oid relation_oid, bool include_children)
 	ListCell *lc;
 
 	if (include_children)
-		relation_oids =
-				find_all_inheritors(relation_oid, AccessExclusiveLock, NULL);
+		relation_oids = find_all_inheritors(relation_oid, NoLock, NULL);
 	else
 		relation_oids = list_make1_oid(relation_oid);
 
@@ -3691,10 +3700,23 @@ tp_vacuum_relation_indexes_locked(Oid relation_oid, bool include_children)
 
 		if (!tp_vacuum_can_maintain_relation(child_oid))
 			continue;
+		if (child_oid != relation_oid)
+		{
+			LockRelationOid(child_oid, AccessExclusiveLock);
+			if (!tp_vacuum_can_maintain_relation(child_oid))
+			{
+				UnlockRelationOid(child_oid, AccessExclusiveLock);
+				continue;
+			}
+		}
 
 		child = try_relation_open(child_oid, NoLock);
 		if (child == NULL)
+		{
+			if (child_oid != relation_oid)
+				UnlockRelationOid(child_oid, AccessExclusiveLock);
 			continue;
+		}
 		child_indexes = list_copy(RelationGetIndexList(child));
 		relation_close(child, NoLock);
 		indexoids = list_concat_unique_oid(indexoids, child_indexes);
