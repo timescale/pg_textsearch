@@ -58,6 +58,11 @@ extern bool tp_compress_segments;
 static inline void
 tp_segment_read_check_interrupts(void)
 {
+	if (tp_injected_segment_read_cancel_requested())
+	{
+		InterruptPending   = true;
+		QueryCancelPending = true;
+	}
 	CHECK_FOR_INTERRUPTS();
 }
 
@@ -1809,7 +1814,7 @@ tp_segment_read(
 	uint64 bytes_read = 0;
 
 	if (len > TP_SEGMENT_INTERRUPT_BYTES)
-		TP_INJECTION_POINT(TP_INJECTION_SEGMENT_READ);
+		TP_INJECTION_POINT_LOAD(TP_INJECTION_SEGMENT_READ_COMPLETE);
 
 	/*
 	 * BufFile fast path: flat byte stream, no page boundaries.
@@ -1838,6 +1843,9 @@ tp_segment_read(
 				bytes_read += to_read;
 				tp_segment_read_check_interrupts();
 			}
+			TP_INJECTION_POINT(TP_INJECTION_SEGMENT_READ);
+			tp_segment_read_check_interrupts();
+			TP_INJECTION_POINT_CACHED(TP_INJECTION_SEGMENT_READ_COMPLETE);
 		}
 		return;
 	}
@@ -1923,6 +1931,12 @@ tp_segment_read(
 			bytes_read / TP_SEGMENT_INTERRUPT_BYTES !=
 					(bytes_read - to_read) / TP_SEGMENT_INTERRUPT_BYTES)
 			tp_segment_read_check_interrupts();
+	}
+	if (len > TP_SEGMENT_INTERRUPT_BYTES)
+	{
+		TP_INJECTION_POINT(TP_INJECTION_SEGMENT_READ);
+		tp_segment_read_check_interrupts();
+		TP_INJECTION_POINT_CACHED(TP_INJECTION_SEGMENT_READ_COMPLETE);
 	}
 }
 
