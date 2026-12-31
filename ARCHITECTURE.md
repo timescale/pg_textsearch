@@ -72,9 +72,10 @@ per physical index and executor, including larger-batch retries and cursor
 fetches. Corpus totals and term frequencies therefore stay consistent within
 that execution; a later statement captures fresh statistics. These are physical
 index statistics, not MVCC-filtered corpus statistics.
-Snapshots also identify the physical relation file, so a same-backend
-`REINDEX` or `TRUNCATE` captures a new generation rather than reusing old
-block numbers.
+Snapshots identify both the physical relation file and an in-memory completed
+build generation. A same-backend `REINDEX` or in-place `TRUNCATE` therefore
+captures a new generation rather than reusing old block numbers, even when
+PostgreSQL retains the relation file locator.
 
 ## Parallel Index Build
 

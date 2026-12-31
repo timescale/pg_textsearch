@@ -96,4 +96,41 @@ SELECT * FROM t_ocd; -- expect error
 ERROR:  relation "t_ocd" does not exist
 LINE 1: SELECT * FROM t_ocd;
                       ^
+-- A cursor's standalone scorer must refresh after an in-place index rebuild.
+\pset format unaligned
+BEGIN;
+CREATE TEMP TABLE t_truncate (body text);
+INSERT INTO t_truncate VALUES ('alpha');
+CREATE INDEX t_truncate_idx ON t_truncate USING bm25(body)
+    WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation t_truncate_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=1.00
+DECLARE t_truncate_scores CURSOR FOR
+SELECT n,
+       round(bm25_text_bm25query_score(
+                 'alpha', to_bm25query('alpha', 't_truncate_idx'))::numeric,
+             4) AS score
+FROM generate_series(1, 2) n;
+FETCH 1 FROM t_truncate_scores;
+n|score
+1|-0.2877
+(1 row)
+TRUNCATE t_truncate;
+NOTICE:  BM25 index build started for relation t_truncate_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+INSERT INTO t_truncate
+SELECT CASE WHEN n = 1 THEN 'alpha' ELSE 'beta' END
+FROM generate_series(1, 10) n;
+FETCH 1 FROM t_truncate_scores;
+n|score
+2|-1.9924
+(1 row)
+CLOSE t_truncate_scores;
+COMMIT;
+DROP TABLE t_truncate;
+\pset format aligned
 DROP EXTENSION pg_textsearch CASCADE;

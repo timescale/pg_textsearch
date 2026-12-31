@@ -393,6 +393,7 @@ create_or_attach_index_state(
 	pg_atomic_init_u32(&shared_state->memtable_write_exclusive_waiters, 0);
 	ConditionVariableInit(&shared_state->memtable_write_exclusive_waiters_cv);
 	pg_atomic_init_u64(&shared_state->spill_generation, 0);
+	pg_atomic_init_u64(&shared_state->rebuild_generation, 0);
 	memtable_dp				  = allocate_memtable(dsa);
 	shared_state->memtable_dp = memtable_dp;
 
@@ -488,6 +489,7 @@ tp_finalize_build_mode(TpLocalIndexState *local_state)
 	LWLockAcquire(&memtable->lock, LW_EXCLUSIVE);
 	tp_cache_clear(local_state->dsa, memtable);
 	pg_atomic_add_fetch_u64(&local_state->shared->spill_generation, 1);
+	pg_atomic_add_fetch_u64(&local_state->shared->rebuild_generation, 1);
 	pg_atomic_write_u32(
 			&local_state->shared->chain_page_count_needs_reseed, 1);
 	pg_atomic_write_u32(&local_state->shared->chain_page_count, 0);
