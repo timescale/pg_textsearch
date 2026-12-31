@@ -58,6 +58,7 @@
 	"pg-textsearch-tombstone-after-unlink"
 #define TP_INJECTION_ALIVE_BITSET_AFTER_PAGE \
 	"pg-textsearch-alive-bitset-after-page"
+#define TP_INJECTION_SEGMENT_READ "pg-textsearch-segment-read"
 
 /* Allocations while applying chain records to the memtable cache. */
 #define TP_INJECTION_CACHE_ALLOC_TERM	 "pg-textsearch-cache-alloc-term"

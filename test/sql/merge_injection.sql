@@ -151,6 +151,43 @@ SELECT injection_points_detach(
            'pg-textsearch-segment-count-limit');
 RESET pg_textsearch.segments_per_level;
 DROP TABLE merge_nested_full CASCADE;
+
+-- Cancel after a bounded chunk of a large source array has been read.
+SET pg_textsearch.memtable_pages_threshold = 0;
+SET pg_textsearch.bulk_load_threshold = 0;
+CREATE TABLE merge_cancel (id integer PRIMARY KEY, content text);
+CREATE INDEX merge_cancel_idx ON merge_cancel USING bm25(content)
+  WITH (text_config='simple', compaction='manual');
+
+INSERT INTO merge_cancel
+SELECT n, 'cancel merge document'
+FROM generate_series(1, 20000) n;
+SELECT bm25_spill_index('merge_cancel_idx') > 0 AS first_source;
+INSERT INTO merge_cancel
+SELECT n, 'cancel merge document'
+FROM generate_series(20001, 40000) n;
+SELECT bm25_spill_index('merge_cancel_idx') > 0 AS second_source;
+
+SELECT pg_textsearch_test_attach_cancel('pg-textsearch-segment-read');
+DO $$
+BEGIN
+    BEGIN
+        PERFORM bm25_force_merge('merge_cancel_idx');
+        RAISE EXCEPTION 'expected merge cancellation';
+    EXCEPTION
+        WHEN query_canceled THEN
+            NULL;
+    END;
+END
+$$;
+SELECT injection_points_detach('pg-textsearch-segment-read');
+SELECT bm25_level_counts('merge_cancel_idx') =
+           ARRAY[2, 0, 0, 0, 0, 0, 0, 0]
+       AS canceled_merge_preserved_sources;
+
+DROP TABLE merge_cancel CASCADE;
+RESET pg_textsearch.bulk_load_threshold;
+RESET pg_textsearch.memtable_pages_threshold;
 DROP EXTENSION pg_textsearch_test;
 DROP EXTENSION injection_points;
 DROP EXTENSION pg_textsearch CASCADE;
