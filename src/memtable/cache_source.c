@@ -190,12 +190,27 @@ cache_foreach_document(
 	TpMemtableCacheSource *cs = (TpMemtableCacheSource *)source;
 	dshash_seq_status	   seq;
 	TpDocLengthEntry	  *entry;
+	volatile bool		   walk_completed = false;
 
 	dshash_seq_init(&seq, cs->doclength_table, false);
-	while ((entry = (TpDocLengthEntry *)dshash_seq_next(&seq)) != NULL)
-		if (entry->key.field_id == 0 && !callback(&entry->key.ctid, arg))
-			break;
-	dshash_seq_term(&seq);
+	PG_TRY();
+	{
+		while ((entry = (TpDocLengthEntry *)dshash_seq_next(&seq)) != NULL)
+		{
+			TP_INJECTION_POINT(TP_INJECTION_CACHE_FOREACH_DOCUMENT);
+			if (entry->key.field_id == 0 && !callback(&entry->key.ctid, arg))
+				break;
+		}
+		walk_completed = true;
+	}
+	PG_FINALLY();
+	{
+		/* The scan holds a partition lock that cache_close must not see. */
+		if (!walk_completed)
+			tp_error_cleanup_rehold_interrupts();
+		dshash_seq_term(&seq);
+	}
+	PG_END_TRY();
 }
 
 static void

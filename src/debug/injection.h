@@ -55,7 +55,9 @@
 #define TP_INJECTION_STANDALONE_SCORE_SOURCE \
 	"pg-textsearch-standalone-score-source"
 #define TP_INJECTION_CACHE_SOURCE_OPEN "pg-textsearch-cache-source-open"
-#define TP_INJECTION_REGISTRY_WALK	   "pg-textsearch-registry-walk"
+#define TP_INJECTION_CACHE_FOREACH_DOCUMENT \
+	"pg-textsearch-cache-foreach-document"
+#define TP_INJECTION_REGISTRY_WALK "pg-textsearch-registry-walk"
 #define TP_INJECTION_INDEX_LOCK_EXCLUSIVE_WAITER \
 	"pg-textsearch-index-lock-exclusive-waiter"
 #define TP_INJECTION_TOMBSTONE_AFTER_UNLINK \
