@@ -338,6 +338,9 @@ DECLARE
     scan_bytes bigint;
     actual integer[];
     expected integer[];
+    current_id integer;
+    current_score float8;
+    previous_score float8;
 BEGIN
     IF with_offset THEN
         OPEN c FOR
@@ -372,15 +375,29 @@ BEGIN
         RETURN actual = ARRAY[]::integer[];
     END IF;
 
-    SELECT ARRAY(
-        SELECT id FROM limit_test
-        ORDER BY content <@> to_bm25query('database', 'limit_test_idx')
+    FOR current_id, current_score IN
+        SELECT id,
+               content <@> to_bm25query(
+                   'database', 'limit_test_idx') AS score
+        FROM limit_test
+        ORDER BY score
         LIMIT 100000000
-    ) INTO actual;
-    SELECT ARRAY(
+    LOOP
+        IF previous_score IS NOT NULL AND current_score < previous_score THEN
+            RETURN false;
+        END IF;
+        actual := array_append(actual, current_id);
+        previous_score := current_score;
+    END LOOP;
+
+    SELECT array_agg(id ORDER BY id) INTO actual
+    FROM unnest(actual) ids(id);
+    SELECT array_agg(id ORDER BY id) INTO expected
+    FROM (
         SELECT id FROM limit_test
-        ORDER BY content <@> to_bm25query('database', 'limit_test_idx')
-    ) INTO expected;
+        ORDER BY content <@> to_bm25query(
+            'database', 'limit_test_idx')
+    ) ranked;
     RETURN actual = expected;
 END;
 $$;
