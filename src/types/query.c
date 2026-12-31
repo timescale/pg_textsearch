@@ -2143,6 +2143,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	char				  **query_terms		   = NULL;
 	int32				   *query_frequencies  = NULL;
 	float4				   *query_tfs		   = NULL;
+	float4				   *query_idfs		   = NULL;
 	uint32				   *memtable_doc_freqs = NULL;
 	bool				   *needs_doc_freq	   = NULL;
 	TpLocalIndexState	   *index_state;
@@ -2433,6 +2434,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				&doc_term_count);
 
 		query_tfs		   = palloc0(sizeof(*query_tfs) * query_term_count);
+		query_idfs		   = palloc(sizeof(*query_idfs) * query_term_count);
 		memtable_doc_freqs = palloc0(
 				sizeof(*memtable_doc_freqs) * query_term_count);
 		needs_doc_freq = palloc0(sizeof(*needs_doc_freq) * query_term_count);
@@ -2445,11 +2447,10 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					doc_frequencies,
 					doc_term_count,
 					query_terms[q_i]);
+			query_idfs[q_i] = lookup_cached_idf(
+					cache, query_terms[q_i], &cached_doc_freq);
 			needs_doc_freq[q_i] = query_tfs[q_i] != 0.0f &&
-								  lookup_cached_idf(
-										  cache,
-										  query_terms[q_i],
-										  &cached_doc_freq) < 0.0f;
+								  query_idfs[q_i] < 0.0f;
 			if ((q_i & 0x3ff) == 0)
 				CHECK_FOR_INTERRUPTS();
 		}
@@ -2508,11 +2509,15 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					query_terms[q_i]);
 			unified_doc_freq = memtable_doc_freqs[q_i] + segment_doc_freq;
 			if (unified_doc_freq != 0)
+			{
+				query_idfs[q_i] =
+						tp_calculate_idf(unified_doc_freq, total_docs);
 				cache_term_idf(
 						cache,
 						query_terms[q_i],
 						unified_doc_freq,
-						tp_calculate_idf(unified_doc_freq, total_docs));
+						query_idfs[q_i]);
+			}
 			if ((q_i & 0x3f) == 0)
 				CHECK_FOR_INTERRUPTS();
 		}
@@ -2528,8 +2533,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		/* Calculate BM25 score for each query term */
 		for (q_i = 0; q_i < query_term_count; q_i++)
 		{
-			char  *query_lexeme = query_terms[q_i];
-			int	   query_freq	= query_frequencies[q_i];
+			int	   query_freq = query_frequencies[q_i];
 			float4 idf;
 			float4 tf; /* term frequency in document */
 			float4 term_score;
@@ -2544,13 +2548,9 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			 * segment opens which was causing catastrophic performance
 			 * (opening all segments for each term for each row).
 			 */
-			{
-				uint32 cached_doc_freq = 0;
-				idf = lookup_cached_idf(cache, query_lexeme, &cached_doc_freq);
-
-				if (idf < 0.0f)
-					continue;
-			}
+			idf = query_idfs[q_i];
+			if (idf < 0.0f)
+				continue;
 
 			/*
 			 * A typed clause rounds each term in float4 like the index
