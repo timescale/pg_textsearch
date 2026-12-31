@@ -236,3 +236,11 @@ reloption was changed without REINDEX may still match the remapped OID;
 PostgreSQL major versions may change stemming behavior; and OID wraparound
 could make a stale custom OID appear valid again. A legacy built-in index
 whose `text_config` was changed or reset now fails until it is rebuilt.
+
+### v1.8.0 (in development)
+
+Earlier releases could score `<@>` on a column from an outer query, as in a
+correlated or LATERAL subquery, with an index on a table in the subquery.
+A view created before this release keeps that index after the upgrade, and
+`pg_get_viewdef()` shows it. Recreate such views with the index named in
+`to_bm25query()`.

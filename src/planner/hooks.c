@@ -665,12 +665,17 @@ find_bm25_index_for_column(Oid relid, AttrNumber attnum, Oid bm25_am_oid)
 
 /*
  * Extract relation OID and attribute number from a Var node.
+ * A Var from an outer query level indexes that level's range table, not
+ * query's, so it can't be resolved here.
  */
 static bool
 get_var_relation_and_attnum(
 		Var *var, Query *query, Oid *relid, AttrNumber *attnum)
 {
 	RangeTblEntry *rte;
+
+	if (var->varlevelsup != 0)
+		return false;
 
 	if (var->varno < 1 || var->varno > list_length(query->rtable))
 		return false;
