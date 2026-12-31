@@ -318,17 +318,19 @@ pg_textsearch_test_segment_data_page(PG_FUNCTION_ARGS)
 Datum
 pg_textsearch_test_retired_header(PG_FUNCTION_ARGS)
 {
-	bytea				 *result = palloc0(VARHDRSZ +
-											sizeof(TpMemtablePageHeader));
-	TpMemtablePageHeader *hdr	 = (TpMemtablePageHeader *)VARDATA(result);
+	bytea *result = palloc(VARHDRSZ + sizeof(TpMemtablePageHeader));
+	TpMemtablePageHeader hdr;
 
+	/* VARDATA is not aligned for the header; build it separately. */
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.magic	   = TP_MEMTABLE_PAGE_MAGIC;
+	hdr.version	   = TP_MEMTABLE_PAGE_VERSION;
+	hdr.flags	   = TP_MEMTABLE_PAGE_FLAG_DEAD;
+	hdr.next_block = InvalidBlockNumber;
+	hdr.dead_fxid =
+			FullTransactionIdFromEpochAndXid(0, FirstNormalTransactionId);
 	SET_VARSIZE(result, VARHDRSZ + sizeof(TpMemtablePageHeader));
-	hdr->magic		= TP_MEMTABLE_PAGE_MAGIC;
-	hdr->version	= TP_MEMTABLE_PAGE_VERSION;
-	hdr->flags		= TP_MEMTABLE_PAGE_FLAG_DEAD;
-	hdr->next_block = InvalidBlockNumber;
-	hdr->dead_fxid	= FullTransactionIdFromEpochAndXid(
-			 0, FirstNormalTransactionId);
+	memcpy(VARDATA(result), &hdr, sizeof(hdr));
 	PG_RETURN_BYTEA_P(result);
 }
 
