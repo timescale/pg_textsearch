@@ -920,7 +920,11 @@ tp_spill_memtable(PG_FUNCTION_ARGS)
 				 errmsg("could not get index state for \"%s\"", index_name)));
 	}
 
-	/* Keep spill publication outside compaction's prepare/publish window. */
+	/*
+	 * Use the same maintenance-before-LWLock order as compaction and VACUUM.
+	 * This also keeps an explicit spill out of an in-progress serial build.
+	 */
+	tp_compaction_lock(index_rel);
 	tp_compaction_publication_lock(index_rel, ShareLock);
 	tp_acquire_memtable_write_lock(index_state, LW_EXCLUSIVE);
 	PG_TRY();
@@ -944,6 +948,7 @@ tp_spill_memtable(PG_FUNCTION_ARGS)
 			tp_release_index_lock(index_state);
 		tp_release_memtable_write_lock(index_state);
 		tp_compaction_publication_unlock(index_rel, ShareLock);
+		tp_compaction_unlock(index_rel);
 	}
 	PG_END_TRY();
 
@@ -1858,6 +1863,14 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 
 		index_state = build_state;
 
+		/*
+		 * CREATE INDEX CONCURRENTLY exposes its catalog row before this
+		 * serial build finishes.  Serialize all storage maintenance for the
+		 * duration of the build, using the same maintenance-before-LWLock
+		 * order as runtime compaction and VACUUM.
+		 */
+		tp_compaction_lock(index);
+
 		/* Budget: maintenance_work_mem (in KB) -> bytes */
 		budget = (Size)maintenance_work_mem * 1024L;
 		/*
@@ -1945,6 +1958,8 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		/* Cleanup */
 		tp_build_context_destroy(build_ctx);
 		MemoryContextDelete(bs.per_doc_ctx);
+
+		tp_compaction_unlock(index);
 	}
 
 	return result;
