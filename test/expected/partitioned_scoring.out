@@ -795,4 +795,40 @@ FROM tenant_docs WHERE tenant = 2 AND id = 1;
 (1 row)
 
 DROP TABLE tenant_docs;
+-- A plain aggregate over a partitioned parent is one group, so a score in
+-- its arguments, its ORDER BY or HAVING adds no ungrouped column.  Empty
+-- input still returns the aggregate's single row.
+CREATE TABLE agg_parent (id int, body text) PARTITION BY RANGE (id);
+CREATE TABLE agg_p1 PARTITION OF agg_parent FOR VALUES FROM (0) TO (100);
+CREATE TABLE agg_p2 PARTITION OF agg_parent FOR VALUES FROM (100) TO (200);
+INSERT INTO agg_parent VALUES (1, 'hello world'), (150, 'hello there');
+CREATE INDEX agg_p1_idx ON agg_p1 USING bm25 (body)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation agg_p1_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+SELECT string_agg(id::text, ','
+                  ORDER BY body <@> to_bm25query('hello', 'agg_p1_idx'))
+FROM agg_parent WHERE id < 0;
+ string_agg 
+------------
+ 
+(1 row)
+
+SELECT count(*) FROM agg_parent WHERE id < 0
+HAVING min(body <@> to_bm25query('hello', 'agg_p1_idx')) IS NULL;
+ count 
+-------
+     0
+(1 row)
+
+SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
+FROM agg_parent WHERE id < 100;
+  round  
+---------
+ -0.2877
+(1 row)
+
+DROP TABLE agg_parent;
 DROP EXTENSION pg_textsearch CASCADE;

@@ -3182,7 +3182,9 @@ score_field_ungrouped(RelScoreContext *context, Node *op, AttrNumber attno)
 	Query	 *parse = context->root->parse;
 	ListCell *lc;
 
-	if (parse->groupClause == NIL && parse->groupingSets == NIL)
+	/* A plain aggregate is one group: no input column survives it. */
+	if (parse->groupClause == NIL && parse->groupingSets == NIL &&
+		!parse->hasAggs && parse->havingQual == NULL)
 		return false;
 	foreach (lc, parse->groupClause)
 	{
