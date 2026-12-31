@@ -809,19 +809,13 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	if (!query_vector && so->query_text)
 	{
 		/*
-		 * We have a text query - convert it to a vector using the index.
+		 * We have a text query - tokenize it with the scanned index's own
+		 * configuration; its name need not resolve back to this index.
 		 */
-		char *index_name = tp_get_qualified_index_name(scan->indexRelation);
-
-		text *index_name_text  = cstring_to_text(index_name);
-		text *query_text_datum = cstring_to_text(so->query_text);
-
-		Datum query_vec_datum = DirectFunctionCall2(
-				to_tpvector,
-				PointerGetDatum(query_text_datum),
-				PointerGetDatum(index_name_text));
-
-		query_vector = (TpVector *)DatumGetPointer(query_vec_datum);
+		query_vector = tp_index_text_to_vector(
+				scan->indexRelation,
+				tp_get_qualified_index_name(scan->indexRelation),
+				cstring_to_text(so->query_text));
 
 		/* Free existing query vector if present */
 		if (so->query_vector)
