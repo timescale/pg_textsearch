@@ -36,6 +36,11 @@
  * Scores are float8 because a weighted multi-field query sums float4
  * per-term contributions scaled by float8 clause weights.  Unweighted
  * single-field scoring stores float4-valued scores here unchanged.
+ *
+ * Equal scores are unordered: a full heap admits only a strictly higher
+ * score, so which of several tied documents takes the last slots depends
+ * on scan order.  Extraction sorts the selected entries by
+ * (score DESC, CTID ASC).
  */
 typedef struct TpTopKHeap
 {
@@ -70,45 +75,34 @@ tp_topk_threshold(TpTopKHeap *heap)
 }
 
 /*
- * Check if a score is definitely dominated (cannot enter top-k).
- * Quick check to avoid heap operations for non-competitive docs.
- * Returns false for equal scores since they may qualify via CTID tie-breaking.
+ * Check if a score cannot enter the top-k: the heap is full and the
+ * score does not beat its minimum.  Ties never evict.
  */
 static inline bool
 tp_topk_dominated(TpTopKHeap *heap, float8 score)
 {
-	return heap->size >= heap->capacity && score < heap->scores[0];
+	return heap->size >= heap->capacity && score <= heap->scores[0];
 }
 
 /*
- * Add a result whose heap-tuple CTID is already known.
- *
- * Memtable postings carry their CTID directly, and the weighted
- * multi-field scorer resolves each segment document's CTID while the
- * segment reader is still open.  Entries added this way compare by
- * (score DESC, CTID ASC) against every other resolved entry, which is
- * the only tie-break that is valid across sources.
+ * Add a result whose heap-tuple CTID is already known (memtable
+ * postings, or segment documents a caller resolved itself).
  */
 extern void
 tp_topk_add_resolved(TpTopKHeap *heap, ItemPointerData ctid, float8 score);
 
 /*
- * Add a segment result whose CTID resolution is deferred until
- * extraction (see tp_topk_resolve_ctids).
- *
- * Only the unweighted single-field entry points use this: it saves a
- * CTID lookup per scored document, at the cost of comparing equal
- * scores by segment-local doc ID, which is not ordered across segments.
- * Paths that must be exact on ties resolve first and use
- * tp_topk_add_resolved() instead.
+ * Add a segment result whose CTID is resolved later, once its segment is
+ * done scoring, so scoring never reads the CTID map.
  */
 extern void tp_topk_add_segment(
 		TpTopKHeap *heap, BlockNumber seg_block, uint32 doc_id, float8 score);
 
 /*
  * Resolve CTIDs for segment results in the heap.
- * Must be called before tp_topk_extract when entries were added with
- * tp_topk_add_segment().  Opens segments as needed to look up CTIDs.
+ * Must be called before reading heap CTIDs or calling tp_topk_extract
+ * when entries were added with tp_topk_add_segment().  Opens segments as
+ * needed to look up CTIDs.
  */
 extern void tp_topk_resolve_ctids(TpTopKHeap *heap, Relation index);
 
@@ -147,7 +141,11 @@ typedef struct TpBMWFilter
 	const bool		  *required;
 	int				   term_count;
 	bool			   include_zero_scores;
-	void			  *state;
+	/* segment_next may return a document again (unordered prefixes). */
+	bool candidates_may_repeat;
+	/* Zero-score documents with an empty key 0 need a heap recheck. */
+	bool  recheck_empty_field;
+	void *state;
 	bool (*memtable_matches)(
 			void *state, TpDataSource *source, ItemPointer ctid);
 	bool (*segment_matches)(
@@ -163,16 +161,30 @@ typedef struct TpBMWFilter
 } TpBMWFilter;
 
 /*
+ * Cursor over a filter's documents that score 0.0 (see bmw.c).  Created
+ * after a scoring pass whose positive results did not fill the batch.
+ */
+typedef struct TpZeroTail TpZeroTail;
+
+extern int tp_zero_tail_next(
+		TpZeroTail *tail, ItemPointerData *ctids, bool *recheck, int max);
+extern void tp_zero_tail_close(TpZeroTail *tail);
+
+/*
  * Score documents using single-term Block-Max WAND.
  *
  * For single-term queries, uses block-level upper bounds to skip
  * blocks that cannot contribute to top-k results.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership and is responsible for closing it after BMW
- * returns.  Threading the source in (instead of re-creating it
- * here) avoids a second full chain walk on every query.
+ * `memtable_src` is the already-built source over the memtable (may be
+ * NULL when it is empty).  BMW takes ownership and closes it after the
+ * memtable phase, so segment scoring holds no LWLock.  Threading the
+ * source in (instead of re-creating it here) avoids a second full chain
+ * walk on every query.
+ *
+ * When `filter` admits zero-score documents and the positive results do
+ * not fill the batch, `*zero_tail` receives a cursor over the rest;
+ * otherwise it is set to NULL.
  *
  * Returns number of results (up to max_results).
  */
@@ -190,7 +202,8 @@ extern int tp_score_single_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter);
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail);
 
 /*
  * Score documents using multi-term Block-Max WAND.
@@ -198,9 +211,7 @@ extern int tp_score_single_term_bmw(
  * For multi-term queries, uses the WAND algorithm with block-level
  * upper bounds to find top-k documents efficiently.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership.
+ * `memtable_src` and `zero_tail` are as for tp_score_single_term_bmw().
  *
  * Returns number of results (up to max_results).
  */
@@ -220,7 +231,8 @@ extern int tp_score_multi_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter);
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail);
 
 /*
  * Compute block maximum BM25 score from skip entry metadata.
@@ -288,14 +300,11 @@ typedef struct TpSearchQuery
  * intersection is enumerated and every accepted document that carried
  * no ranked contribution is added with score 0.0.
  *
- * Ties are exact: each segment document's CTID is resolved while its
- * reader is open, before the document enters the top-K heap, and a
- * document whose upper bound merely equals the current threshold is
- * still scored, because an equal score can win the CTID tie-break.
+ * Ties at the cutoff are unordered, as in every top-K scorer: a full
+ * heap admits only a strictly higher score.
  *
- * The caller holds the per-index lock at LW_SHARED.  The scorer takes
- * one scoring snapshot and opens its memtable source without a term
- * filter, since every ranked and filter term is read, and closes it
+ * The scorer takes one scoring snapshot and opens its memtable source without
+ * a term filter, since every ranked and filter term is read, and closes it
  * before returning.
  *
  * Writes up to `max_results` results into `result_ctids` /

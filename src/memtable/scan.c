@@ -13,6 +13,7 @@
 #include <utils/memutils.h>
 
 #include "access/boolean.h"
+#include "index/fields.h"
 #include "index/limit.h"
 #include "index/metapage.h"
 #include "index/state.h"
@@ -83,6 +84,7 @@ tp_memtable_search(
 		query_frequencies[i] = (int32)v.frequency;
 	}
 
+	Assert(so->zero_tail == NULL);
 	if (scan->numberOfKeys > 0)
 	{
 		MemoryContextReset(so->boolean_context);
@@ -91,6 +93,7 @@ tp_memtable_search(
 				so->boolean_query,
 				(const char *const *)query_terms,
 				entry_count,
+				tp_index_field_count(scan->indexRelation),
 				&so->boolean_recheck);
 		MemoryContextSwitchTo(oldcontext);
 	}
@@ -117,9 +120,12 @@ tp_memtable_search(
 			max_results,
 			so->result_ctids,
 			&so->result_scores,
-			filter);
+			filter,
+			&so->zero_tail);
 
-	MemoryContextReset(so->boolean_context);
+	/* The zero-score tail still needs the filter in boolean_context. */
+	if (so->zero_tail == NULL)
+		MemoryContextReset(so->boolean_context);
 
 	so->result_count	 = result_count;
 	so->current_pos		 = 0;
@@ -132,5 +138,5 @@ tp_memtable_search(
 	pfree(query_terms);
 	pfree(query_frequencies);
 
-	return result_count > 0;
+	return result_count > 0 || so->zero_tail != NULL;
 }

@@ -309,12 +309,35 @@ tp_boolean_query_exact_operand_count(TSQuery query)
 	return count;
 }
 
+/*
+ * A query that can be satisfied without matching any term (`!x`,
+ * `x | !y`) matches documents whose field holds no indexed term, but SQL
+ * says `NULL @@ tsquery` is NULL, not true.  A single-field index never
+ * stores a NULL row, so every such candidate is an empty or stopword-only
+ * document that does match.  A multi-field index stores a NULL field of
+ * an otherwise indexed row as empty, so its empty-field candidates, and
+ * only those, need the heap to tell NULL from empty.
+ */
+static bool
+tp_boolean_negation_needs_recheck(TSQuery query, uint16 field_count)
+{
+	return field_count > 1 && !tsquery_requires_match(GETQUERY(query));
+}
+
 typedef struct TpBooleanResultWriter
 {
 	TpBooleanEvalState *query;
 	BufFile			   *file;
 	int					count;
+	bool				recheck_empty; /* flag rows whose field is empty */
 } TpBooleanResultWriter;
+
+/* One spooled Boolean result: a CTID and whether the heap must decide it. */
+typedef struct TpBooleanResult
+{
+	ItemPointerData ctid;
+	bool			recheck;
+} TpBooleanResult;
 
 typedef struct TpBooleanMemtableEval
 {
@@ -323,9 +346,14 @@ typedef struct TpBooleanMemtableEval
 } TpBooleanMemtableEval;
 
 static void
-tp_boolean_write_result(TpBooleanResultWriter *writer, ItemPointer candidate)
+tp_boolean_write_result(
+		TpBooleanResultWriter *writer, ItemPointer candidate, bool field_empty)
 {
-	BufFileWrite(writer->file, candidate, sizeof(ItemPointerData));
+	TpBooleanResult result = {0};
+
+	result.ctid	   = *candidate;
+	result.recheck = writer->recheck_empty && field_empty;
+	BufFileWrite(writer->file, &result, sizeof(result));
 	writer->count++;
 }
 
@@ -442,7 +470,7 @@ tp_boolean_write_memtable_snapshot(
 					&eval,
 					TS_EXEC_PHRASE_NO_POS,
 					tp_boolean_memtable_has_term) != TS_NO)
-			tp_boolean_write_result(writer, &rec.ctid);
+			tp_boolean_write_result(writer, &rec.ctid, field->vector_len == 0);
 
 		MemoryContextReset(record_cxt);
 		if (rec.owns_vector)
@@ -1244,16 +1272,41 @@ tp_boolean_implies_ranking_term(
 	}
 }
 
+/* Whether every document matching query contains one of terms. */
+bool
+tp_boolean_query_implies_terms(
+		TSQuery query, const char *const *terms, int term_count)
+{
+	TpBooleanRankingTerm *sorted_terms;
+	bool				  implies;
+
+	sorted_terms = palloc(Max(term_count, 1) * sizeof(TpBooleanRankingTerm));
+	for (int i = 0; i < term_count; i++)
+	{
+		sorted_terms[i].lexeme = terms[i];
+		sorted_terms[i].length = strlen(terms[i]);
+	}
+	/* Sorted once so long predicates do not rescan every term. */
+	qsort(sorted_terms,
+		  term_count,
+		  sizeof(TpBooleanRankingTerm),
+		  tp_boolean_compare_ranking_terms);
+	implies = tp_boolean_implies_ranking_term(
+			GETQUERY(query), GETOPERAND(query), sorted_terms, term_count);
+	pfree(sorted_terms);
+	return implies;
+}
+
 TpBMWFilter *
 tp_ranked_boolean_filter_create(
 		TSQuery			   query,
 		const char *const *ranking_terms,
 		int				   ranking_term_count,
+		uint16			   field_count,
 		bool			  *recheck)
 {
 	TpBMWFilter			  *predicate;
 	TpBooleanRankedFilter *filter;
-	TpBooleanRankingTerm  *sorted_terms;
 	const char			 **terms;
 	bool				  *required;
 	QueryItem			  *items = GETQUERY(query);
@@ -1268,22 +1321,11 @@ tp_ranked_boolean_filter_create(
 	else
 	{
 		filter->query = tp_boolean_extract_terms(query);
-		*recheck	  = filter->query.requires_recheck ||
-				   !tsquery_requires_match(GETQUERY(query));
+		*recheck	  = filter->query.requires_recheck;
+		predicate->recheck_empty_field =
+				!*recheck &&
+				tp_boolean_negation_needs_recheck(query, field_count);
 	}
-
-	/* Sorted once so long predicates do not rescan every ranking term. */
-	sorted_terms = palloc(
-			Max(ranking_term_count, 1) * sizeof(TpBooleanRankingTerm));
-	for (int i = 0; i < ranking_term_count; i++)
-	{
-		sorted_terms[i].lexeme = ranking_terms[i];
-		sorted_terms[i].length = strlen(ranking_terms[i]);
-	}
-	qsort(sorted_terms,
-		  ranking_term_count,
-		  sizeof(TpBooleanRankingTerm),
-		  tp_boolean_compare_ranking_terms);
 
 	terms	 = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
 	required = palloc(Max(filter->query.term_count, 1) * sizeof(bool));
@@ -1305,12 +1347,8 @@ tp_ranked_boolean_filter_create(
 	predicate->terms			   = terms;
 	predicate->required			   = required;
 	predicate->term_count		   = filter->query.term_count;
-	predicate->include_zero_scores = !tp_boolean_implies_ranking_term(
-			GETQUERY(query),
-			GETOPERAND(query),
-			sorted_terms,
-			ranking_term_count);
-	pfree(sorted_terms);
+	predicate->include_zero_scores = !tp_boolean_query_implies_terms(
+			query, ranking_terms, ranking_term_count);
 	predicate->state			= filter;
 	predicate->memtable_matches = tp_boolean_ranked_memtable_matches;
 	predicate->segment_matches	= tp_boolean_ranked_segment_matches;
@@ -1323,7 +1361,8 @@ tp_ranked_boolean_filter_create(
 			break;
 		}
 	}
-	predicate->reset = tp_boolean_ranked_filter_reset;
+	predicate->candidates_may_repeat = filter->has_prefix;
+	predicate->reset				 = tp_boolean_ranked_filter_reset;
 	return predicate;
 }
 
@@ -1366,7 +1405,12 @@ tp_boolean_write_segment(
 
 		tp_segment_lookup_ctid(reader, doc_id, &ctid);
 		if (ItemPointerIsValid(&ctid))
-			tp_boolean_write_result(writer, &ctid);
+			tp_boolean_write_result(
+					writer,
+					&ctid,
+					writer->recheck_empty &&
+							tp_segment_field_is_empty(
+									reader, writer->query->field_id, doc_id));
 	}
 
 	for (int i = 0; i < writer->query->term_count; i++)
@@ -1403,10 +1447,11 @@ tp_boolean_rescan(
 							"field")));
 	}
 
-	so->boolean_query	 = NULL;
-	so->is_boolean_scan	 = scan->numberOfOrderBys == 0;
-	so->boolean_recheck	 = false;
-	so->boolean_field_id = 0;
+	so->boolean_query		= NULL;
+	so->is_boolean_scan		= scan->numberOfOrderBys == 0;
+	so->boolean_recheck		= false;
+	so->boolean_row_recheck = false;
+	so->boolean_field_id	= 0;
 
 	for (int i = 0; i < nkeys; i++)
 	{
@@ -1480,20 +1525,9 @@ tp_boolean_execute(IndexScanDesc scan, TpLocalIndexState *index_state)
 	old_context	   = MemoryContextSwitchTo(so->boolean_context);
 	state		   = tp_boolean_extract_terms(so->boolean_query);
 	state.field_id = so->boolean_field_id;
-	/*
-	 * NULL and empty documents are indistinguishable in the postings:
-	 * both are stored with no terms.  A query that can be satisfied
-	 * without matching any term (`!x`, `x | !y`) therefore produces
-	 * candidates whose indexed key may be NULL, and SQL says
-	 * `NULL @@ tsquery` is NULL rather than true.  Ask PostgreSQL to
-	 * re-evaluate the original qual against the heap tuple: that keeps
-	 * empty and stopword-only documents, which do match, and drops the
-	 * NULL ones.  Candidate generation already enumerates the whole
-	 * indexed document universe for exactly these queries, so a recheck
-	 * can only remove rows and cannot introduce a false negative.
-	 */
-	so->boolean_recheck = state.requires_recheck ||
-						  !tsquery_requires_match(GETQUERY(so->boolean_query));
+	/* Phrase, prefix and weighted operands need the heap for every row. */
+	so->boolean_recheck		= state.requires_recheck;
+	so->boolean_row_recheck = false;
 
 	tp_acquire_index_lock(index_state, LW_SHARED);
 	snapshot = tp_segment_graph_snapshot_create(scan->indexRelation);
@@ -1508,9 +1542,12 @@ tp_boolean_execute(IndexScanDesc scan, TpLocalIndexState *index_state)
 	 */
 	tp_release_index_lock(index_state);
 
-	writer.query = &state;
-	writer.file	 = BufFileCreateTemp(false);
-	writer.count = 0;
+	writer.query		 = &state;
+	writer.file			 = BufFileCreateTemp(false);
+	writer.count		 = 0;
+	writer.recheck_empty = !state.requires_recheck &&
+						   tp_boolean_negation_needs_recheck(
+								   so->boolean_query, metap->field_count);
 
 	tp_boolean_write_memtable_snapshot(
 			scan->indexRelation, &snapshot->memtable, &writer);
@@ -1553,21 +1590,21 @@ bool
 tp_boolean_next(IndexScanDesc scan)
 {
 	TpScanOpaque	so = (TpScanOpaque)scan->opaque;
-	ItemPointerData ctid;
+	TpBooleanResult result;
 	size_t			bytes_read;
 
 	Assert(so->boolean_results != NULL);
 
-	bytes_read =
-			BufFileRead(so->boolean_results, &ctid, sizeof(ItemPointerData));
+	bytes_read = BufFileRead(so->boolean_results, &result, sizeof(result));
 	if (bytes_read == 0)
 		return false;
-	if (bytes_read != sizeof(ItemPointerData))
+	if (bytes_read != sizeof(result))
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not read BM25 Boolean result file")));
 
-	scan->xs_heaptid = ctid;
+	scan->xs_heaptid		= result.ctid;
+	so->boolean_row_recheck = result.recheck;
 	so->current_pos++;
 	return true;
 }

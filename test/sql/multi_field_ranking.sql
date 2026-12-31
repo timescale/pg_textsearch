@@ -662,6 +662,8 @@ DROP TABLE mf_base_dense_par CASCADE;
 -- A fixed v9 fixture compared against the pre-feature binary. Each document
 -- permutes the same six term frequencies: rounding after every float4
 -- addition distinguishes near-ties that a final cast of a float8 sum loses.
+-- The top score is shared by 56 documents, including the seven listed;
+-- any seven of them are a correct LIMIT 7.
 CREATE TABLE mf_legacy_rounding (id int, content text);
 CREATE INDEX mf_legacy_rounding_idx ON mf_legacy_rounding
 USING bm25(content) WITH (text_config='simple');
@@ -676,20 +678,31 @@ FROM generate_series(1,6) a, generate_series(1,6) b,
 WHERE cardinality(ARRAY(SELECT DISTINCT x FROM
                        unnest(ARRAY[a,b,c,d,e,f]) x)) = 6;
 
-CREATE FUNCTION legacy_rounding_top() RETURNS int[] LANGUAGE sql AS $$
-    SELECT array_agg(id) FROM (
+CREATE FUNCTION legacy_rounding_top() RETURNS boolean LANGUAGE sql AS $$
+    WITH ranked AS (
+        SELECT id, content <@> to_bm25query(
+            'alpha beta gamma delta epsilon zeta',
+            'mf_legacy_rounding_idx') AS score
+        FROM mf_legacy_rounding
+        ORDER BY 2
+        LIMIT 720
+    ), best AS (
+        SELECT id FROM ranked WHERE score = (SELECT min(score) FROM ranked)
+    ), top AS (
         SELECT id FROM mf_legacy_rounding
         ORDER BY content <@> to_bm25query(
             'alpha beta gamma delta epsilon zeta', 'mf_legacy_rounding_idx')
         LIMIT 7
-    ) q;
+    )
+    SELECT (SELECT count(*) FROM best) = 56
+       AND ARRAY[27,29,34,36,42,48,78] <@ (SELECT array_agg(id) FROM best)
+       AND (SELECT count(*) FROM top) = 7
+       AND (SELECT bool_and(id IN (SELECT id FROM best)) FROM top);
 $$;
 SET enable_seqscan = off;
-SELECT legacy_rounding_top() = ARRAY[27,29,34,36,42,48,78]
-       AS legacy_float4_memtable_selection;
+SELECT legacy_rounding_top() AS legacy_float4_memtable_selection;
 SELECT bm25_spill_index('mf_legacy_rounding_idx') IS NOT NULL AS spilled;
-SELECT legacy_rounding_top() = ARRAY[27,29,34,36,42,48,78]
-       AS legacy_float4_segment_selection;
+SELECT legacy_rounding_top() AS legacy_float4_segment_selection;
 RESET enable_seqscan;
 DROP FUNCTION legacy_rounding_top();
 DROP TABLE mf_legacy_rounding;
@@ -1090,15 +1103,11 @@ SELECT * FROM bm25_test_score_fields_bmw('mf_bmw_idx', '0:Infinity:alpha', 10);
 
 DROP TABLE mf_bmw_docs CASCADE;
 
--- Exact top-K across sources.
+-- Top-K across sources when the limit cuts through a score tie.
 --
--- The optimized path must decide (score DESC, CTID ASC) the same way
--- the exhaustive oracle does, including when the requested limit is
--- smaller than the candidate count and the deciding comparison is a
--- score tie between documents that live in different sources.  A
--- segment-local document ID is only ordered within one segment, so it
--- can never stand in for a heap-tuple CTID across a memtable/segment or
--- segment/segment boundary.
+-- Equal scores are unordered, so the optimized path may pick any of the
+-- tied documents, wherever they live, but must return exactly as many
+-- as the exhaustive oracle, each with its true score.
 CREATE TABLE mf_tie_docs (
     id integer PRIMARY KEY,
     body text
@@ -1109,8 +1118,7 @@ CREATE INDEX mf_tie_idx ON mf_tie_docs USING bm25 (
 ) WITH (text_config = 'simple', k1 = 1.2, b = 0.75, compaction = 'off');
 
 -- (a) Document 1 spills into a segment; document 2 stays in the
--- memtable with an identical score and a strictly higher CTID.  At
--- LIMIT 1 the segment document must win the tie.
+-- memtable with an identical score.
 INSERT INTO mf_tie_docs VALUES (1, 'tie');
 SELECT 'tie-spilled ' || (bm25_spill_index('mf_tie_idx') > 0)::text;
 INSERT INTO mf_tie_docs VALUES (2, 'tie');
@@ -1123,20 +1131,12 @@ SELECT 'tie-mixed-oracle-top1 ' || string_agg(d.id::text, ',' ORDER BY o.rank)
 FROM bm25_test_score_fields('mf_tie_idx', '0:1:tie', 1) o
 JOIN mf_tie_docs d ON d.ctid = o.doc_ctid;
 
-SELECT 'tie-mixed-bmw-top1 ' || string_agg(d.id::text, ',' ORDER BY w.rank)
-FROM bm25_test_score_fields_bmw('mf_tie_idx', '0:1:tie', 1) w
-JOIN mf_tie_docs d ON d.ctid = w.doc_ctid;
-
 SELECT 'tie-mixed-top1 ' || validate_field_bmw_vs_oracle(
     'mf_tie_idx', '0:1:tie', 1)::text;
 
 DROP TABLE mf_tie_docs CASCADE;
 
 -- (b) Two segments, each holding one of two equal-scoring documents.
--- The lower-CTID document is the SECOND document of its segment, so its
--- segment-local doc ID (1) is larger than the higher-CTID document's
--- (0): ordering the tie by doc ID picks the wrong document whichever
--- segment is traversed first.
 CREATE TABLE mf_tie2_docs (
     id integer PRIMARY KEY,
     body text
@@ -1159,18 +1159,12 @@ SELECT 'tie2-oracle-top1 ' || string_agg(d.id::text, ',' ORDER BY o.rank)
 FROM bm25_test_score_fields('mf_tie2_idx', '0:1:tie', 1) o
 JOIN mf_tie2_docs d ON d.ctid = o.doc_ctid;
 
-SELECT 'tie2-bmw-top1 ' || string_agg(d.id::text, ',' ORDER BY w.rank)
-FROM bm25_test_score_fields_bmw('mf_tie2_idx', '0:1:tie', 1) w
-JOIN mf_tie2_docs d ON d.ctid = w.doc_ctid;
-
 SELECT 'tie2-two-segment-top1 ' || validate_field_bmw_vs_oracle(
     'mf_tie2_idx', '0:1:tie', 1)::text;
 
 -- (c) An all-zero weighted query whose candidate union spans two
 -- segments and the memtable, limited below the union size.  Every
--- candidate scores zero, so the answer is purely the lowest CTIDs; a
--- heap that stops accepting zero candidates once it is full returns the
--- wrong documents.
+-- candidate scores zero, so any two of them are a correct answer.
 INSERT INTO mf_tie2_docs VALUES (4, 'tie');
 
 SELECT 'tie2-all-zero-union ' || count(*)
@@ -1179,10 +1173,6 @@ FROM bm25_test_score_fields('mf_tie2_idx', '0:0:tie filler', 20);
 SELECT 'tie2-all-zero-oracle ' || string_agg(d.id::text, ',' ORDER BY o.rank)
 FROM bm25_test_score_fields('mf_tie2_idx', '0:0:tie filler', 2) o
 JOIN mf_tie2_docs d ON d.ctid = o.doc_ctid;
-
-SELECT 'tie2-all-zero-bmw ' || string_agg(d.id::text, ',' ORDER BY w.rank)
-FROM bm25_test_score_fields_bmw('mf_tie2_idx', '0:0:tie filler', 2) w
-JOIN mf_tie2_docs d ON d.ctid = w.doc_ctid;
 
 SELECT 'tie2-all-zero-limited ' || validate_field_bmw_vs_oracle(
     'mf_tie2_idx', '0:0:tie filler', 2)::text;
@@ -1362,24 +1352,26 @@ SELECT 'filter-all-zero-ref ' || validate_field_bmw_filtered(
     ARRAY['title', 'body'], ARRAY['english', 'simple'],
     '0:0:alpha', '1:alpha', 20)::text;
 
--- Limits truncate the same ordering: positives first, then the lowest
--- CTIDs among the score-zero tail.
+-- Limits truncate the same ordering: positives first, then any of the
+-- score-zero tail.
 SELECT 'filter-limit2 ' || string_agg(d.id::text, ',' ORDER BY w.rank)
 FROM bm25_test_score_fields_bmw('mf_filter_idx', '0:1:alpha', 2, '1:alpha') w
-JOIN mf_filter_docs d ON d.ctid = w.doc_ctid;
-
-SELECT 'filter-limit3 ' || string_agg(d.id::text, ',' ORDER BY w.rank)
-FROM bm25_test_score_fields_bmw('mf_filter_idx', '0:1:alpha', 3, '1:alpha') w
-JOIN mf_filter_docs d ON d.ctid = w.doc_ctid;
-
-SELECT 'filter-limit-zero-ties ' || string_agg(d.id::text, ',' ORDER BY w.rank)
-FROM bm25_test_score_fields_bmw('mf_filter_idx', '0:0:alpha', 2, '1:alpha') w
 JOIN mf_filter_docs d ON d.ctid = w.doc_ctid;
 
 SELECT 'filter-limit2-ref ' || validate_field_bmw_filtered(
     'mf_filter_idx', 'mf_filter_docs',
     ARRAY['title', 'body'], ARRAY['english', 'simple'],
     '0:1:alpha', '1:alpha', 2)::text;
+
+SELECT 'filter-limit3-ref ' || validate_field_bmw_filtered(
+    'mf_filter_idx', 'mf_filter_docs',
+    ARRAY['title', 'body'], ARRAY['english', 'simple'],
+    '0:1:alpha', '1:alpha', 3)::text;
+
+SELECT 'filter-limit-zero-ties-ref ' || validate_field_bmw_filtered(
+    'mf_filter_idx', 'mf_filter_docs',
+    ARRAY['title', 'body'], ARRAY['english', 'simple'],
+    '0:0:alpha', '1:alpha', 2)::text;
 
 -- Source matrix.  The answers above were produced from the on-disk
 -- memtable chain; every other storage state must produce them too.

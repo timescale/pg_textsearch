@@ -36,10 +36,14 @@ bool tp_boolean_execute(IndexScanDesc scan, TpLocalIndexState *index_state);
 
 bool tp_boolean_next(IndexScanDesc scan);
 
+bool tp_boolean_query_implies_terms(
+		TSQuery query, const char *const *terms, int term_count);
+
 struct TpBMWFilter *tp_ranked_boolean_filter_create(
 		TSQuery			   query,
 		const char *const *ranking_terms,
 		int				   ranking_term_count,
+		uint16			   field_count,
 		bool			  *recheck);
 
 /*

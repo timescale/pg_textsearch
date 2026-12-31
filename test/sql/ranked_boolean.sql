@@ -56,6 +56,22 @@ SELECT count(*) AS limited_matches FROM (
 ) s;
 SELECT bm25_debug_scoring_passes(true) = 1 AS boolean_limit_seeded;
 
+-- A tiebreak column puts an Incremental Sort between Limit and the scan.
+SELECT id FROM ranked_boolean_docs
+WHERE body @@ 'alpha & beta'::tsquery
+ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx'), id
+LIMIT 3;
+SELECT bm25_debug_scoring_passes(true) = 1 AS tiebreak_limit_seeded;
+
+-- A huge tiebreak LIMIT starts from a capped batch and grows as needed,
+-- rather than allocating 1.5 times the LIMIT up front.
+SELECT count(*) AS huge_limit_rows FROM (
+    SELECT id FROM ranked_boolean_docs
+    ORDER BY body <@> to_bm25query('alpha', 'ranked_boolean_idx'), id
+    LIMIT 200000000
+) s;
+SELECT bm25_debug_scoring_passes(true) >= 1 AS huge_limit_scored;
+
 SET pg_textsearch.filtered_seed = on;
 SELECT count(*) AS residual_matches FROM (
     SELECT id FROM ranked_boolean_docs
@@ -251,6 +267,53 @@ SELECT array_agg(id ORDER BY id) AS no_rank_matches FROM (
     SELECT id FROM ranked_disjoint_docs WHERE body @@ 'beta'::tsquery
     ORDER BY body <@> to_bm25query('absent', 'ranked_disjoint_idx') LIMIT 10
 ) s;
+-- Zero-score matches stream after the positive ones without re-scoring,
+-- from segments and the memtable.  The sparse prefix drives candidates
+-- through each expansion's postings in turn, so a document holding two
+-- expansions is offered twice and must be returned once.
+CREATE TABLE ranked_tail_docs (id integer PRIMARY KEY, body text);
+INSERT INTO ranked_tail_docs
+SELECT g, 'common'
+          || CASE WHEN g % 10 = 0 THEN ' tailx taily' ELSE '' END
+          || CASE WHEN g % 200 = 0 THEN ' rare' ELSE '' END
+FROM generate_series(1, 600) g;
+CREATE INDEX ranked_tail_idx ON ranked_tail_docs USING bm25(body)
+WITH (text_config = 'simple');
+INSERT INTO ranked_tail_docs
+SELECT g, 'common'
+          || CASE WHEN g % 10 = 0 THEN ' tailx' ELSE '' END
+          || CASE WHEN g = 650 THEN ' rare' ELSE '' END
+FROM generate_series(601, 650) g;
+SET pg_textsearch.default_limit = 8;
+SELECT bm25_debug_scoring_passes(true) >= 0 AS reset_passes;
+SELECT count(*) AS tail_rows, count(DISTINCT id) AS tail_distinct,
+       array_agg(id ORDER BY ord) FILTER (WHERE ord <= 4) AS tail_positives
+FROM (
+    SELECT id, row_number() OVER () AS ord FROM (
+        SELECT id FROM ranked_tail_docs WHERE body @@ 'common'::tsquery
+        ORDER BY body <@> to_bm25query('rare', 'ranked_tail_idx')
+    ) ranked
+) s;
+SELECT bm25_debug_scoring_passes(true) = 1 AS tail_single_pass;
+SELECT count(*) AS prefix_tail_rows, count(DISTINCT id) AS prefix_tail_distinct
+FROM (
+    SELECT id FROM ranked_tail_docs WHERE body @@ 'common & tail:*'::tsquery
+    ORDER BY body <@> to_bm25query('rare', 'ranked_tail_idx')
+) s;
+SET pg_textsearch.default_limit = 1;
+DROP TABLE ranked_tail_docs;
+-- An index created empty has no segments: the tail is memtable-only.
+CREATE TABLE ranked_tail_empty (id integer PRIMARY KEY, body text);
+CREATE INDEX ranked_tail_empty_idx ON ranked_tail_empty USING bm25(body)
+WITH (text_config = 'simple');
+INSERT INTO ranked_tail_empty
+SELECT g, 'common' || CASE WHEN g = 3 THEN ' rare' ELSE '' END
+FROM generate_series(1, 5) g;
+SELECT array_agg(id ORDER BY id) AS memtable_tail FROM (
+    SELECT id FROM ranked_tail_empty WHERE body @@ 'common'::tsquery
+    ORDER BY body <@> to_bm25query('rare', 'ranked_tail_empty_idx')
+) s;
+DROP TABLE ranked_tail_empty;
 SET plan_cache_mode = force_generic_plan;
 PREPARE ranked_disjoint_scan(tsquery) AS
 SELECT id FROM ranked_disjoint_docs WHERE body @@ $1
@@ -484,5 +547,82 @@ SELECT array_agg(id) AS row_ranked_ids FROM (
 DROP TABLE ranked_field_docs;
 
 \pset format aligned
+
+-- enable_boolean_pushdown = off keeps @@ out of BM25 indexes.  A ranked
+-- query whose filter implies a ranking term scans the index in score order
+-- with @@ as a heap filter; any other ranked query must keep its zero-score
+-- matches, so it sorts every match; unordered @@ leaves the BM25 index.
+-- Results match either way.  The best-scoring 'beta' rows fail the first
+-- filter, so the heap-filtered scan must re-drive past them.
+CREATE TABLE pushdown_guc_docs (id int PRIMARY KEY, body text);
+INSERT INTO pushdown_guc_docs
+SELECT g, CASE WHEN g % 5 = 0 THEN 'beta delta'
+                WHEN g % 3 = 0 THEN 'alpha beta' || repeat(' pad', g)
+                ELSE 'alpha gamma' END
+FROM generate_series(1, 300) g;
+CREATE INDEX pushdown_guc_idx ON pushdown_guc_docs USING bm25(body)
+WITH (text_config = 'simple');
+SET pg_textsearch.default_limit = 5;
+-- EXECUTE plans each call under the current setting; a SQL function body
+-- would reuse its cached plan.
+CREATE FUNCTION pushdown_guc_results()
+RETURNS TABLE (implied int[], zero bigint, unordered bigint)
+LANGUAGE plpgsql AS $f$
+BEGIN
+    RETURN QUERY EXECUTE $q$
+    SELECT
+        (SELECT array_agg(id) FROM (
+            SELECT id FROM pushdown_guc_docs
+            WHERE body @@ 'beta & !delta'::tsquery
+            ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5
+        ) s),
+        (SELECT count(*) FROM (
+            SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha'::tsquery
+            ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx')
+            LIMIT 1000
+        ) s),
+        (SELECT count(*) FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery)
+    $q$;
+END $f$;
+CREATE TEMP TABLE pushdown_guc_on AS SELECT * FROM pushdown_guc_results();
+SELECT * FROM pushdown_guc_on;
+SET pg_textsearch.enable_boolean_pushdown = off;
+-- PG18+ also prints "Disabled: true" under the forced Seq Scans.
+CREATE FUNCTION pushdown_guc_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line NOT LIKE '%Disabled:%' THEN
+            RETURN NEXT line;
+        END IF;
+    END LOOP;
+END $$;
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5$$);
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'alpha'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 1000$$);
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta'::tsquery$$);
+SELECT r = o AS results_match FROM pushdown_guc_results() r, pushdown_guc_on o;
+-- Disabled paths on indexes with the same key tie, and add_path keeps one.
+-- A query naming either index still gets its ordered scan.
+CREATE INDEX pushdown_guc_idx2 ON pushdown_guc_docs USING bm25(body)
+WITH (text_config = 'simple');
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5$$);
+SELECT pushdown_guc_plan($$
+    SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
+    ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx2') LIMIT 5$$);
+RESET pg_textsearch.enable_boolean_pushdown;
+RESET pg_textsearch.default_limit;
+DROP FUNCTION pushdown_guc_results();
+DROP FUNCTION pushdown_guc_plan(text);
+DROP TABLE pushdown_guc_docs;
+
 DROP TABLE ranked_disjoint_docs;
 DROP EXTENSION pg_textsearch;

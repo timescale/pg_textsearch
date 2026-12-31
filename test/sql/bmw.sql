@@ -272,7 +272,15 @@ INSERT INTO bmw_hybrid (content) VALUES
 -- The memtable docs with higher tf should rank at top
 SELECT id, content <@> 'searchterm'::bm25query as score
 FROM bmw_hybrid
-ORDER BY content <@> 'searchterm'::bm25query LIMIT 10;
+ORDER BY content <@> 'searchterm'::bm25query LIMIT 2;
+
+-- The other 1,000 rows tie, so any 8 of them complete the top 10
+SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids,
+       bool_or(id <= 1000) AS has_segment_rows
+FROM (
+    SELECT id FROM bmw_hybrid
+    ORDER BY content <@> 'searchterm'::bm25query LIMIT 10
+) top;
 DROP TABLE bmw_hybrid;
 
 -- ============================================================
@@ -423,7 +431,7 @@ CREATE INDEX bmw_blocks_idx ON bmw_blocks USING bm25(content)
 -- This validates block-max scoring finds them across multiple blocks
 SELECT id, content <@> 'searchword'::bm25query as score
 FROM bmw_blocks
-ORDER BY content <@> 'searchword'::bm25query LIMIT 10;
+ORDER BY content <@> 'searchword'::bm25query LIMIT 3;
 
 -- Validation: top 3 must be our high-tf docs
 WITH top3 AS (
@@ -1255,7 +1263,6 @@ CREATE INDEX bmw_threshold_idx ON bmw_threshold USING bm25(content)
     WITH (text_config='english');
 
 -- Test: With 200 identical-score docs, LIMIT 10 should return 10
--- and they should be ordered by CTID (id 1-10)
 SELECT 'threshold-boundary' as test,
     CASE WHEN (SELECT COUNT(*) FROM (
         SELECT id FROM bmw_threshold
@@ -1263,12 +1270,12 @@ SELECT 'threshold-boundary' as test,
     ) x) = 10
     THEN 'PASS' ELSE 'FAIL' END as result;
 
--- Verify CTID ordering for tied scores (should be ids 1-10)
+-- Tied scores are unordered: any 10 distinct rows are correct
 SELECT 'threshold-tiebreak' as test,
-    CASE WHEN (SELECT array_agg(id ORDER BY id) FROM (
+    CASE WHEN (SELECT count(DISTINCT id) FROM (
         SELECT id FROM bmw_threshold
         ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
-    ) x) = ARRAY[1,2,3,4,5,6,7,8,9,10]
+    ) x) = 10
     THEN 'PASS' ELSE 'FAIL' END as result;
 
 DROP TABLE bmw_threshold;

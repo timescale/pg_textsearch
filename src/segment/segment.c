@@ -723,6 +723,14 @@ tp_segment_get_fieldnorm(
 	return fieldnorm;
 }
 
+/* Only a document with no indexed term in the field encodes norm 0. */
+bool
+tp_segment_field_is_empty(
+		TpSegmentReader *reader, TpFieldId field_id, uint32 doc_id)
+{
+	return tp_segment_get_fieldnorm(reader, field_id, doc_id) == 0;
+}
+
 void
 tp_segment_read_field_stats(
 		TpSegmentReader		*reader,
@@ -1747,6 +1755,28 @@ tp_segment_lookup_ctid(
 			&reader->ctid_offsets_logical_page);
 
 	ItemPointerSet(ctid_out, page, offset);
+}
+
+/*
+ * Drop the reader's cached data and CTID page pins; later reads pin them
+ * again.  Lets a reader kept open across executor calls retain only its
+ * header pin.
+ */
+void
+tp_segment_release_page_pins(TpSegmentReader *reader)
+{
+	if (BufferIsValid(reader->current_buffer))
+		ReleaseBuffer(reader->current_buffer);
+	reader->current_buffer		 = InvalidBuffer;
+	reader->current_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_pages_buffer))
+		ReleaseBuffer(reader->ctid_pages_buffer);
+	reader->ctid_pages_buffer		= InvalidBuffer;
+	reader->ctid_pages_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_offsets_buffer))
+		ReleaseBuffer(reader->ctid_offsets_buffer);
+	reader->ctid_offsets_buffer		  = InvalidBuffer;
+	reader->ctid_offsets_logical_page = UINT32_MAX;
 }
 
 void
