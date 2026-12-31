@@ -55,6 +55,7 @@
 
 #include "access/am.h"
 #include "constants.h"
+#include "debug/injection.h"
 #include "index/metapage.h"
 #include "index/resolve.h"
 #include "index/source.h"
@@ -2498,6 +2499,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 
 				if (!needs_doc_freq[q_i] || memtable_src == NULL)
 					continue;
+				TP_INJECTION_POINT(TP_INJECTION_STANDALONE_SCORE_SOURCE);
 				postings = tp_source_get_postings(
 						memtable_src, score_field_id, query_terms[q_i]);
 				if (postings != NULL)

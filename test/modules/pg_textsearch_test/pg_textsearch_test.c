@@ -45,6 +45,13 @@ PG_FUNCTION_INFO_V1(pg_textsearch_test_segment_data_page);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_retired_header);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_swap_page_prefix);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_page_free_space);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_interrupt_holdoff_count);
+
+Datum
+pg_textsearch_test_interrupt_holdoff_count(PG_FUNCTION_ARGS)
+{
+	PG_RETURN_INT64((int64)(uint32)InterruptHoldoffCount);
+}
 
 Datum
 pg_textsearch_test_move_level(PG_FUNCTION_ARGS)
