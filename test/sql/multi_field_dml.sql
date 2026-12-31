@@ -238,6 +238,28 @@ ORDER BY field_id;
 
 DROP TABLE mf_legacy_dense_docs CASCADE;
 
+-- VACUUM marks a deleted row dead only once no snapshot can still see it.
+-- A backend such as an autovacuum worker running ANALYZE, whose xmin or
+-- running XID is not newer than the deleting transaction, holds it back.
+CREATE FUNCTION mf_dml_wait_for_horizon(deleter xid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleter) OR
+                   age(backend_xid) >= age(deleter)));
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+
 -- Legacy-dense indexes mirror the scalar totals in field zero.  Compaction
 -- must preserve that when it physically drops a dead document, even though
 -- the dropped document is stopword-only and therefore never counted in any
@@ -260,34 +282,11 @@ SELECT bm25_spill_index('mf_legacy_dense_compact_idx') > 0;
 INSERT INTO mf_legacy_dense_compact VALUES (3, 'gamma delta'), (4, 'epsilon');
 SELECT bm25_spill_index('mf_legacy_dense_compact_idx') > 0;
 
--- VACUUM keeps the deleted row while any backend, such as an autovacuum
--- worker running ANALYZE, has an xmin or running XID not newer than the
--- DELETE.  Wait until none does.
-CREATE FUNCTION mf_dml_wait_for_horizon(deleter xid) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    deadline timestamptz := clock_timestamp() + interval '60 seconds';
-BEGIN
-    LOOP
-        PERFORM pg_stat_clear_snapshot();
-        EXIT WHEN NOT EXISTS (
-            SELECT FROM pg_stat_activity
-            WHERE pid <> pg_backend_pid()
-              AND (age(backend_xmin) >= age(deleter) OR
-                   age(backend_xid) >= age(deleter)));
-        IF clock_timestamp() > deadline THEN
-            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
-        END IF;
-        PERFORM pg_sleep(0.05);
-    END LOOP;
-END $$;
-
 BEGIN;
 DELETE FROM mf_legacy_dense_compact WHERE id = 1;
 SELECT pg_current_xact_id()::xid AS mf_dml_deleter \gset
 COMMIT;
 SELECT mf_dml_wait_for_horizon(:'mf_dml_deleter');
-DROP FUNCTION mf_dml_wait_for_horizon(xid);
 VACUUM mf_legacy_dense_compact;
 
 SET pg_textsearch.segments_per_level = 2;
@@ -302,6 +301,7 @@ SELECT bm25_dump_index('mf_legacy_dense_compact_idx') ~ E'total_docs: 3\\y'
        AS legacy_dense_totals_match_field_zero;
 
 DROP TABLE mf_legacy_dense_compact CASCADE;
+DROP FUNCTION mf_dml_wait_for_horizon(xid);
 
 -- A non-MAXALIGN first vector must not leave the following field vector
 -- unaligned when the packed record is decoded.

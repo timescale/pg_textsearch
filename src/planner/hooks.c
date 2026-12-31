@@ -6177,6 +6177,84 @@ authorize_bm25_ranked_fields(
 	}
 }
 
+/* Whether two BM25 indexes index the same key columns, in order. */
+static bool
+tp_index_keys_match(const IndexOptInfo *a, const IndexOptInfo *b)
+{
+	if (a->nkeycolumns != b->nkeycolumns || !equal(a->indexprs, b->indexprs))
+		return false;
+	for (int i = 0; i < a->nkeycolumns; i++)
+		if (a->indexkeys[i] != b->indexkeys[i])
+			return false;
+	return true;
+}
+
+/*
+ * With pg_textsearch.enable_boolean_pushdown off, costing disables every
+ * BM25 path that holds a @@ index clause.  Core builds one path per index
+ * from all matching clauses, so a ranked query would lose its ordered scan.
+ * Add the pre-pushdown path instead: the same ordering with no index
+ * clauses, leaving @@ to the heap filter.  That scan yields only rows
+ * holding a ranking term, so it is complete only when the filter implies
+ * one; otherwise the query keeps a non-BM25 plan that scores every match.
+ *
+ * Disabled paths on indexes with the same keys tie, so add_path() keeps
+ * only one of them.  Use it as a template for every such BM25 index, so a
+ * query naming another one still gets its scan.
+ */
+static void
+add_ranked_paths_without_boolean(
+		PlannerInfo *root, RelOptInfo *rel, BM25OidCache *oids)
+{
+	ListCell *lc;
+
+	if (tp_enable_boolean_pushdown)
+		return;
+	foreach (lc, list_copy(rel->pathlist))
+	{
+		IndexPath *path = (IndexPath *)lfirst(lc);
+		ListCell  *ilc;
+
+		if (!IsA(path, IndexPath) ||
+			path->indexinfo->relam != oids->bm25_am_oid ||
+			path->indexclauses == NIL ||
+			list_length(path->indexorderbys) != 1 ||
+			path->path.param_info != NULL ||
+			!IsA(linitial(path->indexorderbys), OpExpr) ||
+			linitial_node(OpExpr, path->indexorderbys)->opno !=
+					oids->text_tpquery_operator_oid)
+			continue;
+		foreach (ilc, rel->indexlist)
+		{
+			IndexOptInfo *index = lfirst_node(IndexOptInfo, ilc);
+			IndexPath	  candidate;
+
+			if (index->relam != oids->bm25_am_oid ||
+				(index->indpred != NIL && !index->predOK) ||
+				!tp_index_keys_match(index, path->indexinfo))
+				continue;
+			candidate			= *path;
+			candidate.indexinfo = index;
+			if (!tp_boolean_filter_implies_ranking_term(&candidate))
+				continue;
+			add_path(
+					rel,
+					(Path *)create_index_path(
+							root,
+							index,
+							NIL,
+							path->indexorderbys,
+							path->indexorderbycols,
+							path->path.pathkeys,
+							ForwardScanDirection,
+							false,
+							NULL,
+							1.0,
+							false));
+		}
+	}
+}
+
 /*
  * set_rel_pathlist_hook: Replace BM25 IndexPaths that use the wrong index.
  *
@@ -6226,6 +6304,7 @@ tp_set_rel_pathlist_hook(
 	}
 	if (!has_bm25_index)
 		return;
+	add_ranked_paths_without_boolean(root, rel, oids);
 	requirements =
 			get_explicit_index_requirements(root, current_planning_context);
 	if (rel->reloptkind == RELOPT_BASEREL && requirements != NIL)
@@ -6525,7 +6604,11 @@ tp_ranked_indexquals_are_exact(IndexScan *scan)
 
 static void
 tp_attach_seed_hint(
-		IndexScan *scan, Limit *limit, List *rtable, BM25OidCache *oids)
+		IndexScan	 *scan,
+		Limit		 *limit,
+		bool		  tie_margin,
+		List		 *rtable,
+		BM25OidCache *oids)
 {
 	ListCell	  *lc;
 	int64		   k;
@@ -6536,13 +6619,22 @@ tp_attach_seed_hint(
 	if (list_length(scan->indexorderby) != 1 || !tp_limit_k(limit, &k) ||
 		scan->scan.scanrelid <= 0)
 		return;
+	/*
+	 * A tiebreak sort reads past the limit to the end of the last score
+	 * group.  Equal BM25 scores are common, so leave room for a tie group
+	 * rather than pay for a second scoring pass.
+	 */
+	if (tie_margin)
+		k = Min(k + k / 2 + 1, (int64)PG_INT32_MAX);
 	if (get_rel_relam(scan->indexid) != oids->bm25_am_oid)
 		return;
 	if (!tp_ranked_indexquals_are_exact(scan))
 		return;
-	/* A large Boolean LIMIT can grow through the usual executor backoff. */
-	if (scan->indexqual != NIL)
-		k = Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
+	/*
+	 * Cap the first batch; a larger LIMIT grows through the usual executor
+	 * backoff instead of allocating its whole batch up front.
+	 */
+	k	= Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
 	rte = rt_fetch(scan->scan.scanrelid, rtable);
 	if (rte == NULL || !OidIsValid(rte->relid))
 		return;
@@ -6593,7 +6685,24 @@ tp_attach_seed_hints(Plan *plan, List *rtable, BM25OidCache *oids)
 	if (IsA(plan, Limit) && plan->lefttree != NULL &&
 		IsA(plan->lefttree, IndexScan))
 		tp_attach_seed_hint(
-				(IndexScan *)plan->lefttree, (Limit *)plan, rtable, oids);
+				(IndexScan *)plan->lefttree,
+				(Limit *)plan,
+				false,
+				rtable,
+				oids);
+
+	/* ORDER BY score, tiebreak: the scan's order is the presorted prefix. */
+	if (IsA(plan, Limit) && plan->lefttree != NULL &&
+		IsA(plan->lefttree, IncrementalSort) &&
+		((IncrementalSort *)plan->lefttree)->nPresortedCols >= 1 &&
+		plan->lefttree->lefttree != NULL &&
+		IsA(plan->lefttree->lefttree, IndexScan))
+		tp_attach_seed_hint(
+				(IndexScan *)plan->lefttree->lefttree,
+				(Limit *)plan,
+				true,
+				rtable,
+				oids);
 	tp_attach_seed_hints(plan->lefttree, rtable, oids);
 	tp_attach_seed_hints(plan->righttree, rtable, oids);
 	switch (nodeTag(plan))
