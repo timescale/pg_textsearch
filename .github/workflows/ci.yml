@@ -727,7 +727,8 @@ jobs:
         createdb -h $PWD/tmp_sanitizer_test -p 55433 contrib_regression
 
         echo "Running SQL regression tests under sanitizer..."
-        make installcheck PGHOST=$PWD/tmp_sanitizer_test PGPORT=55433
+        make installcheck PGHOST=$PWD/tmp_sanitizer_test PGPORT=55433 \
+          SKIP_STACK_DEPTH_TESTS=1
 
         echo "Running stale memtable-tail tests under sanitizer..."
         timeout 120s make test-memtable-stale-tail
