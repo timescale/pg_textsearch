@@ -2066,6 +2066,59 @@ SQL
         "DROP TABLE public.lifecycle_skipped_detach_target;" >/dev/null
 }
 
+test_cross_owner_partition_detach_reconciliation() {
+    local child_index_oid job_before lineage_before lineage_after
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_cross_owner_detach_root
+    (id integer, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.lifecycle_cross_owner_detach_child
+    PARTITION OF public.lifecycle_cross_owner_detach_root
+    FOR VALUES FROM (0) TO (100);
+CREATE INDEX lifecycle_cross_owner_detach_idx
+    ON public.lifecycle_cross_owner_detach_root USING bm25(body)
+    WITH (text_config = 'english',
+          compaction = 'background',
+          compaction_schedule = '0 0 1 1 *');
+SQL
+    sql_super -c "
+        ALTER TABLE public.lifecycle_cross_owner_detach_child
+          OWNER TO durable_owner_two;" >/dev/null
+    child_index_oid="$(sql_super -c "SELECT indexrelid
+      FROM pg_catalog.pg_index
+      WHERE indrelid =
+            'public.lifecycle_cross_owner_detach_child'::regclass;")"
+    lineage_before="$(sql_super -c "SELECT pg_catalog.substr(
+        option, pg_catalog.length('compaction_lineage=') + 1)
+      FROM pg_catalog.pg_class AS relation
+      CROSS JOIN LATERAL
+        pg_catalog.unnest(relation.reloptions) AS option
+      WHERE relation.oid = ${child_index_oid}
+        AND option OPERATOR(pg_catalog.~~) 'compaction_lineage=%';")"
+    job_before="$(current_generation_job_id "${child_index_oid}")"
+
+    sql_as durable_owner -c "
+        ALTER TABLE public.lifecycle_cross_owner_detach_root
+          DETACH PARTITION public.lifecycle_cross_owner_detach_child;" \
+        >/dev/null 2>&1
+
+    lineage_after="$(sql_super -c "SELECT pg_catalog.substr(
+        option, pg_catalog.length('compaction_lineage=') + 1)
+      FROM pg_catalog.pg_class AS relation
+      CROSS JOIN LATERAL
+        pg_catalog.unnest(relation.reloptions) AS option
+      WHERE relation.oid = ${child_index_oid}
+        AND option OPERATOR(pg_catalog.~~) 'compaction_lineage=%';")"
+    assert_ne "cross-owner detach assigns a fresh lineage" \
+        "${lineage_before}" "${lineage_after}"
+    assert_ne "cross-owner detach replaces the detached workflow" \
+        "${job_before}" "$(current_generation_job_id "${child_index_oid}")"
+
+    sql_super -c "
+        DROP TABLE public.lifecycle_cross_owner_detach_root,
+                   public.lifecycle_cross_owner_detach_child;" >/dev/null
+}
+
 test_partition_detach_lineage() {
     local branch_index_oid concurrent_child_index_oid concurrent_detach_output
     local concurrent_detach_pid concurrent_new_lineage concurrent_old_job
@@ -12160,6 +12213,7 @@ run_test test_partitioned_create_activation
 run_test test_direct_index_partition_attach
 run_test test_reused_intermediate_partition_options
 run_test test_skipped_partition_detach_reconciliation
+run_test test_cross_owner_partition_detach_reconciliation
 run_test test_partition_detach_lineage
 run_test test_partitioned_existing_leaf_reconciliation
 run_test test_create_tracking_reentry
