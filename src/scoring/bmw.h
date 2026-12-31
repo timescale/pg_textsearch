@@ -147,9 +147,10 @@ typedef struct TpBMWFilter
 	bool			   include_zero_scores;
 	/* segment_next may return a document again (unordered prefixes). */
 	bool candidates_may_repeat;
-	/* Zero-score documents with an empty key 0 need a heap recheck. */
-	bool  recheck_empty_field;
-	void *state;
+	/* Zero-score documents with an empty Boolean key need a heap recheck. */
+	bool	  recheck_empty_field;
+	TpFieldId field_id;
+	void	 *state;
 	bool (*memtable_matches)(
 			void *state, TpDataSource *source, ItemPointer ctid);
 	bool (*segment_matches)(

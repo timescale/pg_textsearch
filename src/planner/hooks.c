@@ -6889,6 +6889,40 @@ add_ranked_paths_without_boolean(
 	}
 }
 
+#if PG_VERSION_NUM < 180000
+/*
+ * PG17 has no disabled_nodes path metric.  Infinite costs alone are not a
+ * reliable rejection because user-set cost GUCs can make every alternative
+ * infinite.  Costing marks unsupported BM25 paths with negative selectivity;
+ * discard them before core chooses a cheapest path.  add_path() may already
+ * have pruned the sequential scan in their favor, so the caller re-adds one.
+ */
+static bool
+remove_disabled_bm25_paths(List **paths, Oid bm25_am_oid)
+{
+	List	 *kept = NIL;
+	ListCell *lc;
+	bool	  removed = false;
+
+	foreach (lc, *paths)
+	{
+		Path *path = lfirst(lc);
+
+		if (IsA(path, IndexPath) &&
+			((IndexPath *)path)->indexinfo->relam == bm25_am_oid &&
+			((IndexPath *)path)->indexselectivity < 0.0)
+		{
+			removed = true;
+			continue;
+		}
+		kept = lappend(kept, path);
+	}
+	list_free(*paths);
+	*paths = kept;
+	return removed;
+}
+#endif
+
 /*
  * set_rel_pathlist_hook: Replace BM25 IndexPaths that use the wrong index.
  *
@@ -6939,6 +6973,12 @@ tp_set_rel_pathlist_hook(
 	if (!has_bm25_index)
 		return;
 	add_ranked_paths_without_boolean(root, rel, oids);
+#if PG_VERSION_NUM < 180000
+	if (remove_disabled_bm25_paths(&rel->pathlist, oids->bm25_am_oid) &&
+		rel->rtekind == RTE_RELATION)
+		add_path(rel, create_seqscan_path(root, rel, rel->lateral_relids, 0));
+	remove_disabled_bm25_paths(&rel->partial_pathlist, oids->bm25_am_oid);
+#endif
 	requirements =
 			get_explicit_index_requirements(root, current_planning_context);
 	if (rel->reloptkind == RELOPT_BASEREL && requirements != NIL)

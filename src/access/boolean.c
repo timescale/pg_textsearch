@@ -1105,8 +1105,11 @@ tp_boolean_ranked_segment_matches(
 		{
 			TpBooleanTermCursor *cursor = &filter->cursors[i];
 
-			cursor->initialized = tp_segment_posting_iterator_init(
-					&cursor->iterator, reader, query->terms[i].lexeme);
+			cursor->initialized = tp_segment_posting_iterator_init_field(
+					&cursor->iterator,
+					reader,
+					query->field_id,
+					query->terms[i].lexeme);
 			/* BMW already retains ranking iterators; do not retain locks. */
 			cursor->iterator.force_copy = true;
 		}
@@ -1343,6 +1346,7 @@ tp_ranked_boolean_filter_create(
 		TSQuery			   query,
 		const char *const *ranking_terms,
 		int				   ranking_term_count,
+		TpFieldId		   field_id,
 		uint16			   field_count,
 		bool			  *recheck)
 {
@@ -1361,12 +1365,14 @@ tp_ranked_boolean_filter_create(
 		*recheck = true;
 	else
 	{
-		filter->query = tp_boolean_extract_terms(query);
-		*recheck	  = filter->query.requires_recheck;
+		filter->query		   = tp_boolean_extract_terms(query);
+		filter->query.field_id = field_id;
+		*recheck			   = filter->query.requires_recheck;
 		predicate->recheck_empty_field =
 				!*recheck &&
 				tp_boolean_negation_needs_recheck(query, field_count);
 	}
+	predicate->field_id = field_id;
 
 	terms	 = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
 	required = palloc(Max(filter->query.term_count, 1) * sizeof(bool));
@@ -1379,17 +1385,19 @@ tp_ranked_boolean_filter_create(
 
 		terms[i] = filter->query.terms[i].lexeme;
 		/* A false predicate under absence proves the term is required. */
-		required[i] = TS_execute_ternary(
+		required[i] = field_id == 0 &&
+					  TS_execute_ternary(
 							  GETQUERY(query),
 							  &requirement,
 							  TS_EXEC_PHRASE_NO_POS,
 							  tp_boolean_without_term) == TS_NO;
 	}
-	predicate->terms			   = terms;
-	predicate->required			   = required;
-	predicate->term_count		   = filter->query.term_count;
-	predicate->include_zero_scores = !tp_boolean_query_implies_terms(
-			query, ranking_terms, ranking_term_count);
+	predicate->terms	  = terms;
+	predicate->required	  = required;
+	predicate->term_count = filter->query.term_count;
+	predicate->include_zero_scores =
+			field_id != 0 || !tp_boolean_query_implies_terms(
+									 query, ranking_terms, ranking_term_count);
 	predicate->state			= filter;
 	predicate->memtable_matches = tp_boolean_ranked_memtable_matches;
 	predicate->segment_matches	= tp_boolean_ranked_segment_matches;
