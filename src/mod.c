@@ -3649,8 +3649,16 @@ tp_vacuum_rewrites_storage(VacuumStmt *stmt)
 static bool
 tp_vacuum_can_maintain_relation(Oid relation_oid)
 {
+	bool	  is_missing = false;
+	AclResult aclresult;
+
+	aclresult = pg_class_aclcheck_ext(
+			relation_oid, GetUserId(), ACL_MAINTAIN, &is_missing);
+	if (is_missing)
+		return false;
+
 	return object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()) ||
-		   tp_can_maintain_relation(relation_oid);
+		   aclresult == ACLCHECK_OK;
 }
 
 static List *
