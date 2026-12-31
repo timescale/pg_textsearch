@@ -1983,15 +1983,21 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 void
 tp_buildempty(Relation index)
 {
-	char  *text_config_name = NULL;
-	double k1;
-	double b;
+	char			  *text_config_name = NULL;
+	double			   k1;
+	double			   b;
+	TpLocalIndexState *index_state;
 
 	tp_build_extract_options(index, &text_config_name, &k1, &b);
 	if (text_config_name != NULL)
 		pfree(text_config_name);
 
+	index_state = tp_create_build_index_state(
+			RelationGetRelid(index),
+			index->rd_index->indrelid,
+			index->rd_createSubid);
 	tp_build_init_metapage(index, INIT_FORKNUM, k1, b);
+	tp_finalize_build_mode(index_state);
 }
 
 /*
