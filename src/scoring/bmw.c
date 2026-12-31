@@ -6,12 +6,16 @@
  */
 #include <postgres.h>
 
+#include <catalog/pg_extension.h>
+#include <commands/extension.h>
 #include <common/hashfn.h>
 #include <float.h>
 #include <math.h>
 #include <miscadmin.h>
+#include <utils/builtins.h>
 #include <utils/hsearch.h>
 #include <utils/memutils.h>
+#include <utils/syscache.h>
 
 #include "access/boolean.h"
 #include "constants.h"
@@ -48,6 +52,49 @@ typedef struct TpQueryTermSeen
 	TpFieldId				field_id;
 } TpQueryTermSeen;
 
+bool
+tp_query_term_limits_enabled(void)
+{
+	HeapTuple tuple;
+	Datum	  version_datum;
+	char	 *installed_version;
+	bool	  isnull;
+	Oid		  extension_oid;
+	int		  binary_major;
+	int		  binary_minor;
+	int		  installed_major;
+	int		  installed_minor;
+	bool	  enabled;
+
+	extension_oid = get_extension_oid("pg_textsearch", true);
+	if (!OidIsValid(extension_oid))
+		return true;
+	tuple = SearchSysCache1(EXTENSIONOID, ObjectIdGetDatum(extension_oid));
+	if (!HeapTupleIsValid(tuple))
+		return true;
+	version_datum = SysCacheGetAttr(
+			EXTENSIONOID, tuple, Anum_pg_extension_extversion, &isnull);
+	if (isnull)
+	{
+		ReleaseSysCache(tuple);
+		return true;
+	}
+	installed_version = TextDatumGetCString(version_datum);
+	enabled			  = sscanf(PG_TEXTSEARCH_VERSION,
+					   "%d.%d",
+					   &binary_major,
+					   &binary_minor) == 2 &&
+			  sscanf(installed_version,
+					 "%d.%d",
+					 &installed_major,
+					 &installed_minor) == 2 &&
+			  binary_major == installed_major &&
+			  binary_minor == installed_minor;
+	pfree(installed_version);
+	ReleaseSysCache(tuple);
+	return enabled;
+}
+
 static void
 check_query_term_limit(const TpScoringQuery *ranking)
 {
@@ -55,6 +102,9 @@ check_query_term_limit(const TpScoringQuery *ranking)
 	int				  distinct	   = 0;
 	uint64			  total		   = 0;
 	const int		  bucket_count = 16384;
+
+	if (!tp_query_term_limits_enabled())
+		return;
 
 	for (uint16 c = 0; c < ranking->clause_count; c++)
 		total += (uint64)Max(ranking->clauses[c].term_count, 0);
@@ -2306,7 +2356,7 @@ tp_score_multi_term_bmw(
 
 	(void)local_state; /* reserved for future use */
 
-	if (term_count > TP_MAX_QUERY_TERMS)
+	if (tp_query_term_limits_enabled() && term_count > TP_MAX_QUERY_TERMS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("BM25 queries support at most %d distinct field-term "
