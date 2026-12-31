@@ -26,6 +26,8 @@
 #define TP_MAX_QUERY_TERMS		  10000
 #define TP_MAX_QUERY_TERM_ENTRIES 20000
 
+extern bool tp_query_term_limits_enabled(void);
+
 /*
  * Top-K min-heap for maintaining threshold during scoring.
  *

@@ -62,7 +62,7 @@ tp_memtable_search(
 				 errmsg("BM25 result batch is too large")));
 
 	entry_count = query_vector->entry_count;
-	if (entry_count > TP_MAX_QUERY_TERMS)
+	if (tp_query_term_limits_enabled() && entry_count > TP_MAX_QUERY_TERMS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("BM25 queries support at most %d distinct field-term "
