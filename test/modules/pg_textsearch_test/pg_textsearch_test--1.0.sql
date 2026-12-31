@@ -29,6 +29,11 @@ RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_cancel'
 LANGUAGE C STRICT PARALLEL UNSAFE;
 
+CREATE FUNCTION pg_textsearch_test_interrupt_holdoff_count()
+RETURNS bigint
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_interrupt_holdoff_count'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
 CREATE FUNCTION pg_textsearch_test_attach_panic(point text DEFAULT NULL)
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_panic'

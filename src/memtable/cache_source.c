@@ -27,6 +27,8 @@
 #include <utils/rel.h>
 
 #include "constants.h"
+#include "debug/injection.h"
+#include "error_cleanup.h"
 #include "index/resolve.h"
 #include "index/source.h"
 #include "index/state.h"
@@ -217,13 +219,13 @@ cache_close(TpDataSource *source)
 	if (cs->holding_cache_lock)
 	{
 		Assert(cs->memtable != NULL);
-		LWLockRelease(&cs->memtable->lock);
+		tp_error_cleanup_lwlock_release(&cs->memtable->lock);
 		cs->holding_cache_lock = false;
 	}
 
 	if (cs->holding_apply_lock)
 	{
-		LWLockRelease(&cs->memtable->apply_lock);
+		tp_error_cleanup_lwlock_release(&cs->memtable->apply_lock);
 		cs->holding_apply_lock = false;
 	}
 
@@ -496,6 +498,7 @@ tp_memtable_cache_source_create_internal(
 			LWLockAcquire(&memtable->lock, LW_SHARED);
 			cs->holding_cache_lock = true;
 		}
+		TP_INJECTION_POINT(TP_INJECTION_CACHE_SOURCE_OPEN);
 
 		/*
 		 * Re-check handle validity under cache.lock SHARED.
@@ -531,9 +534,9 @@ tp_memtable_cache_source_create_internal(
 		if (cs->doclength_table != NULL)
 			dshash_detach(cs->doclength_table);
 		if (cs->holding_cache_lock)
-			LWLockRelease(&memtable->lock);
+			tp_error_cleanup_lwlock_release(&memtable->lock);
 		if (cs->holding_apply_lock)
-			LWLockRelease(&memtable->apply_lock);
+			tp_error_cleanup_lwlock_release(&memtable->apply_lock);
 		if (lock_state_to_release != NULL)
 			tp_release_index_lock(lock_state_to_release);
 		pfree(cs->base.field_stats);
