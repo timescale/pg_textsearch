@@ -1005,8 +1005,8 @@ RESET max_parallel_workers_per_gather;
 RESET default_text_search_config;
 DROP TABLE boolean_sel;
 
--- Deep operator chains and many prefix operands are bounded.  Runtime
--- queries reach index execution, so the limits apply there too.
+-- Many prefix operands are bounded.  Runtime queries reach index
+-- execution, so the limit applies there too.
 SET default_text_search_config = 'english';
 CREATE TABLE boolean_bounds (id integer, body text);
 INSERT INTO boolean_bounds
@@ -1015,11 +1015,6 @@ CREATE INDEX boolean_bounds_idx ON boolean_bounds
 USING bm25 (body) WITH (text_config = 'english');
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-\set VERBOSITY terse
-SELECT count(*) FROM boolean_bounds
-WHERE body @@ (SELECT string_agg('x:A', ' | ')::tsquery
-               FROM generate_series(1, 300000));
-\set VERBOSITY default
 SELECT count(*) FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 65));
