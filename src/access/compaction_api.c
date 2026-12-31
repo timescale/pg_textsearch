@@ -7,7 +7,9 @@
 #include <postgres.h>
 
 #include <access/htup_details.h>
+#include <access/parallel.h>
 #include <access/relation.h>
+#include <access/xact.h>
 #include <access/xlog.h>
 #include <catalog/objectaccess.h>
 #include <catalog/pg_class.h>
@@ -33,6 +35,16 @@ typedef struct TpCompactionTarget
 	RelFileNumber relfilenumber;
 	Oid			  owner_oid;
 } TpCompactionTarget;
+
+void
+tp_check_compaction_parallel_mode(void)
+{
+	if (IsInParallelMode() || IsParallelWorker())
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_TRANSACTION_STATE),
+				 errmsg("bm25 compaction cannot run during a parallel "
+						"operation")));
+}
 
 /*
  * Open a bm25 index by OID, validating that it is in fact a bm25
@@ -236,10 +248,13 @@ PG_FUNCTION_INFO_V1(tp_compact_index);
 Datum
 tp_compact_index(PG_FUNCTION_ARGS)
 {
-	Oid				   indexoid = PG_GETARG_OID(0);
+	Oid				   indexoid;
 	Relation		   index_rel;
 	TpLocalIndexState *index_state;
 	volatile bool	   pass_ran;
+
+	tp_check_compaction_parallel_mode();
+	indexoid = PG_GETARG_OID(0);
 
 	if (RecoveryInProgress())
 		ereport(ERROR,
@@ -296,10 +311,13 @@ PG_FUNCTION_INFO_V1(tp_compact_index_step);
 Datum
 tp_compact_index_step(PG_FUNCTION_ARGS)
 {
-	Oid				   indexoid = PG_GETARG_OID(0);
+	Oid				   indexoid;
 	Relation		   index_rel;
 	TpLocalIndexState *index_state;
 	bool			   pass_ran;
+
+	tp_check_compaction_parallel_mode();
+	indexoid = PG_GETARG_OID(0);
 
 	if (RecoveryInProgress())
 		ereport(ERROR,
@@ -344,16 +362,19 @@ PG_FUNCTION_INFO_V1(tp_compact_index_step_if_current);
 Datum
 tp_compact_index_step_if_current(PG_FUNCTION_ARGS)
 {
-	TpCompactionTarget target = {
+	TpCompactionTarget target;
+	Relation		   index_rel;
+	TpLocalIndexState *volatile index_state = NULL;
+	volatile bool pass_ran;
+
+	tp_check_compaction_parallel_mode();
+	target = (TpCompactionTarget){
 			.index_oid		= PG_GETARG_OID(0),
 			.database_oid	= PG_GETARG_OID(1),
 			.tablespace_oid = PG_GETARG_OID(2),
 			.relfilenumber	= PG_GETARG_OID(3),
 			.owner_oid		= PG_GETARG_OID(4),
 	};
-	Relation index_rel;
-	TpLocalIndexState *volatile index_state = NULL;
-	volatile bool pass_ran;
 
 	if (RecoveryInProgress())
 		ereport(ERROR,
