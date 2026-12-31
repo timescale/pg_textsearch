@@ -66,6 +66,9 @@ tp_string_pool_offset_overflows(uint64 string_pos, uint64 entry_size)
 	((uint32)((uint64)PG_UINT32_MAX / sizeof(TpDictEntry) + 1))
 #define TP_MAX_GROWABLE_CAPACITY (PG_UINT32_MAX - 1)
 
+/* Bound simultaneously open readers and their shared-buffer pins. */
+#define TP_MAX_MERGE_SOURCES 64
+
 static inline bool
 tp_dictionary_offsets_fit(uint32 num_terms)
 {

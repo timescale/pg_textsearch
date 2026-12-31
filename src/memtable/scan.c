@@ -60,7 +60,13 @@ tp_memtable_search(
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("BM25 result batch is too large")));
 
-	entry_count		  = query_vector->entry_count;
+	entry_count = query_vector->entry_count;
+	if (entry_count > TP_MAX_QUERY_TERMS)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("BM25 queries support at most %d distinct field-term "
+						"pairs",
+						TP_MAX_QUERY_TERMS)));
 	query_terms		  = palloc(entry_count * sizeof(char *));
 	query_frequencies = palloc(entry_count * sizeof(int32));
 	entries_ptr		  = TPVECTOR_ENTRIES_PTR(query_vector);

@@ -1590,6 +1590,11 @@ tp_merge_segment_batch(
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("cannot merge %u segments in one batch",
 						num_sources)));
+	if (num_sources > TP_MAX_MERGE_SOURCES)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("cannot merge more than %u segments in one batch",
+						TP_MAX_MERGE_SOURCES)));
 
 	merge_ctx = AllocSetContextCreate(
 			CurrentMemoryContext,
