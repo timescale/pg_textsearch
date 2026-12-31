@@ -220,6 +220,12 @@ tp_rescan_cleanup_results(TpScanOpaque so)
 		so->emitting_zero_tail = false;
 		MemoryContextReset(so->boolean_context);
 	}
+
+	if (so->zero_tail_recheck)
+	{
+		pfree(so->zero_tail_recheck);
+		so->zero_tail_recheck = NULL;
+	}
 }
 
 /* Release decoded clauses, term strings, filters and tokenizer scratch. */
@@ -639,9 +645,10 @@ tp_rescan(
 				pfree(so->boolean_query);
 				so->boolean_query = NULL;
 			}
-			so->is_boolean_scan	 = false;
-			so->boolean_recheck	 = false;
-			so->boolean_field_id = 0;
+			so->is_boolean_scan		= false;
+			so->boolean_recheck		= false;
+			so->boolean_row_recheck = false;
+			so->boolean_field_id	= 0;
 		}
 	}
 
@@ -899,7 +906,7 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 			return false;
 		}
 
-		scan->xs_recheck		= so->boolean_recheck;
+		scan->xs_recheck = so->boolean_recheck || so->boolean_row_recheck;
 		scan->xs_recheckorderby = false;
 		return true;
 	}
@@ -915,8 +922,15 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 			 */
 			if (so->zero_tail != NULL && !so->eof_reached)
 			{
+				if (so->zero_tail_recheck == NULL)
+					so->zero_tail_recheck = MemoryContextAlloc(
+							so->scan_context,
+							so->max_results_used * sizeof(bool));
 				so->result_count = tp_zero_tail_next(
-						so->zero_tail, so->result_ctids, so->max_results_used);
+						so->zero_tail,
+						so->result_ctids,
+						so->zero_tail_recheck,
+						so->max_results_used);
 				so->current_pos = 0;
 				if (so->result_count == 0)
 				{
@@ -1003,8 +1017,10 @@ tp_gettuple(IndexScanDesc scan, ScanDirection dir)
 		break;
 	}
 
-	scan->xs_heaptid		= so->result_ctids[so->current_pos];
-	scan->xs_recheck		= so->boolean_recheck;
+	scan->xs_heaptid = so->result_ctids[so->current_pos];
+	scan->xs_recheck = so->boolean_recheck ||
+					   (so->emitting_zero_tail &&
+						so->zero_tail_recheck[so->current_pos]);
 	scan->xs_recheckorderby = false;
 
 	/* Set ORDER BY distance value */

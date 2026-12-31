@@ -723,6 +723,14 @@ tp_segment_get_fieldnorm(
 	return fieldnorm;
 }
 
+/* Only a document with no indexed term in the field encodes norm 0. */
+bool
+tp_segment_field_is_empty(
+		TpSegmentReader *reader, TpFieldId field_id, uint32 doc_id)
+{
+	return tp_segment_get_fieldnorm(reader, field_id, doc_id) == 0;
+}
+
 void
 tp_segment_read_field_stats(
 		TpSegmentReader		*reader,
