@@ -105,8 +105,9 @@ tp_memtable_search(
 	}
 
 	/* Allocate result arrays in scan context */
-	oldcontext		 = MemoryContextSwitchTo(so->scan_context);
-	so->result_ctids = palloc(max_results * sizeof(ItemPointerData));
+	oldcontext		  = MemoryContextSwitchTo(so->scan_context);
+	so->result_ctids  = palloc(max_results * sizeof(ItemPointerData));
+	so->result_scores = palloc(max_results * sizeof(float4));
 	/* Initialize to invalid TIDs for safety */
 	memset(so->result_ctids, 0, max_results * sizeof(ItemPointerData));
 	MemoryContextSwitchTo(oldcontext);
@@ -125,7 +126,7 @@ tp_memtable_search(
 			entry_count,
 			max_results,
 			so->result_ctids,
-			&so->result_scores,
+			so->result_scores,
 			filter,
 			&so->zero_tail);
 

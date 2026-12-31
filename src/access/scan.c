@@ -566,6 +566,10 @@ tp_beginscan(Relation index, int nkeys, int norderbys)
 			so->scan_context,
 			"Tapir Boolean Scan Context",
 			ALLOCSET_DEFAULT_SIZES);
+	so->scoring_context = AllocSetContextCreate(
+			so->scan_context,
+			"Tapir Scoring Execution Context",
+			ALLOCSET_DEFAULT_SIZES);
 	so->multifield_context = AllocSetContextCreate(
 			so->scan_context,
 			"Tapir Typed Query Context",
@@ -619,6 +623,10 @@ tp_rescan(
 		/* Release scratch allocations from the previous Boolean execution. */
 		MemoryContextReset(so->boolean_context);
 
+		/* Release scratch allocations from the previous scoring execution. */
+		so->query_vector = NULL;
+		MemoryContextReset(so->scoring_context);
+
 		/* Drop the emitted-CTID dedup set from any prior scan */
 		tp_returned_ctids_reset(so);
 
@@ -626,7 +634,6 @@ tp_rescan(
 		so->current_pos	 = 0;
 		so->result_count = 0;
 		so->eof_reached	 = false;
-		so->query_vector = NULL;
 		/*
 		 * NULL orderbys restart the scan with its previous ORDER BY keys, so
 		 * keep their decoded typed query; only replacements discard it.
@@ -689,10 +696,6 @@ tp_endscan(IndexScanDesc scan)
 		if (so->scan_context)
 			MemoryContextDelete(so->scan_context);
 
-		/* Free query vector if it was allocated */
-		if (so->query_vector)
-			pfree(so->query_vector);
-
 		pfree(so);
 		scan->opaque = NULL;
 	}
@@ -724,6 +727,7 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	tp_scoring_passes++;
 
 	Assert(so->scan_context != NULL);
+	Assert(so->scoring_context != NULL);
 
 	/* Clean up previous results */
 	if (so->result_ctids || so->result_scores)
@@ -751,6 +755,8 @@ tp_execute_scoring_query(IndexScanDesc scan)
 
 	so->result_count = 0;
 	so->current_pos	 = 0;
+	so->query_vector = NULL;
+	MemoryContextReset(so->scoring_context);
 
 	if (scan->numberOfKeys > 0 &&
 		(so->boolean_query == NULL || so->boolean_query->size == 0))
@@ -781,6 +787,7 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	{
 		int			  max_results;
 		MemoryContext oldcontext;
+		MemoryContext scoring_oldcontext;
 
 		max_results		 = so->limit > 0 ? so->limit : tp_default_limit;
 		oldcontext		 = MemoryContextSwitchTo(so->scan_context);
@@ -789,13 +796,15 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		MemoryContextSwitchTo(oldcontext);
 
 		tp_bind_multifield_filter(so);
-		so->result_count = tp_score_filtered_bmw(
-				index_state,
-				scan->indexRelation,
-				&so->multifield_query,
-				max_results,
-				so->result_ctids,
-				so->multifield_result_scores);
+		scoring_oldcontext = MemoryContextSwitchTo(so->scoring_context);
+		so->result_count   = tp_score_filtered_bmw(
+				  index_state,
+				  scan->indexRelation,
+				  &so->multifield_query,
+				  max_results,
+				  so->result_ctids,
+				  so->multifield_result_scores);
+		MemoryContextSwitchTo(scoring_oldcontext);
 
 		so->current_pos		 = 0;
 		so->max_results_used = max_results;
@@ -808,10 +817,13 @@ tp_execute_scoring_query(IndexScanDesc scan)
 
 	if (!query_vector && so->query_text)
 	{
+		MemoryContext oldcontext;
+
 		/*
 		 * We have a text query - tokenize it with the scanned index's own
 		 * configuration; its name need not resolve back to this index.
 		 */
+		oldcontext	 = MemoryContextSwitchTo(so->scoring_context);
 		query_vector = tp_index_text_to_vector(
 				scan->indexRelation,
 				tp_get_qualified_index_name(scan->indexRelation),
@@ -823,6 +835,7 @@ tp_execute_scoring_query(IndexScanDesc scan)
 
 		/* Store the converted vector for this query execution */
 		so->query_vector = query_vector;
+		MemoryContextSwitchTo(oldcontext);
 	}
 
 	if (!query_vector)
@@ -833,7 +846,14 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	}
 
 	/* Find documents matching the query using posting lists */
-	return tp_memtable_search(scan, index_state, query_vector);
+	{
+		bool		  result;
+		MemoryContext oldcontext = MemoryContextSwitchTo(so->scoring_context);
+
+		result = tp_memtable_search(scan, index_state, query_vector);
+		MemoryContextSwitchTo(oldcontext);
+		return result;
+	}
 }
 
 /*
