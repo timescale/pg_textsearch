@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798700412080,
+  "lastUpdate": 1798700418006,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "cranfield Benchmarks": [
@@ -313559,6 +313559,98 @@ window.BENCHMARK_DATA = {
           {
             "name": "wikipedia_concurrent (0 docs) - Weighted Throughput (avg ms/query)",
             "value": 0.77,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "c442267aea238a8ffdf055b77176d0a5850b129c",
+          "message": "Leave tied BM25 scores unordered (#697)\n\nSince #656, every segment document entering the top-k heap had its CTID\nlooked up so that equal scores could be ordered by CTID across sources.\nThat costs two buffer reads per insertion, thousands per query. It made\n`ORDER BY score, id LIMIT 20` on MS MARCO 9–14% slower than 1.5.1.\n\nThis PR leaves equal scores unordered instead:\n\n- A full top-k heap admits only a strictly higher score; ties never\nevict.\n- Segment entries resolve their CTID when their segment finishes\nscoring, so there are at most k lookups per segment.\n- The single-field and weighted scorers skip any block whose bound only\nties the threshold. This replaces the narrower rule from #652.\n- Within a batch, results are still sorted by score, then CTID. Which\ntied rows fill the last `LIMIT` slots depends on scan order.\n\nFor stable paging, add a unique column: `ORDER BY content <@> q, id`.\nThe sort above the scan reads each tied group whole, and re-drives\nde-duplicate by CTID, so every page is exact. The README now says so.\n\nA tie-break only works if equal documents actually tie. The legacy\nfloat4 scorer (untyped `to_bm25query`) summed term contributions in WAND\npivot order, which varies per document, rounding after each addition.\nDocuments with identical contributions could then differ by one ulp in\nthe index while tying under standalone scoring. On MS MARCO, 12 of 3,197\nfilters returned such groups out of `, id` order. Segment pivots are now\nscored in query order, as the typed scorer and the memtable already do.\nLegacy WAND bounds still sum term maxima in cursor order, so they now\ncarry the same roundoff allowance the shallow block bound already had;\notherwise a document could round one ulp above its bound and be pruned.\n\n### Performance\n\nMS MARCO, 8.8M passages, PG18, 4 clients, 1,000 queries, `LIMIT 20`.\nRuns are interleaved and use the same index; mean latency in ms:\n\n| Shape | main | this PR |\n|---|---|---|\n| `ORDER BY score, id` | 8.25 | 7.50 |\n| `ORDER BY score` | 4.40 | 4.22 |\n\n### Tests\n\n- New paging test: 3,000 tied rows across two segments and the memtable,\npaged with `, id`, including pages that force re-drives. Each page must\nmatch the expected order exactly. It fails if the re-drive resumes by\nposition instead of by CTID.\n- New test: 714 identical documents among varying filler, six-term\nquery. On a segment they produced two distinct scores before this change\nand one after.\n- Tests that pinned a tie order now check the row count, the score at\nevery rank, and that each returned CTID carries its oracle score. The\nweighted-scorer validators still fail if CTID resolution is wrong.\n- Binary-only upgrade suites get checked-in patches under\n`test/scripts/binary_upgrade/` making the same relaxations in each\nreleased test suite.\n- Full suite passes on PG17, PG18 and PG19.\n\n\n\n\n- `merge_hot_root` now waits for the cleanup horizon before each VACUUM;\na snapshot-holding backend made it flake in sanitizer CI.\n\n---------\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-31T00:15:22Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/c442267aea238a8ffdf055b77176d0a5850b129c"
+        },
+        "date": 1798700416981,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "wikipedia_concurrent (0 docs) - Index Build Time",
+            "value": 0.887,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - Insert Time",
+            "value": 0.587,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - Concurrent Insert Time",
+            "value": 21596.510875,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 1 Token Query (p50)",
+            "value": 0.37,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 2 Token Query (p50)",
+            "value": 0.69,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 3 Token Query (p50)",
+            "value": 1.06,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 4 Token Query (p50)",
+            "value": 1.28,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 5 Token Query (p50)",
+            "value": 1.57,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 6 Token Query (p50)",
+            "value": 1.87,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 7 Token Query (p50)",
+            "value": 2.19,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - 8+ Token Query (p50)",
+            "value": 3.22,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - Throughput (avg ms/query)",
+            "value": 1.53,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - Weighted Latency (p50, ms)",
+            "value": 1.21,
+            "unit": "ms"
+          },
+          {
+            "name": "wikipedia_concurrent (0 docs) - Weighted Throughput (avg ms/query)",
+            "value": 1.28,
             "unit": "ms"
           }
         ]
