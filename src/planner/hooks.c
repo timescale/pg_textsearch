@@ -532,7 +532,7 @@ reset_field_provider_cache(void)
  * the transitive dependency result by OID.
  */
 static bool
-is_field_provider(Oid funcid, Oid field_oid)
+is_field_provider_walk(Oid funcid, Oid field_oid)
 {
 	FieldProviderEntry *entry;
 	HeapTuple			proc;
@@ -545,6 +545,7 @@ is_field_provider(Oid funcid, Oid field_oid)
 	bool found;
 	bool provides = false;
 
+	check_stack_depth();
 	CHECK_FOR_INTERRUPTS();
 	if (!OidIsValid(funcid) || !OidIsValid(field_oid))
 		return false;
@@ -601,7 +602,7 @@ is_field_provider(Oid funcid, Oid field_oid)
 		CHECK_FOR_INTERRUPTS();
 		if (dep->refclassid == ProcedureRelationId &&
 			(dep->refobjid == field_oid ||
-			 is_field_provider(dep->refobjid, field_oid)))
+			 is_field_provider_walk(dep->refobjid, field_oid)))
 		{
 			provides = true;
 			break;
@@ -612,6 +613,25 @@ is_field_provider(Oid funcid, Oid field_oid)
 	entry = hash_search(field_provider_cache, &funcid, HASH_FIND, NULL);
 	Assert(entry != NULL);
 	entry->state = provides ? FIELD_PROVIDER_YES : FIELD_PROVIDER_NO;
+	return provides;
+}
+
+/* An interrupted walk must not leave entries marked in progress. */
+static bool
+is_field_provider(Oid funcid, Oid field_oid)
+{
+	bool provides;
+
+	PG_TRY();
+	{
+		provides = is_field_provider_walk(funcid, field_oid);
+	}
+	PG_CATCH();
+	{
+		reset_field_provider_cache();
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	return provides;
 }
 
@@ -2311,11 +2331,15 @@ static Oid
 score_plan_column_table(
 		Plan *plan, AttrNumber attno, ScorePlanTableContext *context)
 {
-	ScorePlanColumnKey	  key = {.plan = plan, .attno = attno};
+	ScorePlanColumnKey	  key;
 	ScorePlanColumnEntry *entry;
 	TargetEntry			 *tle;
 	bool				  found;
 
+	/* HASH_BLOBS compares padding bytes too. */
+	memset(&key, 0, sizeof(key));
+	key.plan  = plan;
+	key.attno = attno;
 	CHECK_FOR_INTERRUPTS();
 	entry = hash_search(context->columns, &key, HASH_ENTER, &found);
 	if (found)
