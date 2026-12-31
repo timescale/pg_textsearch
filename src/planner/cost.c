@@ -360,7 +360,12 @@ tp_disable_index_path(
 #endif
 	*indexStartupCost = 0.0;
 	*indexTotalCost	  = get_float8_infinity();
+#if PG_VERSION_NUM >= 180000
 	*indexSelectivity = 1.0;
+#else
+	/* Removed by the pathlist hook after core finishes constructing paths. */
+	*indexSelectivity = -1.0;
+#endif
 	*indexCorrelation = 0.0;
 	*indexPages		  = 0.0;
 }
