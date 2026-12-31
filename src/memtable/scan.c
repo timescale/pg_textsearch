@@ -83,6 +83,7 @@ tp_memtable_search(
 		query_frequencies[i] = (int32)v.frequency;
 	}
 
+	Assert(so->zero_tail == NULL);
 	if (scan->numberOfKeys > 0)
 	{
 		MemoryContextReset(so->boolean_context);
@@ -117,9 +118,12 @@ tp_memtable_search(
 			max_results,
 			so->result_ctids,
 			&so->result_scores,
-			filter);
+			filter,
+			&so->zero_tail);
 
-	MemoryContextReset(so->boolean_context);
+	/* The zero-score tail still needs the filter in boolean_context. */
+	if (so->zero_tail == NULL)
+		MemoryContextReset(so->boolean_context);
 
 	so->result_count	 = result_count;
 	so->current_pos		 = 0;
@@ -132,5 +136,5 @@ tp_memtable_search(
 	pfree(query_terms);
 	pfree(query_frequencies);
 
-	return result_count > 0;
+	return result_count > 0 || so->zero_tail != NULL;
 }

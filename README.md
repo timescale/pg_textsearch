@@ -437,7 +437,7 @@ conditions can drive it from matching postings.
 |---|---|
 | Ranked search, small `LIMIT` | BMW can skip noncompetitive blocks |
 | Selective ranked `@@` filter | Can seek to Boolean candidates |
-| Independent or generic ranked `@@` | Ordered scan retains zero-score matches |
+| Independent or generic ranked `@@` | Zero-score matches stream after scored ones |
 | Counts or exhaustive retrieval | Must visit all matching candidates |
 | Phrase, prefix, or weight restriction | May retokenize rows for rechecks |
 | Other filters on a BM25 scan | Post-filtering may require deeper scoring |

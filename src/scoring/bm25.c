@@ -195,7 +195,8 @@ tp_score_documents(
 		int				   max_results,
 		ItemPointer		   result_ctids,
 		float4			 **result_scores,
-		TpBMWFilter		  *filter)
+		TpBMWFilter		  *filter,
+		TpZeroTail		 **zero_tail)
 {
 	float4					avg_doc_len;
 	int32					total_docs;
@@ -214,7 +215,9 @@ tp_score_documents(
 	Assert(query_terms != NULL);
 	Assert(result_ctids != NULL);
 	Assert(result_scores != NULL);
+	Assert(zero_tail != NULL);
 
+	*zero_tail = NULL;
 	if ((query_term_count <= 0 && filter == NULL) || max_results <= 0)
 		return 0;
 
@@ -337,6 +340,14 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
+		if (result_count < max_results)
+			*zero_tail = tp_zero_tail_create(
+					index_relation,
+					snapshot,
+					memtable_src,
+					filter,
+					result_ctids,
+					result_count);
 		if (memtable_src != NULL)
 			tp_source_close(memtable_src);
 		return result_count;
@@ -418,6 +429,14 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
+		if (result_count < max_results)
+			*zero_tail = tp_zero_tail_create(
+					index_relation,
+					snapshot,
+					memtable_src,
+					filter,
+					result_ctids,
+					result_count);
 		if (memtable_src != NULL)
 			tp_source_close(memtable_src);
 		return result_count;

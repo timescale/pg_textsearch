@@ -251,6 +251,53 @@ SELECT array_agg(id ORDER BY id) AS no_rank_matches FROM (
     SELECT id FROM ranked_disjoint_docs WHERE body @@ 'beta'::tsquery
     ORDER BY body <@> to_bm25query('absent', 'ranked_disjoint_idx') LIMIT 10
 ) s;
+-- Zero-score matches stream after the positive ones without re-scoring,
+-- from segments and the memtable.  The sparse prefix drives candidates
+-- through each expansion's postings in turn, so a document holding two
+-- expansions is offered twice and must be returned once.
+CREATE TABLE ranked_tail_docs (id integer PRIMARY KEY, body text);
+INSERT INTO ranked_tail_docs
+SELECT g, 'common'
+          || CASE WHEN g % 10 = 0 THEN ' tailx taily' ELSE '' END
+          || CASE WHEN g % 200 = 0 THEN ' rare' ELSE '' END
+FROM generate_series(1, 600) g;
+CREATE INDEX ranked_tail_idx ON ranked_tail_docs USING bm25(body)
+WITH (text_config = 'simple');
+INSERT INTO ranked_tail_docs
+SELECT g, 'common'
+          || CASE WHEN g % 10 = 0 THEN ' tailx' ELSE '' END
+          || CASE WHEN g = 650 THEN ' rare' ELSE '' END
+FROM generate_series(601, 650) g;
+SET pg_textsearch.default_limit = 8;
+SELECT bm25_debug_scoring_passes(true) >= 0 AS reset_passes;
+SELECT count(*) AS tail_rows, count(DISTINCT id) AS tail_distinct,
+       array_agg(id ORDER BY ord) FILTER (WHERE ord <= 4) AS tail_positives
+FROM (
+    SELECT id, row_number() OVER () AS ord FROM (
+        SELECT id FROM ranked_tail_docs WHERE body @@ 'common'::tsquery
+        ORDER BY body <@> to_bm25query('rare', 'ranked_tail_idx')
+    ) ranked
+) s;
+SELECT bm25_debug_scoring_passes(true) = 1 AS tail_single_pass;
+SELECT count(*) AS prefix_tail_rows, count(DISTINCT id) AS prefix_tail_distinct
+FROM (
+    SELECT id FROM ranked_tail_docs WHERE body @@ 'common & tail:*'::tsquery
+    ORDER BY body <@> to_bm25query('rare', 'ranked_tail_idx')
+) s;
+SET pg_textsearch.default_limit = 1;
+DROP TABLE ranked_tail_docs;
+-- An index created empty has no segments: the tail is memtable-only.
+CREATE TABLE ranked_tail_empty (id integer PRIMARY KEY, body text);
+CREATE INDEX ranked_tail_empty_idx ON ranked_tail_empty USING bm25(body)
+WITH (text_config = 'simple');
+INSERT INTO ranked_tail_empty
+SELECT g, 'common' || CASE WHEN g = 3 THEN ' rare' ELSE '' END
+FROM generate_series(1, 5) g;
+SELECT array_agg(id ORDER BY id) AS memtable_tail FROM (
+    SELECT id FROM ranked_tail_empty WHERE body @@ 'common'::tsquery
+    ORDER BY body <@> to_bm25query('rare', 'ranked_tail_empty_idx')
+) s;
+DROP TABLE ranked_tail_empty;
 SET plan_cache_mode = force_generic_plan;
 PREPARE ranked_disjoint_scan(tsquery) AS
 SELECT id FROM ranked_disjoint_docs WHERE body @@ $1

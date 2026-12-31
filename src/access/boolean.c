@@ -1323,7 +1323,8 @@ tp_ranked_boolean_filter_create(
 			break;
 		}
 	}
-	predicate->reset = tp_boolean_ranked_filter_reset;
+	predicate->candidates_may_repeat = filter->has_prefix;
+	predicate->reset				 = tp_boolean_ranked_filter_reset;
 	return predicate;
 }
 
