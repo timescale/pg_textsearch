@@ -616,6 +616,40 @@ SELECT field_id, populated_docs, total_tokens
 FROM bm25_test_metapage_fields('mf_sparse_mixed_idx') WHERE field_id = 1;
 1|1|1
 DROP TABLE mf_sparse_mixed;
+-- Each field loses exactly its dropped documents' tokens.  Document i has
+-- 41 + 2 * i title and 61 + 4 * i body tokens, lengths no fieldnorm holds
+-- exactly, so the survivors keep 196 title and 308 body tokens (#683).
+CREATE TABLE mf_dead_len (id int, title text, body text);
+CREATE INDEX mf_dead_len_idx ON mf_dead_len USING bm25 (title, body)
+WITH (text_config = 'simple', compaction = 'off');
+NOTICE:  BM25 index build started for relation mf_dead_len_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+INSERT INTO mf_dead_len
+SELECT i, repeat('alpha ', 41 + 2 * i), repeat('beta ', 61 + 4 * i)
+FROM generate_series(1, 4) i;
+SELECT bm25_spill_index('mf_dead_len_idx') > 0;
+t
+INSERT INTO mf_dead_len
+SELECT i, repeat('alpha ', 41 + 2 * i), repeat('beta ', 61 + 4 * i)
+FROM generate_series(5, 8) i;
+SELECT bm25_spill_index('mf_dead_len_idx') > 0;
+t
+BEGIN;
+DELETE FROM mf_dead_len WHERE id % 2 = 0;
+SELECT pg_current_xact_id()::xid AS mf_deleter \gset
+COMMIT;
+SELECT mf_wait_for_horizon(:'mf_deleter');
+
+VACUUM mf_dead_len;
+SELECT bm25_force_merge('mf_dead_len_idx');
+
+SELECT field_id, populated_docs, total_tokens
+FROM bm25_test_metapage_fields('mf_dead_len_idx') ORDER BY field_id;
+0|4|196
+1|4|308
+DROP TABLE mf_dead_len;
 \a
 \t
 DROP FUNCTION bm25_test_segment_format(text, text);

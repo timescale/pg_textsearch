@@ -77,12 +77,27 @@ typedef struct TpPostingMergeSource
 } TpPostingMergeSource;
 
 /*
+ * Token accounting for one field of one source segment, kept until the
+ * posting merge has seen the postings of the source's dead documents.
+ */
+typedef struct TpMergeFieldTokens
+{
+	uint64 total_tokens;   /* The source's total_tokens for the field */
+	uint64 dead_norms;	   /* Decoded fieldnorms of its dead docs */
+	uint64 dead_postings;  /* Frequencies of its dead docs' postings */
+	uint32 live_populated; /* Its live docs with a nonzero norm */
+} TpMergeFieldTokens;
+
+/*
  * Mapping from (source_idx, old_doc_id) -> new_doc_id.
  */
 typedef struct TpMergeDocMapping
 {
 	uint32 **old_to_new; /* old_to_new[src_idx][old_doc_id] = new */
 	int		 num_sources;
+	uint16	 field_count;
+	/* field_tokens[src_idx * field_count + field_id] */
+	TpMergeFieldTokens *field_tokens;
 } TpMergeDocMapping;
 
 /*

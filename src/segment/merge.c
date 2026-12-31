@@ -657,6 +657,16 @@ typedef struct TpDocmapMergeSource
 	bool		  owns_arrays;	/* True if we allocated the arrays */
 } TpDocmapMergeSource;
 
+/* Token accounting for one field of one merge source. */
+static inline TpMergeFieldTokens *
+merge_field_tokens(
+		const TpMergeDocMapping *mapping, int src_idx, TpFieldId field_id)
+{
+	Assert(src_idx >= 0 && src_idx < mapping->num_sources);
+	Assert(field_id < mapping->field_count);
+	return &mapping->field_tokens[src_idx * mapping->field_count + field_id];
+}
+
 /*
  * Build the merged docmap by streaming source arrays in doc ID order.
  * Also builds direct mapping arrays for fast old->new doc_id lookup.
@@ -895,42 +905,34 @@ build_merged_docmap(
 	docmap->field_stats	 = palloc0(field_count * sizeof(TpSegmentFieldStats));
 
 	/*
-	 * Compute merged per-field total_tokens as Σ source per-field
-	 * total_tokens minus a fieldnorm-decoded approximation of
-	 * dead-doc tokens for that field. For all-live sources the
-	 * result is exact (matches the raw sum maintained by the spill
-	 * and build-context paths); for sources with some dead docs the
-	 * quantization error is bounded by the dead contribution only,
-	 * not by the whole segment. Count live nonempty norms exactly:
-	 * a source with none contributes zero, not a quantization residual.
+	 * Record each source's token accounting per field.  The merged
+	 * per-field statistics are summed by set_merged_field_stats() once
+	 * the posting merge has also counted the dead documents' postings.
 	 */
+	mapping->field_count  = field_count;
+	mapping->field_tokens = palloc0(
+			num_sources * field_count * sizeof(TpMergeFieldTokens));
 	{
-		uint64 merged_total_tokens = 0;
 		uint16 f;
 
 		for (f = 0; f < field_count; f++)
 		{
-			uint64 field_total_tokens = 0;
-			uint64 field_populated	  = 0;
-
 			for (i = 0; i < num_sources; i++)
 			{
 				TpDocmapMergeSource *ms			= &msources[i];
 				TpSegmentHeader		*src_header = sources[i].reader->header;
-				uint64				 src_field_total;
-				uint64				 dead_tokens	= 0;
-				uint32				 live_populated = 0;
-				uint32				 d;
+				TpMergeFieldTokens *tokens = merge_field_tokens(mapping, i, f);
+				uint32				d;
 
 				if (field_count == 1)
-					src_field_total = src_header->total_tokens;
+					tokens->total_tokens = src_header->total_tokens;
 				else
 				{
 					TpSegmentFieldStats src_stats;
 
 					tp_segment_read_field_stats(
 							sources[i].reader, f, &src_stats);
-					src_field_total = src_stats.total_tokens;
+					tokens->total_tokens = src_stats.total_tokens;
 				}
 
 				for (d = 0; d < ms->num_docs; d++)
@@ -939,21 +941,12 @@ build_merged_docmap(
 							f, d, ms->num_docs)];
 
 					if (mapping->old_to_new[i][d] == TP_MERGE_DOC_DEAD)
-						dead_tokens += decode_fieldnorm(norm);
+						tokens->dead_norms += decode_fieldnorm(norm);
 					else if (norm != 0)
-						live_populated++;
+						tokens->live_populated++;
 				}
-				field_populated += live_populated;
-				if (live_populated && src_field_total > dead_tokens)
-					field_total_tokens += src_field_total - dead_tokens;
 			}
-
-			docmap->field_stats[f].total_tokens	  = field_total_tokens;
-			docmap->field_stats[f].populated_docs = field_populated;
-			merged_total_tokens += field_total_tokens;
 		}
-
-		docmap->total_tokens = merged_total_tokens;
 	}
 
 	/*
@@ -1001,6 +994,52 @@ build_merged_docmap(
 }
 
 /*
+ * Sum the merged per-field statistics once the posting merge has
+ * counted the dead documents' postings.  Each source adds its
+ * total_tokens minus its dead documents' tokens.  Their fieldnorms
+ * round lengths above 40 tokens down, so subtracting only those would
+ * leave the rest in the merged segment, where it builds up merge after
+ * merge until REINDEX.  The frequencies of their postings add up to
+ * their exact lengths, except where a posting caps a frequency at
+ * PG_UINT16_MAX or a memtable record has a length but no terms.  Both
+ * sums are lower bounds, so take the larger.  Count live nonempty norms
+ * exactly: a source with none contributes zero, not a quantization
+ * residual.
+ */
+static void
+set_merged_field_stats(
+		TpDocMapBuilder *docmap, const TpMergeDocMapping *mapping)
+{
+	uint64 merged_total_tokens = 0;
+	uint16 f;
+
+	for (f = 0; f < mapping->field_count; f++)
+	{
+		uint64 field_total_tokens = 0;
+		uint64 field_populated	  = 0;
+		int	   i;
+
+		for (i = 0; i < mapping->num_sources; i++)
+		{
+			const TpMergeFieldTokens *tokens =
+					merge_field_tokens(mapping, i, f);
+			uint64 dead_tokens =
+					Max(tokens->dead_norms, tokens->dead_postings);
+
+			field_populated += tokens->live_populated;
+			if (tokens->live_populated && tokens->total_tokens > dead_tokens)
+				field_total_tokens += tokens->total_tokens - dead_tokens;
+		}
+
+		docmap->field_stats[f].total_tokens	  = field_total_tokens;
+		docmap->field_stats[f].populated_docs = field_populated;
+		merged_total_tokens += field_total_tokens;
+	}
+
+	docmap->total_tokens = merged_total_tokens;
+}
+
+/*
  * Free merge doc mapping arrays.
  */
 void
@@ -1014,6 +1053,7 @@ free_merge_doc_mapping(TpMergeDocMapping *mapping)
 			pfree(mapping->old_to_new[i]);
 	}
 	pfree((void *)mapping->old_to_new);
+	pfree(mapping->field_tokens);
 }
 
 /*
@@ -1163,14 +1203,10 @@ write_merged_segment_to_sink(
 			sources, num_sources, &doc_mapping, disjoint_sources);
 
 	/*
-	 * build_merged_docmap sets docmap->total_tokens from source
-	 * header.total_tokens minus dead-doc fieldnorm approximations;
-	 * see its comment for the exact-vs-approximate trade-off.  The
-	 * caller's total_tokens parameter is ignored.
+	 * Prepare header placeholder.  The merged total_tokens is set after
+	 * the posting merge, see set_merged_field_stats(), so until then it
+	 * carries the caller's total_tokens.
 	 */
-	total_tokens = docmap->total_tokens;
-
-	/* Prepare header placeholder */
 	memset(&header, 0, sizeof(TpSegmentHeader));
 	header.magic			  = TP_SEGMENT_MAGIC;
 	header.version			  = TP_SEGMENT_FORMAT_VERSION;
@@ -1330,6 +1366,9 @@ write_merged_segment_to_sink(
 
 					if (new_id == TP_MERGE_DOC_DEAD)
 					{
+						merge_field_tokens(
+								&doc_mapping, seg_idx, terms[i].field_id)
+								->dead_postings += bp->frequency;
 						posting_source_advance(&psources[src]);
 						continue;
 					}
@@ -1370,14 +1409,21 @@ write_merged_segment_to_sink(
 					const uint32 *old_to_new = doc_mapping.old_to_new[seg_idx];
 					uint32		  new_id	 = TP_MERGE_DOC_DEAD;
 
-					/* Skip the postings of deleted documents. */
+					/*
+					 * Skip the postings of deleted documents, counting
+					 * the tokens they drop.
+					 */
 					while (!ps->exhausted)
 					{
-						new_id = old_to_new
-								[ps->block_postings[ps->current_in_block]
-										 .doc_id];
+						const TpBlockPosting *bp =
+								&ps->block_postings[ps->current_in_block];
+
+						new_id = old_to_new[bp->doc_id];
 						if (new_id != TP_MERGE_DOC_DEAD)
 							break;
+						merge_field_tokens(
+								&doc_mapping, seg_idx, terms[i].field_id)
+								->dead_postings += bp->frequency;
 						posting_source_advance(ps);
 					}
 
@@ -1424,6 +1470,10 @@ write_merged_segment_to_sink(
 	}
 
 #undef FLUSH_BLOCK
+
+	/* Every dead posting is counted now. */
+	set_merged_field_stats(docmap, &doc_mapping);
+	header.total_tokens = docmap->total_tokens;
 
 	/* Skip index starts here - after all postings */
 	header.skip_index_offset = sink->current_offset;

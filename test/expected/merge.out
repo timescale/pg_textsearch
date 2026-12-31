@@ -361,6 +361,95 @@ RESET pg_textsearch.segments_per_level;
 RESET pg_textsearch.bulk_load_threshold;
 RESET pg_textsearch.memtable_pages_threshold;
 DROP TABLE merge_starve CASCADE;
+-- A merge that drops deleted documents subtracts their exact lengths.
+-- Their fieldnorms round lengths above 40 tokens down, and subtracting
+-- those left the rest in total_len after every such merge (#683).
+SET pg_textsearch.segments_per_level = 64;
+CREATE TABLE merge_dead_len (id integer PRIMARY KEY, content text)
+  WITH (autovacuum_enabled = false);
+CREATE INDEX merge_dead_len_idx ON merge_dead_len USING bm25(content)
+  WITH (text_config='simple');
+NOTICE:  BM25 index build started for relation merge_dead_len_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+-- Document i has 41 + 2 * i tokens, a length no fieldnorm holds exactly.
+INSERT INTO merge_dead_len
+SELECT i, repeat('alpha ', 20 + i) || repeat('beta ', 21 + i)
+FROM generate_series(1, 10) i;
+SELECT bm25_spill_index('merge_dead_len_idx') > 0 AS dead_len_first_spill;
+ dead_len_first_spill 
+----------------------
+ t
+(1 row)
+
+INSERT INTO merge_dead_len
+SELECT i, repeat('alpha ', 20 + i) || repeat('beta ', 21 + i)
+FROM generate_series(11, 20) i;
+SELECT bm25_spill_index('merge_dead_len_idx') > 0 AS dead_len_second_spill;
+ dead_len_second_spill 
+-----------------------
+ t
+(1 row)
+
+BEGIN;
+DELETE FROM merge_dead_len WHERE id % 2 = 0;
+SELECT set_config('merge.deleting_xid', pg_current_xact_id()::text, false)
+       IS NOT NULL AS recorded;
+ recorded 
+----------
+ t
+(1 row)
+
+COMMIT;
+-- VACUUM keeps the deleted rows while another backend in this database,
+-- such as an autovacuum worker running ANALYZE, can still see them.  Wait
+-- until no other backend's xmin or running XID precedes the DELETE.
+DO $$
+DECLARE
+    deleting xid := current_setting('merge.deleting_xid')::xid8::xid;
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT 1
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleting) OR
+                   age(backend_xid) >= age(deleting))
+        );
+        IF clock_timestamp() >= deadline THEN
+            RAISE EXCEPTION 'timed out waiting for older snapshots';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END
+$$;
+VACUUM merge_dead_len;
+SELECT bm25_force_merge('merge_dead_len_idx');
+ bm25_force_merge 
+------------------
+ 
+(1 row)
+
+DO $$
+DECLARE
+    dump text := bm25_dump_index('merge_dead_len_idx')::text;
+    live_len bigint := (SELECT sum(41 + 2 * id) FROM merge_dead_len);
+BEGIN
+    IF dump !~ E'total_docs: 10\n' THEN
+        RAISE EXCEPTION 'force merge kept the deleted documents: %', dump;
+    END IF;
+    IF dump !~ (E'total_len: ' || live_len || E'\n') THEN
+        RAISE EXCEPTION 'total_len is %, the live documents have % tokens',
+                        substring(dump FROM 'total_len: ([0-9]+)'), live_len;
+    END IF;
+END
+$$;
+RESET pg_textsearch.segments_per_level;
+DROP TABLE merge_dead_len CASCADE;
 -- Cleanup
 DROP TABLE merge_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;
