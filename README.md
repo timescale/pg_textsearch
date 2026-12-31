@@ -104,6 +104,16 @@ LIMIT 5;
 `<@>` returns negative BM25 scores for ascending index scans, so lower scores
 rank first.
 
+Rows with equal scores come back in no particular order, and which of them
+fill the last slots of a `LIMIT` can change between runs. For stable paging,
+add a unique column after the score:
+
+```sql
+SELECT * FROM documents
+ORDER BY content <@> 'database system', id
+LIMIT 20 OFFSET 40;
+```
+
 `<@>` can also score rows outside a BM25 index scan. This is standalone
 scoring; it still uses corpus statistics from the selected BM25 index.
 
