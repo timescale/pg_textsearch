@@ -172,11 +172,11 @@ typedef struct TpBMWFilter
  * For single-term queries, uses block-level upper bounds to skip
  * blocks that cannot contribute to top-k results.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership and is responsible for closing it after BMW
- * returns.  Threading the source in (instead of re-creating it
- * here) avoids a second full chain walk on every query.
+ * `memtable_src` is the already-built source over the memtable (may be
+ * NULL when it is empty).  BMW takes ownership and closes it after the
+ * memtable phase, so segment scoring holds no LWLock.  Threading the
+ * source in (instead of re-creating it here) avoids a second full chain
+ * walk on every query.
  *
  * Returns number of results (up to max_results).
  */
@@ -202,9 +202,7 @@ extern int tp_score_single_term_bmw(
  * For multi-term queries, uses the WAND algorithm with block-level
  * upper bounds to find top-k documents efficiently.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership.
+ * `memtable_src` is as for tp_score_single_term_bmw().
  *
  * Returns number of results (up to max_results).
  */

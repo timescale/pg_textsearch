@@ -1017,6 +1017,11 @@ tp_score_single_term_bmw(
 			&heap, memtable_src, term, idf, k1, b, avg_doc_len, stats, filter);
 	if (filter != NULL)
 		filter->reset(filter->state);
+	if (memtable_src != NULL)
+	{
+		tp_source_close(memtable_src);
+		memtable_src = NULL;
+	}
 
 	/* Score each segment level with BMW */
 	for (uint32 level = 0; level < TP_MAX_LEVELS; level++)
@@ -1050,8 +1055,14 @@ tp_score_single_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
+	if (filter != NULL && filter->include_zero_scores &&
+		BlockNumberIsValid(snapshot->memtable.head_blkno))
+		memtable_src = tp_memtable_chain_source_create_bounded(
+				index, &snapshot->memtable, filter->terms, filter->term_count);
 	fill_zero_score_results(
 			&heap, index, snapshot, memtable_src, stats, filter);
+	if (memtable_src != NULL)
+		tp_source_close(memtable_src);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);
@@ -2367,6 +2378,11 @@ tp_score_multi_term_bmw(
 			filter);
 	if (filter != NULL)
 		filter->reset(filter->state);
+	if (memtable_src != NULL)
+	{
+		tp_source_close(memtable_src);
+		memtable_src = NULL;
+	}
 
 	/* Score each segment with block-based BMW */
 	for (uint32 level = 0; level < TP_MAX_LEVELS; level++)
@@ -2406,8 +2422,14 @@ tp_score_multi_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
+	if (filter != NULL && filter->include_zero_scores &&
+		BlockNumberIsValid(snapshot->memtable.head_blkno))
+		memtable_src = tp_memtable_chain_source_create_bounded(
+				index, &snapshot->memtable, filter->terms, filter->term_count);
 	fill_zero_score_results(
 			&heap, index, snapshot, memtable_src, stats, filter);
+	if (memtable_src != NULL)
+		tp_source_close(memtable_src);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);

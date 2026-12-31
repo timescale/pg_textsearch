@@ -760,8 +760,14 @@ tp_execute_scoring_query(IndexScanDesc scan)
 	}
 
 	/*
-	 * Tokenize before taking the index lock: tokenizing reads catalogs.
+	 * No per-index LWLock here: scoring reads one statement-level snapshot
+	 * of the memtable endpoint and segment roots (captured atomically under
+	 * the metapage buffer lock), and deferred reclaim keeps its pages valid
+	 * while this transaction's snapshot can see them.  Holding the LWLock
+	 * would also hold off interrupts and queue spills, and the readers
+	 * behind them, for the whole pass.
 	 */
+
 	if (!so->is_multifield_query)
 	{
 		/* Use the original query vector or create one from text */
@@ -798,9 +804,6 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		}
 	}
 
-	/* Keep the memtable and segment-root snapshot in one index state. */
-	tp_acquire_index_lock(index_state, LW_SHARED);
-
 	if (so->is_multifield_query)
 	{
 		int			  max_results;
@@ -827,7 +830,6 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		so->current_pos		 = 0;
 		so->max_results_used = max_results;
 		success				 = so->result_count > 0;
-		tp_release_index_lock(index_state);
 		return success;
 	}
 
@@ -838,9 +840,6 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		success = tp_memtable_search(scan, index_state, query_vector);
 		MemoryContextSwitchTo(oldcontext);
 	}
-
-	/* Release the lock - we've extracted all CTIDs we need */
-	tp_release_index_lock(index_state);
 
 	return success;
 }

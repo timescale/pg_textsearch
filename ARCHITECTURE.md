@@ -133,9 +133,12 @@ worker threshold before the following flush check.
 
 A primary reader uses the memtable cache only when its physical relation file
 and applied endpoint match the captured chain. It holds the cache apply lock
-in shared mode for that scoring call to prevent catch-up from changing the
-view. Otherwise it reads the bounded on-disk chain. Reads discard caches from
-rolled-back relation files even when the restored chain is empty.
+in shared mode while it scores the memtable, so catch-up cannot change the
+view. A single-query ranked scan releases it before scoring segments; a
+multi-field `bm25_query` scan holds it, and the per-index LWLock, until
+scoring ends. Otherwise the reader uses the bounded on-disk chain. Reads
+discard caches from rolled-back relation files even when the restored chain is
+empty.
 Readers of an already matching cache share that lock without exclusive
 catch-up admission. The first ranked source also supplies the snapshot's
 corpus totals, avoiding a separate memtable walk.
@@ -563,9 +566,13 @@ started before publication finish from their copied old roots; later scans
 copy the new roots. Standby discovery holds the metapage buffer share lock, so
 replay cannot expose a metapage/link mixture while roots are being copied.
 
-The existing `LW_SHARED` lifetime of ranked index scans was not shortened.
-Readers and inserts continue during the long build phase, but fair admission
-can briefly gate new shared acquirers while publication waits. Inline
+Single-query ranked scans hold no per-index LWLock while they score: they
+read a statement-level snapshot of the memtable endpoint and segment roots,
+and deferred reclaim keeps those pages valid. A multi-field `bm25_query`
+scan reading the memtable cache keeps its cache source, and with it the
+per-index LWLock, open until scoring ends. Readers and inserts continue during
+the long build phase, but fair admission can briefly gate new shared
+acquirers while publication waits. Inline
 compaction is still foreground work: the write transaction that triggers it
 waits for one selection, build, validation, and publication pass to complete.
 Output and tombstone pages are WAL-logged before the later reachability record;
