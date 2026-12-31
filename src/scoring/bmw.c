@@ -58,6 +58,12 @@ check_query_term_limit(const TpScoringQuery *ranking)
 
 	for (uint16 c = 0; c < ranking->clause_count; c++)
 		total += (uint64)Max(ranking->clauses[c].term_count, 0);
+	if (total > TP_MAX_QUERY_TERM_ENTRIES)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("BM25 queries support at most %d analyzed term "
+						"entries across all clauses",
+						TP_MAX_QUERY_TERM_ENTRIES)));
 	if (total <= TP_MAX_QUERY_TERMS)
 		return;
 

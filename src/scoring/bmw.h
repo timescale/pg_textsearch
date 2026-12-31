@@ -23,7 +23,8 @@
 #include "segment/segment.h"
 
 /* Bound per-query iterator and WAND work across all weighted clauses. */
-#define TP_MAX_QUERY_TERMS 10000
+#define TP_MAX_QUERY_TERMS		  10000
+#define TP_MAX_QUERY_TERM_ENTRIES 20000
 
 /*
  * Top-K min-heap for maintaining threshold during scoring.
