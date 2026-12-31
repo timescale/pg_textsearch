@@ -6,6 +6,7 @@
  */
 #include <postgres.h>
 
+#include <access/xlog.h>
 #include <float.h>
 #include <math.h>
 #include <miscadmin.h>
@@ -506,11 +507,12 @@ fill_len_norms(float4 *len_norms, float4 b, float4 avg_doc_len)
  * Instead of re-scoring ever larger batches to reach them, the scan pulls
  * them from this cursor, which keeps its position across batches.
  *
- * The memtable is bounded, so its candidates are collected up front and
- * its source is released with the scoring pass.  Segments are read
- * lazily from the scoring snapshot; between batches an open reader keeps
- * only its header pin, never a content lock or the per-index LWLock.  Memory
- * is bounded by the positive results plus the memtable's candidates.
+ * The memtable is bounded, so its candidates are collected right after
+ * the memtable phase and its source is released before segments.
+ * Segments are read lazily from the scoring snapshot; between batches an
+ * open reader keeps only its header pin, never a content lock or the
+ * per-index LWLock.  Memory is bounded by the positive results plus the
+ * memtable's candidates.
  */
 struct TpZeroTail
 {
@@ -560,20 +562,26 @@ zero_tail_memtable_document(ItemPointer ctid, void *arg)
 	return true;
 }
 
-TpZeroTail *
-tp_zero_tail_create(
+/*
+ * Start the tail after the memtable phase, while the heap holds only
+ * memtable results.  If they already fill it, no zero score can place.
+ * Capture the pass's roots so the caller can release the memtable source
+ * before scoring segments; zero_tail_finish() collects memtable candidates
+ * only if the segments leave room.
+ */
+static TpZeroTail *
+zero_tail_begin(
 		Relation					  index,
 		const TpSegmentGraphSnapshot *snapshot,
-		TpDataSource				 *memtable_src,
 		TpBMWFilter					 *filter,
-		const ItemPointerData		 *positives,
-		int							  positive_count)
+		const TpTopKHeap			 *heap)
 {
 	HASHCTL		  hash_ctl = {0};
 	TpZeroTail	 *tail;
 	MemoryContext old;
 
-	if (filter == NULL || !filter->include_zero_scores)
+	if (filter == NULL || !filter->include_zero_scores ||
+		heap->size >= heap->capacity)
 		return NULL;
 
 	/* The cursor lives exactly as long as the filter it drives. */
@@ -599,23 +607,15 @@ tp_zero_tail_create(
 	hash_ctl.hcxt	   = CurrentMemoryContext;
 	tail->excluded	   = hash_create(
 			"BM25 zero-score tail",
-			Max(positive_count, 128),
+			Max(heap->size, 128),
 			&hash_ctl,
 			HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	for (int i = 0; i < positive_count; i++)
-		hash_search(tail->excluded, &positives[i], HASH_ENTER, NULL);
+	for (int i = 0; i < heap->size; i++)
+		hash_search(tail->excluded, &heap->ctids[i], HASH_ENTER, NULL);
 
 	tail->memtable_capacity = 64;
 	tail->memtable_ctids	= palloc(
 			   tail->memtable_capacity * sizeof(ItemPointerData));
-	if (memtable_src != NULL)
-	{
-		TpZeroTailMemtable walk = {.tail = tail, .source = memtable_src};
-
-		tp_source_foreach_document(
-				memtable_src, zero_tail_memtable_document, &walk);
-		filter->reset(filter->state);
-	}
 	MemoryContextSwitchTo(old);
 	return tail;
 }
@@ -635,6 +635,48 @@ zero_tail_release_segment(TpZeroTail *tail)
 		pfree(tail->returned_docs);
 		tail->returned_docs = NULL;
 	}
+}
+
+/*
+ * After the segment phase, with CTIDs resolved: keep the tail only if the
+ * positive results still leave room.  The heap never filled, so it holds
+ * every positive; the filter's other memtable documents are exactly the
+ * memtable's zero-score candidates.  Reopen the captured memtable endpoint
+ * to collect them.  A discarded tail is released with the filter's context.
+ */
+static TpZeroTail *
+zero_tail_finish(
+		TpZeroTail		  *tail,
+		const TpTopKHeap  *heap,
+		TpLocalIndexState *local_state)
+{
+	TpDataSource *memtable_src;
+	MemoryContext old;
+
+	if (tail == NULL || heap->size >= heap->capacity)
+		return NULL;
+	for (int i = 0; i < heap->size; i++)
+		hash_search(tail->excluded, &heap->ctids[i], HASH_ENTER, NULL);
+
+	memtable_src = tp_memtable_source_create_for_snapshot(
+			local_state,
+			tail->index,
+			&tail->snapshot->memtable,
+			RecoveryInProgress(),
+			tail->filter->terms,
+			tail->filter->term_count);
+	if (memtable_src != NULL)
+	{
+		TpZeroTailMemtable walk = {.tail = tail, .source = memtable_src};
+
+		old = MemoryContextSwitchTo(GetMemoryChunkContext(tail));
+		tp_source_foreach_document(
+				memtable_src, zero_tail_memtable_document, &walk);
+		MemoryContextSwitchTo(old);
+		tail->filter->reset(tail->filter->state);
+		tp_source_close(memtable_src);
+	}
+	return tail;
 }
 
 /*
@@ -1022,12 +1064,12 @@ tp_score_single_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter)
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail)
 {
-	TpTopKHeap heap;
-	int		   result_count;
-
-	(void)local_state; /* reserved for future use */
+	TpTopKHeap	heap;
+	int			result_count;
+	TpZeroTail *tail;
 
 	/* Initialize stats */
 	if (stats)
@@ -1041,6 +1083,11 @@ tp_score_single_term_bmw(
 			&heap, memtable_src, term, idf, k1, b, avg_doc_len, stats, filter);
 	if (filter != NULL)
 		filter->reset(filter->state);
+	tail = zero_tail_begin(index, snapshot, filter, &heap);
+
+	/* A cache-backed source holds LWLocks; release them before segments. */
+	if (memtable_src != NULL)
+		tp_source_close(memtable_src);
 
 	/* Score each segment level with BMW */
 	for (uint32 level = 0; level < TP_MAX_LEVELS; level++)
@@ -1074,6 +1121,7 @@ tp_score_single_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
+	*zero_tail = zero_tail_finish(tail, &heap, local_state);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);
@@ -2318,15 +2366,15 @@ tp_score_multi_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter)
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail)
 {
 	TpTopKHeap	  heap;
+	TpZeroTail	 *tail;
 	TpTermState **terms;
 	float4		  len_norms[lengthof(FIELDNORM_DECODE_TABLE)];
 	int			  result_count;
 	int			  i;
-
-	(void)local_state; /* reserved for future use */
 
 	/* Initialize stats */
 	if (stats)
@@ -2381,6 +2429,11 @@ tp_score_multi_term_bmw(
 			filter);
 	if (filter != NULL)
 		filter->reset(filter->state);
+	tail = zero_tail_begin(index, snapshot, filter, &heap);
+
+	/* A cache-backed source holds LWLocks; release them before segments. */
+	if (memtable_src != NULL)
+		tp_source_close(memtable_src);
 
 	/* Score each segment with block-based BMW */
 	for (uint32 level = 0; level < TP_MAX_LEVELS; level++)
@@ -2420,6 +2473,7 @@ tp_score_multi_term_bmw(
 
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
+	*zero_tail = zero_tail_finish(tail, &heap, local_state);
 
 	/* Extract sorted results */
 	result_count = topk_extract_float4(&heap, result_ctids, result_scores);

@@ -170,13 +170,6 @@ typedef struct TpBMWFilter
  */
 typedef struct TpZeroTail TpZeroTail;
 
-extern TpZeroTail *tp_zero_tail_create(
-		Relation					  index,
-		const TpSegmentGraphSnapshot *snapshot,
-		TpDataSource				 *memtable_src,
-		TpBMWFilter					 *filter,
-		const ItemPointerData		 *positives,
-		int							  positive_count);
 extern int
 tp_zero_tail_next(TpZeroTail *tail, ItemPointerData *ctids, int max);
 extern void tp_zero_tail_close(TpZeroTail *tail);
@@ -187,11 +180,15 @@ extern void tp_zero_tail_close(TpZeroTail *tail);
  * For single-term queries, uses block-level upper bounds to skip
  * blocks that cannot contribute to top-k results.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership and is responsible for closing it after BMW
- * returns.  Threading the source in (instead of re-creating it
- * here) avoids a second full chain walk on every query.
+ * `memtable_src` is the already-built source over the memtable (may be
+ * NULL when it is empty).  BMW takes ownership and closes it after the
+ * memtable phase, so segment scoring holds no LWLock.  Threading the
+ * source in (instead of re-creating it here) avoids a second full chain
+ * walk on every query.
+ *
+ * When `filter` admits zero-score documents and the positive results do
+ * not fill the batch, `*zero_tail` receives a cursor over the rest;
+ * otherwise it is set to NULL.
  *
  * Returns number of results (up to max_results).
  */
@@ -209,7 +206,8 @@ extern int tp_score_single_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter);
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail);
 
 /*
  * Score documents using multi-term Block-Max WAND.
@@ -217,9 +215,7 @@ extern int tp_score_single_term_bmw(
  * For multi-term queries, uses the WAND algorithm with block-level
  * upper bounds to find top-k documents efficiently.
  *
- * `memtable_src` is the already-built chain source over the on-disk
- * memtable chain (may be NULL when the chain is empty).  The caller
- * retains ownership.
+ * `memtable_src` and `zero_tail` are as for tp_score_single_term_bmw().
  *
  * Returns number of results (up to max_results).
  */
@@ -239,7 +235,8 @@ extern int tp_score_multi_term_bmw(
 		ItemPointerData				 *result_ctids,
 		float4						 *result_scores,
 		TpBMWStats					 *stats,
-		TpBMWFilter					 *filter);
+		TpBMWFilter					 *filter,
+		TpZeroTail					**zero_tail);
 
 /*
  * Compute block maximum BM25 score from skip entry metadata.
@@ -312,9 +309,8 @@ typedef struct TpSearchQuery
  * document whose upper bound merely equals the current threshold is
  * still scored, because an equal score can win the CTID tie-break.
  *
- * The caller holds the per-index lock at LW_SHARED.  The scorer takes
- * one scoring snapshot and opens its memtable source without a term
- * filter, since every ranked and filter term is read, and closes it
+ * The scorer takes one scoring snapshot and opens its memtable source without
+ * a term filter, since every ranked and filter term is read, and closes it
  * before returning.
  *
  * Writes up to `max_results` results into `result_ctids` /

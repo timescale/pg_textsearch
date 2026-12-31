@@ -317,7 +317,8 @@ tp_score_documents(
 				result_ctids,
 				scores,
 				&stats,
-				filter);
+				filter,
+				zero_tail);
 
 		/* Log BMW stats if enabled */
 		if (tp_log_bmw_stats)
@@ -340,16 +341,6 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
-		if (result_count < max_results)
-			*zero_tail = tp_zero_tail_create(
-					index_relation,
-					snapshot,
-					memtable_src,
-					filter,
-					result_ctids,
-					result_count);
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 
@@ -404,7 +395,8 @@ tp_score_documents(
 				result_ctids,
 				scores,
 				&stats,
-				filter);
+				filter,
+				zero_tail);
 
 		pfree(idfs);
 
@@ -429,16 +421,6 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
-		if (result_count < max_results)
-			*zero_tail = tp_zero_tail_create(
-					index_relation,
-					snapshot,
-					memtable_src,
-					filter,
-					result_ctids,
-					result_count);
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 }
@@ -1148,8 +1130,7 @@ tp_test_score_fields_impl(FunctionCallInfo fcinfo, bool optimized)
 
 	/*
 	 * Hold the per-index shared lock across metapage, memtable and
-	 * segment reads, exactly like the ranked scan path, so a concurrent
-	 * spill cannot publish between them.
+	 * segment reads so a concurrent spill cannot publish between them.
 	 */
 	tp_acquire_index_lock(state, LW_SHARED);
 	if (optimized)
