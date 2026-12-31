@@ -72,7 +72,7 @@
 #include "segment/graph_snapshot.h"
 
 #if PG_VERSION_NUM >= 180000
-PG_MODULE_MAGIC_EXT(.name = "pg_textsearch", .version = "1.7.0");
+PG_MODULE_MAGIC_EXT(.name = "pg_textsearch", .version = "1.8.0-dev");
 #else
 PG_MODULE_MAGIC;
 #endif
@@ -121,6 +121,9 @@ static const relopt_enum_elt_def compaction_mode_options[] =
  * compression improves both size and query performance)
  */
 bool tp_compress_segments = true;
+
+/* Plan BM25 index scans that evaluate text @@ tsquery (1.7 pushdown). */
+bool tp_enable_boolean_pushdown = true;
 
 /*
  * Selectivity-seeded top-K for filtered BM25 search.
@@ -681,6 +684,21 @@ _PG_init(void)
 			&tp_compress_segments,
 			true,		 /* default on - benchmarks show net benefit */
 			PGC_USERSET, /* Can be changed per session */
+			0,
+			NULL,
+			NULL,
+			NULL);
+
+	DefineCustomBoolVariable(
+			"pg_textsearch.enable_boolean_pushdown",
+			"Let BM25 indexes evaluate text @@ tsquery predicates.",
+			"When off, the planner never uses a BM25 index to evaluate "
+			"@@.  A ranked query whose filter implies a ranking term "
+			"scans the index in score order and checks @@ on the heap; "
+			"other @@ queries use non-BM25 plans.  Checked at plan time.",
+			&tp_enable_boolean_pushdown,
+			true,
+			PGC_USERSET,
 			0,
 			NULL,
 			NULL,

@@ -1,6 +1,6 @@
 EXTENSION = pg_textsearch
 EXTVERSION = $(shell awk -F"'" '/default_version/ {print $$2}' pg_textsearch.control)
-DATA = sql/pg_textsearch--1.7.0.sql \
+DATA = sql/pg_textsearch--1.8.0-dev.sql \
        sql/pg_textsearch--0.0.1--0.0.2.sql \
        sql/pg_textsearch--0.0.2--0.0.3.sql \
        sql/pg_textsearch--0.0.3--0.0.4.sql \
@@ -25,7 +25,8 @@ DATA = sql/pg_textsearch--1.7.0.sql \
        sql/pg_textsearch--1.5.0--1.5.1.sql \
        sql/pg_textsearch--1.5.1--1.6.0.sql \
        sql/pg_textsearch--1.6.0--1.6.1.sql \
-       sql/pg_textsearch--1.6.1--1.7.0.sql
+       sql/pg_textsearch--1.6.1--1.7.0.sql \
+       sql/pg_textsearch--1.7.0--1.8.0-dev.sql
 
 # Source files organized by directory
 OBJS = \
@@ -111,7 +112,8 @@ INJECTION_REGRESS = scoring_injection merge_injection compaction_injection \
 	compaction_error_injection cache_error_injection \
 	force_merge_injection segment_reclaim_injection tombstone_bounds_injection \
 	vacuum_rebuild_injection query_hint_roundtrip memtable_stale_tail_injection \
-	standalone_reclaim_injection text_config_remap_injection
+	standalone_reclaim_injection text_config_remap_injection \
+	segment_corruption_injection dsm_failure_injection
 REGRESS += compaction_policy
 REGRESS += partitioned_scoring
 REGRESS += ranked_boolean
@@ -157,6 +159,7 @@ test-injection-shell: test-replication-transport
 	@cd test/scripts && ./alive_bitset_recovery.sh
 	@cd test/scripts && ./parallel_vacuum.sh injection
 	@cd test/scripts && ./standby_reclaim.sh
+	@cd test/scripts && ./dsm_failure.sh
 else
 install-test-injection test-injection-sql test-injection-shell:
 	@echo "PostgreSQL injection points are disabled; skipping $@"

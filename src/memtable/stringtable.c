@@ -19,6 +19,7 @@
 #include "common/hashfn.h"
 #include "common/hashfn_unstable.h"
 #include "debug/injection.h"
+#include "index/registry.h"
 #include "index/state.h"
 #include "memtable/posting.h"
 #include "memtable/stringtable.h"
@@ -139,7 +140,7 @@ tp_string_table_create(dsa_area *area)
 	params.tranche_id		= tp_tranche_id(TP_STRING_HASH_TRANCHE_ID);
 
 	/* Create the dshash table */
-	return dshash_create(area, &params, area);
+	return tp_dshash_create(area, &params, area);
 }
 
 /*
@@ -174,7 +175,7 @@ tp_alloc_string_dsa(dsa_area *area, const char *str, size_t len)
 	dsa_pointer string_dp;
 	char	   *string_data;
 
-	string_dp = dsa_allocate(area, len + 1);
+	string_dp = tp_dsa_allocate(area, len + 1);
 	if (!DsaPointerIsValid(string_dp))
 		elog(ERROR, "Failed to allocate string in DSA");
 
@@ -384,7 +385,7 @@ tp_get_or_create_posting_list(
 		stored_key.len			= term_len;
 		TP_INJECTION_POINT(TP_INJECTION_CACHE_INSERT_TERM);
 		entry = (TpStringHashEntry *)
-				dshash_find_or_insert(string_table, &stored_key, &found);
+				tp_dshash_find_or_insert(string_table, &stored_key, &found);
 		memtable->pending_term_dp	 = InvalidDsaPointer;
 		memtable->pending_posting_dp = InvalidDsaPointer;
 		if (found)

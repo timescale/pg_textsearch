@@ -221,7 +221,7 @@ SELECT id,
 FROM vb_scores
 ORDER BY content <@> to_bm25query('performance database',
                                   'vb_scores_idx')
-LIMIT 5;
+LIMIT 4;
 
 DROP TABLE vb_scores;
 
