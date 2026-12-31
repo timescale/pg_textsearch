@@ -18,6 +18,12 @@ SELECT round(bm25_textarray_bm25query_score(
 FROM XMLTABLE('/a' PASSING (xml '<a/>') COLUMNS v internal PATH 'b') x;
 SELECT bm25_text_bm25query_score(
            'hello', to_bm25query('hello', 'scorer_args_idx'),
+           x.v, 0::int8, a.extra)
+FROM XMLTABLE('/a' PASSING (xml '<a/>') COLUMNS v internal PATH 'b') x
+CROSS JOIN (VALUES (1, '0 0'::oidvector), (2, '1'::oidvector)) a(id, extra)
+ORDER BY a.id;
+SELECT bm25_text_bm25query_score(
+           'hello', to_bm25query('hello', 'scorer_args_idx'),
            x.v, 0::int8, '1'::oidvector)
 FROM XMLTABLE('/a' PASSING (xml '<a/>') COLUMNS v internal PATH 'b') x;
 \set VERBOSITY default
