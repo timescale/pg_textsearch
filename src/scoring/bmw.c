@@ -6,6 +6,7 @@
  */
 #include <postgres.h>
 
+#include <access/xlog.h>
 #include <common/hashfn.h>
 #include <float.h>
 #include <math.h>
@@ -1003,8 +1004,6 @@ tp_score_single_term_bmw(
 	TpTopKHeap heap;
 	int		   result_count;
 
-	(void)local_state; /* reserved for future use */
-
 	/* Initialize stats */
 	if (stats)
 		memset(stats, 0, sizeof(TpBMWStats));
@@ -1056,9 +1055,15 @@ tp_score_single_term_bmw(
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
 	if (filter != NULL && filter->include_zero_scores &&
+		heap.size < heap.capacity &&
 		BlockNumberIsValid(snapshot->memtable.head_blkno))
-		memtable_src = tp_memtable_chain_source_create_bounded(
-				index, &snapshot->memtable, filter->terms, filter->term_count);
+		memtable_src = tp_memtable_source_create_for_snapshot(
+				local_state,
+				index,
+				&snapshot->memtable,
+				RecoveryInProgress(),
+				filter->terms,
+				filter->term_count);
 	fill_zero_score_results(
 			&heap, index, snapshot, memtable_src, stats, filter);
 	if (memtable_src != NULL)
@@ -2316,8 +2321,6 @@ tp_score_multi_term_bmw(
 	int			  result_count;
 	int			  i;
 
-	(void)local_state; /* reserved for future use */
-
 	if (term_count > TP_MAX_QUERY_TERMS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -2423,9 +2426,15 @@ tp_score_multi_term_bmw(
 	/* Resolve CTIDs for segment results before extraction */
 	tp_topk_resolve_ctids(&heap, index);
 	if (filter != NULL && filter->include_zero_scores &&
+		heap.size < heap.capacity &&
 		BlockNumberIsValid(snapshot->memtable.head_blkno))
-		memtable_src = tp_memtable_chain_source_create_bounded(
-				index, &snapshot->memtable, filter->terms, filter->term_count);
+		memtable_src = tp_memtable_source_create_for_snapshot(
+				local_state,
+				index,
+				&snapshot->memtable,
+				RecoveryInProgress(),
+				filter->terms,
+				filter->term_count);
 	fill_zero_score_results(
 			&heap, index, snapshot, memtable_src, stats, filter);
 	if (memtable_src != NULL)
