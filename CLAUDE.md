@@ -115,6 +115,21 @@ make test-local        # run tests with dedicated Postgres instance
 make expected          # generate expected output from test results
 ```
 
+### Valgrind
+```bash
+# Build a USE_VALGRIND server in a new or empty source directory
+.github/scripts/build-postgres-valgrind.sh 18.4 ~/pgbuild-vg ~/pg-vg
+make install PG_CONFIG=~/pg-vg/bin/pg_config
+make test-valgrind PG_CONFIG=~/pg-vg/bin/pg_config VALGRIND_JOBS=8
+make test-valgrind ... VALGRIND_TESTS="preload basic"  # subset
+```
+Expect a ~30x slowdown; the full suite takes hours even when sharded
+(`parallel_build` alone ~1h). Glibc debug symbols must match the
+installed glibc exactly or valgrind refuses to start. Suppressions
+specific to this extension go in `test/valgrind.supp`. CI runs this
+nightly (`valgrind.yml`). Each run leaves logs in its own
+`tmp_valgrind/run-*` directory.
+
 ### Debug Builds
 ```bash
 # Enable debug index dumps (add to Makefile or command line)
@@ -288,6 +303,7 @@ The `benchmarks/` directory contains performance testing tools:
 GitHub Actions workflows:
 - `ci.yml` - Main CI pipeline testing Postgres 17, 18, and 19
 - `sanitizer-build-and-test.yml` - Address sanitizer builds
+- `valgrind.yml` - Nightly SQL suite under Valgrind memcheck
 - `formatting.yml` - Code formatting validation
 - `release.yml` - Automated release workflow
 - `package-release.yml` - Release packaging
