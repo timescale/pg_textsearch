@@ -56,6 +56,8 @@ wait_for_true() {
     done
 
     echo "Timed out waiting for ${description}" >&2
+    cat "${DATA_DIR}/global-gate.out" 2>/dev/null || true
+    cat "${DATA_DIR}/global-vacuum.out" 2>/dev/null || true
     exit 1
 }
 
@@ -153,3 +155,77 @@ if [ "${strong_named_locks}" != "0" ]; then
 fi
 
 echo "VACUUM FULL leaves unauthorized child relations unlocked"
+
+psql_super -c "
+    SELECT pg_catalog.pg_terminate_backend(pid)
+    FROM pg_catalog.pg_stat_activity
+    WHERE application_name IN (
+        'vacuum-full-lock-probe',
+        'vacuum-full-lock-gate');" >/dev/null
+wait "${VACUUM_PID}" 2>/dev/null || true
+wait "${GATE_PID}" 2>/dev/null || true
+VACUUM_PID=
+GATE_PID=
+
+psql_super <<'SQL' >/dev/null
+CREATE TABLE global_vacuum_unauthorized (body text);
+INSERT INTO global_vacuum_unauthorized VALUES ('unauthorized');
+CREATE INDEX global_vacuum_unauthorized_idx
+    ON global_vacuum_unauthorized USING bm25(body)
+    WITH (text_config = 'english');
+CREATE TABLE global_vacuum_authorized (body text);
+INSERT INTO global_vacuum_authorized VALUES ('authorized');
+CREATE INDEX global_vacuum_authorized_idx
+    ON global_vacuum_authorized USING bm25(body)
+    WITH (text_config = 'english');
+GRANT MAINTAIN ON global_vacuum_authorized TO vacuum_lock_user;
+SQL
+authorized_index_oid="$(psql_super -c "
+    SELECT 'global_vacuum_authorized_idx'::regclass::oid;")"
+
+PGAPPNAME=global-vacuum-lock-gate \
+    "${PGBINDIR}/psql" -X -h "${SOCKET_DIR}" -p "${TEST_PORT}" \
+    -d "${TEST_DB}" -v ON_ERROR_STOP=1 \
+    -c "BEGIN;
+        REINDEX INDEX global_vacuum_authorized_idx;
+        SELECT pg_catalog.pg_sleep(120);" \
+    >"${DATA_DIR}/global-gate.out" 2>&1 &
+GATE_PID=$!
+wait_for_true "
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_locks AS lock
+        JOIN pg_catalog.pg_stat_activity AS activity USING (pid)
+        WHERE activity.application_name = 'global-vacuum-lock-gate'
+          AND lock.relation = ${authorized_index_oid}
+          AND lock.mode = 'AccessExclusiveLock'
+          AND lock.granted)" "global VACUUM index gate"
+
+PGAPPNAME=global-vacuum-lock-probe \
+    "${PGBINDIR}/psql" -X -h "${SOCKET_DIR}" -p "${TEST_PORT}" \
+    -U vacuum_lock_user -d "${TEST_DB}" -v ON_ERROR_STOP=1 \
+    -c "VACUUM (FULL, SKIP_LOCKED);" \
+    >"${DATA_DIR}/global-vacuum.out" 2>&1 &
+VACUUM_PID=$!
+wait_for_true "
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_locks AS lock
+        JOIN pg_catalog.pg_stat_activity AS activity USING (pid)
+        WHERE activity.application_name = 'global-vacuum-lock-probe'
+          AND lock.relation = ${authorized_index_oid}
+          AND lock.mode = 'AccessShareLock'
+          AND NOT lock.granted)" "database-wide VACUUM index wait"
+
+unauthorized_locks="$(psql_super -c "
+    SELECT pg_catalog.count(*)
+    FROM pg_catalog.pg_locks AS lock
+    JOIN pg_catalog.pg_stat_activity AS activity USING (pid)
+    WHERE activity.application_name = 'global-vacuum-lock-probe'
+      AND lock.relation = 'global_vacuum_unauthorized'::regclass;")"
+if [ "${unauthorized_locks}" != "0" ]; then
+    echo "Database-wide VACUUM FULL locked an unauthorized BM25 heap" >&2
+    exit 1
+fi
+
+echo "Database-wide VACUUM FULL leaves unauthorized BM25 heaps unlocked"
