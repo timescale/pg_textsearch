@@ -928,4 +928,81 @@ RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE u_b;
 
+-- Unordered Boolean scans are costed from the clause's estimated selectivity:
+-- a rare term plans the BM25 index, a term in half the rows a seq scan.  A
+-- tiny effective_cache_size makes every heap fetch a page read, as on a table
+-- much larger than cache; a fixed 10% estimate would then always seq scan.
+SET default_text_search_config = 'english';
+CREATE TABLE boolean_sel (id int, body text);
+INSERT INTO boolean_sel
+SELECT g, 'row ' || g
+       || CASE WHEN g % 1000 = 0 THEN ' zebra' ELSE '' END
+       || CASE WHEN g % 2 = 0 THEN ' common' ELSE '' END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_idx ON boolean_sel USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel;
+SET max_parallel_workers_per_gather = 0;
+SET effective_cache_size = '8kB';
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery LIMIT 5;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'common'::tsquery;
+SELECT count(*) FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+-- Under a LIMIT, the index's startup cost decides.  It decodes one compact
+-- posting per candidate; charging a share of every index page instead let
+-- a seq scan's short LIMIT prefix win.  Long documents (kept under
+-- ANALYZE's 1 kB width limit) make that share large.
+CREATE TABLE boolean_sel_long (id int, body text);
+INSERT INTO boolean_sel_long
+SELECT g, (SELECT string_agg('f' || i, ' ') FROM generate_series(1, 150) i)
+          || CASE WHEN g % 25 = 0 THEN ' heron' ELSE ' reed' || g % 25 END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_long_idx ON boolean_sel_long USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel_long;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel_long WHERE body @@ 'heron'::tsquery LIMIT 1;
+DROP TABLE boolean_sel_long;
+-- The index answers a phrase with every document holding all its terms
+-- and leaves word positions to the heap recheck, so a phrase scan fetches
+-- the same candidates as the AND of its terms and costs the same.
+CREATE TABLE boolean_sel_phrase (id int, body text);
+INSERT INTO boolean_sel_phrase
+SELECT g, CASE WHEN g % 500 = 0 THEN 'common filler word' || g % 40
+               WHEN g % 2 = 0 THEN 'common middle filler word' || g % 40
+               ELSE 'other word' || g % 40 END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_phrase_idx ON boolean_sel_phrase USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel_phrase;
+CREATE FUNCTION pg_temp.boolean_index_cost(q text) RETURNS float8
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM boolean_sel_phrase '
+                   'WHERE body @@ %L::tsquery', q) INTO plan;
+    RETURN (plan -> 0 -> 'Plan' ->> 'Total Cost')::float8;
+END $$;
+SET enable_seqscan = off;
+SELECT pg_temp.boolean_index_cost('common <-> filler')
+     = pg_temp.boolean_index_cost('common & filler') AS phrase_costs_candidates;
+RESET enable_seqscan;
+SELECT count(*) AS phrase_matches
+FROM boolean_sel_phrase WHERE body @@ 'common <-> filler'::tsquery;
+DROP TABLE boolean_sel_phrase;
+RESET effective_cache_size;
+RESET max_parallel_workers_per_gather;
+RESET default_text_search_config;
+DROP TABLE boolean_sel;
+
 DROP EXTENSION pg_textsearch;
