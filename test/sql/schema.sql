@@ -353,8 +353,8 @@ DROP SCHEMA bm25_renamed;
 -- Parse analysis must not execute user-defined immutable functions in score
 -- operands. Planning the stored query may still fold the function.
 CREATE EXTENSION pg_textsearch;
-CREATE TABLE parse_fold_docs (id integer, body text);
-INSERT INTO parse_fold_docs VALUES (1, 'q'), (2, 'other');
+CREATE TABLE parse_fold_docs (id integer, body text, note text);
+INSERT INTO parse_fold_docs VALUES (1, 'q', 'n'), (2, 'other', 'n');
 CREATE INDEX parse_fold_idx ON parse_fold_docs USING bm25(body)
     WITH (text_config='simple');
 CREATE ROLE parse_fold_user;
@@ -462,10 +462,39 @@ CREATE VIEW parse_fold_user.user_array_operator_view AS
                        ARRAY['q'::parse_fold_ordered_text]
              THEN 'q' ELSE 'z' END,
         'parse_fold_idx') LIMIT 1;
+-- ANY dispatches to the element equality function as well.
+CREATE VIEW parse_fold_user.user_any_operator_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        CASE WHEN 'q'::parse_fold_ordered_text =
+                  ANY (ARRAY['q'::parse_fold_ordered_text])
+             THEN 'q' ELSE 'z' END,
+        'parse_fold_idx') LIMIT 1;
+-- A binary-compatible cast relabels a built-in constant as the user type.
+CREATE VIEW parse_fold_user.user_relabel_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        CASE WHEN ARRAY[('q'::text)::parse_fold_ordered_text] =
+                  ARRAY[('q'::text)::parse_fold_ordered_text]
+             THEN 'q' ELSE 'z' END,
+        'parse_fold_idx') LIMIT 1;
 SET client_min_messages = warning;
 SELECT * FROM parse_fold_user.user_function_view;
 SELECT * FROM parse_fold_user.user_comparator_view;
 SELECT * FROM parse_fold_user.user_array_operator_view;
+SELECT * FROM parse_fold_user.user_any_operator_view;
+SELECT * FROM parse_fold_user.user_relabel_view;
+
+-- Built-in expressions still fold during parse analysis, so a query naming
+-- an index on another column is rejected when the view is created.
+RESET ROLE;
+CREATE INDEX parse_fold_note_idx ON parse_fold_docs USING bm25(note)
+    WITH (text_config='simple');
+SET ROLE parse_fold_user;
+CREATE VIEW parse_fold_user.wrong_column_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(lower('Q'), 'parse_fold_note_idx')
+    LIMIT 1;
 
 -- A stored query may name an index that will be restored later.
 CREATE VIEW parse_fold_user.late_index_view AS

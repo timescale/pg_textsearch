@@ -1148,7 +1148,7 @@ static bool
 parse_fold_object_allowed(Oid classid, Oid objectid, Oid extension_oid)
 {
 	return OidIsValid(objectid) &&
-		   (objectid < FirstNormalObjectId ||
+		   (objectid < FirstGenbkiObjectId ||
 			getExtensionOfObject(classid, objectid) == extension_oid);
 }
 
@@ -1192,6 +1192,45 @@ parse_fold_named_index_exists(FuncExpr *call, BM25OidCache *oids)
 	return OidIsValid(index_oid);
 }
 
+/*
+ * Built-in routines dispatch to the support functions of their argument
+ * types (array and row comparison, casts, domain checks), so every typed
+ * node must produce an allowed type.
+ */
+static bool
+parse_fold_node_type_allowed(Node *node, BM25OidCache *oids)
+{
+	switch (nodeTag(node))
+	{
+	case T_Const:
+	case T_Param:
+	case T_FuncExpr:
+	case T_OpExpr:
+	case T_DistinctExpr:
+	case T_NullIfExpr:
+	case T_ScalarArrayOpExpr:
+	case T_RelabelType:
+	case T_CoerceViaIO:
+	case T_ArrayCoerceExpr:
+	case T_ConvertRowtypeExpr:
+	case T_CollateExpr:
+	case T_CaseExpr:
+	case T_ArrayExpr:
+	case T_RowExpr:
+	case T_CoalesceExpr:
+	case T_MinMaxExpr:
+	case T_FieldSelect:
+	case T_FieldStore:
+	case T_SubscriptingRef:
+	case T_CoerceToDomain:
+	case T_Aggref:
+	case T_WindowFunc:
+		return parse_fold_type_allowed(exprType(node), oids);
+	default:
+		return true;
+	}
+}
+
 /* eval_const_expressions can invoke routines not represented by FuncExpr. */
 static bool
 parse_fold_expression_walker(Node *node, void *context)
@@ -1200,8 +1239,7 @@ parse_fold_expression_walker(Node *node, void *context)
 
 	if (node == NULL)
 		return false;
-	if (IsA(node, Const) &&
-		!parse_fold_type_allowed(((Const *)node)->consttype, oids))
+	if (!parse_fold_node_type_allowed(node, oids))
 		return true;
 	if (IsA(node, FuncExpr))
 	{
@@ -1209,7 +1247,6 @@ parse_fold_expression_walker(Node *node, void *context)
 
 		if (!parse_fold_object_allowed(
 					ProcedureRelationId, call->funcid, oids->extension_oid) ||
-			!parse_fold_type_allowed(call->funcresulttype, oids) ||
 			!parse_fold_named_index_exists(call, oids))
 			return true;
 	}
