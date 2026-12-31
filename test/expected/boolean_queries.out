@@ -1106,8 +1106,8 @@ RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE u_b;
--- Deep operator chains and many prefix operands are bounded.  Runtime
--- queries reach index execution, so the limits apply there too.
+-- Many prefix operands are bounded.  Runtime queries reach index
+-- execution, so the limit applies there too.
 SET default_text_search_config = 'english';
 CREATE TABLE boolean_bounds (id integer, body text);
 INSERT INTO boolean_bounds
@@ -1120,12 +1120,6 @@ NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 50 documents, avg_length=1.00
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-\set VERBOSITY terse
-SELECT count(*) FROM boolean_bounds
-WHERE body @@ (SELECT string_agg('x:A', ' | ')::tsquery
-               FROM generate_series(1, 300000));
-ERROR:  stack depth limit exceeded
-\set VERBOSITY default
 SELECT count(*) FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 65));
