@@ -1805,7 +1805,7 @@ tp_grant_helper_access(const TpCompactionJobObjects *objects, Oid owner_oid)
 	Oid			   save_userid;
 	int			   save_sec_context;
 	int			   save_nestlevel;
-	bool		   spi_connected = false;
+	volatile bool  spi_connected = false;
 	StringInfoData sql;
 	const char	  *owner_name;
 	const char	  *quoted_owner;
@@ -1850,6 +1850,16 @@ tp_grant_helper_access(const TpCompactionJobObjects *objects, Oid owner_oid)
 			save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
 	PG_TRY();
 	{
+		/* Do not invoke user DDL callbacks under the extension owner. */
+		(void)set_config_option(
+				"event_triggers",
+				"off",
+				PGC_SUSET,
+				PGC_S_SESSION,
+				GUC_ACTION_SAVE,
+				true,
+				0,
+				false);
 		if (SPI_connect() != SPI_OK_CONNECT)
 			elog(ERROR, "SPI_connect failed");
 		spi_connected = true;
