@@ -961,11 +961,15 @@ PG_FUNCTION_INFO_V1(tp_force_merge);
 Datum
 tp_force_merge(PG_FUNCTION_ARGS)
 {
-	text	 *index_name_text = PG_GETARG_TEXT_PP(0);
-	char	 *index_name	  = text_to_cstring(index_name_text);
+	text	 *index_name_text;
+	char	 *index_name;
 	Oid		  index_oid;
 	Relation  index_rel;
 	RangeVar *rv;
+
+	tp_check_compaction_parallel_mode();
+	index_name_text = PG_GETARG_TEXT_PP(0);
+	index_name		= text_to_cstring(index_name_text);
 
 	/* Replica is read-only; compaction is primary-only. Standby's
 	 * segments change only via WAL redo. */
