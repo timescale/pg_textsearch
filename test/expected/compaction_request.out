@@ -161,4 +161,30 @@ DROP TABLE final_build_docs CASCADE;
 DROP TABLE manual_docs CASCADE;
 DROP TABLE relopt_docs CASCADE;
 DROP TABLE legacy_off_docs CASCADE;
+-- Internal reloption updates at the internal commits of REINDEX
+-- CONCURRENTLY stay out of an enabled event trigger's command collection.
+CREATE FUNCTION cr_ddl_end() RETURNS event_trigger
+LANGUAGE plpgsql AS $$ BEGIN END $$;
+CREATE EVENT TRIGGER cr_ddl_end ON ddl_command_end
+EXECUTE FUNCTION cr_ddl_end();
+CREATE TABLE cr_evt_docs (id int, body text);
+INSERT INTO cr_evt_docs VALUES (1, 'hello world');
+CREATE INDEX cr_evt_idx ON cr_evt_docs USING bm25 (body)
+WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation cr_evt_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+ALTER TABLE cr_evt_idx SET (compaction = 'background');
+SET client_min_messages = error;
+REINDEX INDEX CONCURRENTLY cr_evt_idx;
+RESET client_min_messages;
+SELECT array_to_string(reloptions, ',') ~ 'compaction_lineage=' AS has_lineage
+FROM pg_class WHERE relname = 'cr_evt_idx';
+has_lineage
+t
+(1 row)
+DROP EVENT TRIGGER cr_ddl_end;
+DROP FUNCTION cr_ddl_end();
+DROP TABLE cr_evt_docs;
 DROP EXTENSION pg_textsearch CASCADE;
