@@ -7571,6 +7571,90 @@ blocker: $(cat "${blocker_output}")"
       public.lifecycle_precommit_admission_docs;" >/dev/null
 }
 
+test_precommit_dependency_queue_nowait() {
+    local holder_pid waiter_pid am_oid lock_count status=0
+    local output="${DATA_DIR}/precommit-dependency-queue.out"
+
+    sql_as durable_owner <<'SQL' >/dev/null
+CREATE TABLE public.lifecycle_dependency_queue_docs (body text);
+CREATE INDEX lifecycle_dependency_queue_idx
+    ON public.lifecycle_dependency_queue_docs USING bm25(body)
+    WITH (text_config = 'english', compaction = 'background',
+          compaction_schedule = '0 0 1 1 *');
+SQL
+    am_oid="$(sql_super -c \
+        "SELECT oid FROM pg_catalog.pg_am WHERE amname = 'bm25';")"
+
+    PGAPPNAME=lifecycle-dependency-queue-holder sql_super -c \
+        "BEGIN;
+         SELECT pg_catalog.pg_get_object_address(
+             'access method', ARRAY['bm25'], ARRAY[]::text[]);
+         SELECT pg_catalog.pg_sleep(60);
+         ROLLBACK;" >"${output}.holder" 2>&1 &
+    holder_pid=$!
+    for _ in $(seq 1 100); do
+        lock_count="$(sql_super -c "
+            SELECT count(*) FROM pg_catalog.pg_locks AS l
+            JOIN pg_catalog.pg_stat_activity AS a USING (pid)
+            WHERE a.application_name = 'lifecycle-dependency-queue-holder'
+              AND l.locktype = 'object'
+              AND l.classid = 'pg_catalog.pg_am'::regclass
+              AND l.objid = ${am_oid} AND l.objsubid = 0
+              AND l.mode = 'AccessShareLock' AND l.granted;")"
+        [ "${lock_count}" != 1 ] || break
+        sleep 0.1
+    done
+    assert_eq "AM object has a compatible holder" 1 "${lock_count}"
+
+    PGAPPNAME=lifecycle-dependency-queue-waiter sql_super -c \
+        "BEGIN; DROP ACCESS METHOD bm25; ROLLBACK;" \
+        >"${output}.waiter" 2>&1 &
+    waiter_pid=$!
+    for _ in $(seq 1 100); do
+        lock_count="$(sql_super -c "
+            SELECT count(*) FROM pg_catalog.pg_locks AS l
+            JOIN pg_catalog.pg_stat_activity AS a USING (pid)
+            WHERE a.application_name = 'lifecycle-dependency-queue-waiter'
+              AND l.locktype = 'object'
+              AND l.classid = 'pg_catalog.pg_am'::regclass
+              AND l.objid = ${am_oid} AND l.objsubid = 0
+              AND l.mode = 'AccessExclusiveLock' AND NOT l.granted;")"
+        [ "${lock_count}" != 1 ] || break
+        sleep 0.1
+    done
+    assert_eq "AM object has a conflicting waiter" 1 "${lock_count}"
+
+    PGOPTIONS="-c statement_timeout=10s" sql_as durable_owner \
+        >"${output}" 2>&1 <<'SQL' || status=$?
+BEGIN;
+INSERT INTO public.lifecycle_dependency_queue_docs VALUES ('first document');
+SELECT bm25_spill_index('public.lifecycle_dependency_queue_idx') > 0;
+INSERT INTO public.lifecycle_dependency_queue_docs VALUES ('second document');
+SELECT bm25_spill_index('public.lifecycle_dependency_queue_idx') > 0;
+SELECT pg_catalog.clock_timestamp() AS commit_started \gset
+COMMIT;
+SELECT pg_catalog.clock_timestamp() - :'commit_started'::timestamptz
+       < interval '900 ms';
+SELECT count(*) FROM public.lifecycle_dependency_queue_docs;
+SQL
+    sql_super -c "SELECT pg_catalog.pg_terminate_backend(pid, 5000)
+        FROM pg_catalog.pg_stat_activity
+        WHERE application_name = 'lifecycle-dependency-queue-waiter';" \
+        >/dev/null
+    wait "${waiter_pid}" || true
+    sql_super -c "SELECT pg_catalog.pg_terminate_backend(pid, 5000)
+        FROM pg_catalog.pg_stat_activity
+        WHERE application_name = 'lifecycle-dependency-queue-holder';" \
+        >/dev/null
+    wait "${holder_pid}" || true
+    [ "${status}" -eq 0 ] ||
+        error "PRE_COMMIT waited behind a queued AM lock: $(cat "${output}")"
+    assert_eq "queued AM lock does not delay PRE_COMMIT or lose rows" \
+        $'t\nt\nt\n2' "$(cat "${output}")"
+    sql_super -c "DROP TABLE public.lifecycle_dependency_queue_docs;" \
+        >/dev/null
+}
+
 test_terminal_grant_reentry_is_rejected() {
     local alter_output
 
@@ -12031,6 +12115,7 @@ run_test test_attached_index_rewrite_preserves_parent_options
 run_test test_lineage_lookup_drop_durable_order
 run_test test_textsearch_extension_dependency_order
 run_test test_precommit_request_admission_nowait
+run_test test_precommit_dependency_queue_nowait
 run_test test_terminal_grant_reentry_is_rejected
 run_test test_post_publication_reindex_defers
 run_test test_post_publication_schedule_override

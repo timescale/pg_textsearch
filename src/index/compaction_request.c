@@ -13,6 +13,7 @@
 #include <access/reloptions.h>
 #include <access/table.h>
 #include <access/xact.h>
+#include <access/xlogutils.h>
 #include <catalog/catalog.h>
 #include <catalog/index.h>
 #include <catalog/indexing.h>
@@ -98,6 +99,78 @@ tp_compaction_dependency_oid_lock_held(Oid bm25_am_oid)
 	return tp_compaction_lock_held(bm25_am_oid, 0, ShareRowExclusiveLock);
 }
 
+/*
+ * Core releases a committed transaction's locks one partition at a time, so
+ * a backend woken by the release of one of its relation locks can still find
+ * the committer holding a compaction lock.  Such a holder has ended its
+ * transaction and will take no further locks, so wait for the release instead
+ * of reporting contention.  Live conflicts still fail fast.
+ */
+#define TP_ENDED_HOLDER_RETRIES	 1000
+#define TP_ENDED_HOLDER_SLEEP_US 1000L
+
+static bool
+tp_compaction_lock_has_conflicting_waiter(
+		const LOCKTAG *tag, LOCKMODE lockmode)
+{
+	LOCKMASK  conflicts = GetLockTagsMethodTable(tag)->conflictTab[lockmode];
+	LockData *locks		= GetLockStatusData();
+	bool	  waiting	= false;
+
+	for (int i = 0; i < locks->nelements; i++)
+	{
+		const LockInstanceData *lock = &locks->locks[i];
+
+		if (lock->waitLockMode != NoLock &&
+			(conflicts & LOCKBIT_ON(lock->waitLockMode)) != 0 &&
+			memcmp(&lock->locktag, tag, sizeof(*tag)) == 0)
+		{
+			waiting = true;
+			break;
+		}
+	}
+	pfree(locks->locks);
+	pfree(locks);
+	return waiting;
+}
+
+static bool
+tp_try_compaction_lock(
+		const LOCKTAG *tag,
+		Oid			   object_id,
+		uint16		   discriminator,
+		LOCKMODE	   lockmode)
+{
+	for (int attempt = 0;; attempt++)
+	{
+		VirtualTransactionId *holders;
+		int					  live_holders;
+
+		if (ConditionalLockDatabaseObject(
+					AccessMethodRelationId,
+					object_id,
+					discriminator,
+					lockmode))
+			return true;
+		holders = GetLockConflicts(tag, lockmode, &live_holders);
+		/* Hot standby returns a reused static array. */
+		if (!InHotStandby)
+			pfree(holders);
+		if (live_holders > 0 || attempt >= TP_ENDED_HOLDER_RETRIES)
+			return false;
+		/*
+		 * Unlike the private tags, the AM object uses mixed lock modes.
+		 * A queued request behind a compatible holder can block us even
+		 * though GetLockConflicts() reports no conflicting grants.
+		 */
+		if (discriminator == 0 &&
+			tp_compaction_lock_has_conflicting_waiter(tag, lockmode))
+			return false;
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(TP_ENDED_HOLDER_SLEEP_US);
+	}
+}
+
 static bool
 tp_take_compaction_lock(
 		Oid object_id, uint16 discriminator, LOCKMODE lockmode, bool nowait)
@@ -108,8 +181,8 @@ tp_take_compaction_lock(
 	if (LockHeldByMe(&tag, lockmode, true))
 		return true;
 	if (nowait)
-		return ConditionalLockDatabaseObject(
-				AccessMethodRelationId, object_id, discriminator, lockmode);
+		return tp_try_compaction_lock(
+				&tag, object_id, discriminator, lockmode);
 	LockDatabaseObject(
 			AccessMethodRelationId, object_id, discriminator, lockmode);
 	return true;
