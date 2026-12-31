@@ -5,9 +5,6 @@
 
 #include <postgres.h>
 
-#include <signal.h>
-#include <unistd.h>
-
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "debug/injection.h"
@@ -16,6 +13,7 @@
 #include "utils/resowner.h"
 
 static uint32 injected_segment_count_limit	   = PG_UINT16_MAX;
+static bool	  injected_cancel_requested		   = false;
 static bool	  injected_reclaim_horizon_held	   = false;
 static bool	  injected_legacy_segment		   = false;
 static uint64 injected_legacy_total_tokens	   = 0;
@@ -53,6 +51,15 @@ tp_injected_segment_count_limit(void)
 	injected_segment_count_limit = PG_UINT16_MAX;
 	TP_INJECTION_POINT(TP_INJECTION_SEGMENT_COUNT_LIMIT);
 	return injected_segment_count_limit;
+}
+
+bool
+tp_injected_segment_read_cancel_requested(void)
+{
+	bool requested = injected_cancel_requested;
+
+	injected_cancel_requested = false;
+	return requested;
 }
 
 /*
@@ -156,8 +163,7 @@ tp_injection_cancel(TP_INJECTION_CALLBACK_ARGS)
 	if (!tp_injection_pid_matches(condition->pid))
 		return;
 
-	if (kill(condition->pid, SIGINT) != 0)
-		elog(ERROR, "could not cancel injection point backend");
+	injected_cancel_requested = true;
 }
 
 void

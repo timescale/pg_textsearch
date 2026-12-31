@@ -152,7 +152,8 @@ SELECT injection_points_detach(
 RESET pg_textsearch.segments_per_level;
 DROP TABLE merge_nested_full CASCADE;
 
--- Cancel after a bounded chunk of a large source array has been read.
+-- Cancel after a large source array is read but before tp_segment_read returns.
+-- The completion point raises a distinct error if the in-read check is absent.
 SET pg_textsearch.memtable_pages_threshold = 0;
 SET pg_textsearch.bulk_load_threshold = 0;
 CREATE TABLE merge_cancel (id integer PRIMARY KEY, content text);
@@ -169,6 +170,8 @@ FROM generate_series(20001, 40000) n;
 SELECT bm25_spill_index('merge_cancel_idx') > 0 AS second_source;
 
 SELECT pg_textsearch_test_attach_cancel('pg-textsearch-segment-read');
+SELECT injection_points_attach(
+           'pg-textsearch-segment-read-complete', 'error');
 DO $$
 BEGIN
     BEGIN
@@ -181,6 +184,7 @@ BEGIN
 END
 $$;
 SELECT injection_points_detach('pg-textsearch-segment-read');
+SELECT injection_points_detach('pg-textsearch-segment-read-complete');
 SELECT bm25_level_counts('merge_cancel_idx') =
            ARRAY[2, 0, 0, 0, 0, 0, 0, 0]
        AS canceled_merge_preserved_sources;
