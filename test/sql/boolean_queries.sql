@@ -819,4 +819,30 @@ RESET enable_seqscan;
 RESET default_text_search_config;
 DROP TABLE u_b;
 
+-- Deep operator chains and many prefix operands are bounded.  Runtime
+-- queries reach index execution, so the limits apply there too.
+SET default_text_search_config = 'english';
+CREATE TABLE boolean_bounds (id integer, body text);
+INSERT INTO boolean_bounds
+SELECT i, 'word' || i FROM generate_series(1, 50) i;
+CREATE INDEX boolean_bounds_idx ON boolean_bounds
+USING bm25 (body) WITH (text_config = 'english');
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+\set VERBOSITY terse
+SELECT count(*) FROM boolean_bounds
+WHERE body @@ (SELECT string_agg('x:A', ' | ')::tsquery
+               FROM generate_series(1, 300000));
+\set VERBOSITY default
+SELECT count(*) FROM boolean_bounds
+WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
+               FROM generate_series(1, 65));
+SELECT count(*) FROM boolean_bounds
+WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
+               FROM generate_series(1, 64));
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_bounds;
+
 DROP EXTENSION pg_textsearch;
