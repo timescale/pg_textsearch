@@ -3054,8 +3054,8 @@ tp_select_force_compaction_plan(
 
 /*
  * Select, build, and publish one bounded compaction pass.  Runtime
- * callers hold the per-index maintenance object lock; CREATE INDEX holds
- * its private per-index lock for the whole build instead, since the
+ * callers hold the per-index maintenance object lock; serial CREATE INDEX
+ * holds its private per-index lock only while running compaction, since the
  * index is not yet visible.
  *
  * Selection and publication preparation take LW_SHARED briefly, output

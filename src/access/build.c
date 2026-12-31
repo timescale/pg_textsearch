@@ -460,9 +460,20 @@ tp_compact_inline(TpLocalIndexState *index_state, Relation index_rel)
 static void
 tp_compact_build_private(TpLocalIndexState *index_state, Relation index_rel)
 {
-	Assert(index_state->lock_held);
-	while (tp_compact_step(index_state, index_rel))
-		CHECK_FOR_INTERRUPTS();
+	Assert(!index_state->lock_held);
+
+	tp_acquire_index_lock(index_state, LW_EXCLUSIVE);
+	PG_TRY();
+	{
+		while (tp_compact_step(index_state, index_rel))
+			CHECK_FOR_INTERRUPTS();
+	}
+	PG_FINALLY();
+	{
+		if (index_state->lock_held)
+			tp_release_index_lock(index_state);
+	}
+	PG_END_TRY();
 }
 
 void
@@ -1846,7 +1857,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		double				 reltuples;
 
 		index_state = build_state;
-		tp_acquire_index_lock(index_state, LW_EXCLUSIVE);
 
 		/* Budget: maintenance_work_mem (in KB) -> bytes */
 		budget = (Size)maintenance_work_mem * 1024L;
@@ -1925,13 +1935,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		result->index_tuples = total_docs;
 
 		record_or_report_build_completion(progress, total_docs, total_len);
-
-		/*
-		 * Release the per-index lock before finalizing.
-		 * Critical for partitioned tables to avoid hitting
-		 * MAX_SIMUL_LWLOCKS limit.
-		 */
-		tp_release_index_lock(index_state);
 
 		/*
 		 * The build output is complete; invalidate the derived runtime
