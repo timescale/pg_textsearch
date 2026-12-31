@@ -23,6 +23,7 @@
 #include <catalog/pg_class.h>
 #include <catalog/pg_class_d.h>
 #include <commands/defrem.h>
+#include <commands/event_trigger.h>
 #include <commands/tablecmds.h>
 #include <common/hashfn.h>
 #include <miscadmin.h>
@@ -531,6 +532,27 @@ tp_new_available_compaction_lineage(Oid heap_oid, Oid owner_oid)
 	} while (true);
 }
 
+/*
+ * Rewrite an index's reloptions on the extension's behalf.  This can run
+ * inside another utility command, including at the internal commits of
+ * REINDEX CONCURRENTLY, so keep it out of that command's event-trigger
+ * collection, as core does for its own internal subcommands.
+ */
+static void
+tp_alter_index_internal(Oid indexoid, List *commands)
+{
+	EventTriggerInhibitCommandCollection();
+	PG_TRY();
+	{
+		AlterTableInternal(indexoid, commands, false);
+	}
+	PG_FINALLY();
+	{
+		EventTriggerUndoInhibitCommandCollection();
+	}
+	PG_END_TRY();
+}
+
 char *
 tp_ensure_index_compaction_lineage(Oid indexoid, bool *created)
 {
@@ -605,7 +627,7 @@ tp_ensure_index_compaction_lineage(Oid indexoid, bool *created)
 			owner_oid, save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
 	PG_TRY();
 	{
-		AlterTableInternal(indexoid, list_make1(cmd), false);
+		tp_alter_index_internal(indexoid, list_make1(cmd));
 		CommandCounterIncrement();
 	}
 	PG_FINALLY();
@@ -746,7 +768,7 @@ tp_reconcile_index_compaction_lineage(Oid indexoid, const char *lineage)
 			owner_oid, save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
 	PG_TRY();
 	{
-		AlterTableInternal(indexoid, list_make1(cmd), false);
+		tp_alter_index_internal(indexoid, list_make1(cmd));
 		CommandCounterIncrement();
 	}
 	PG_FINALLY();
@@ -866,7 +888,7 @@ tp_reconcile_index_compaction_options(
 			owner_oid, save_sec_context | SECURITY_LOCAL_USERID_CHANGE);
 	PG_TRY();
 	{
-		AlterTableInternal(indexoid, commands, false);
+		tp_alter_index_internal(indexoid, commands);
 		CommandCounterIncrement();
 	}
 	PG_FINALLY();
