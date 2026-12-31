@@ -225,6 +225,9 @@ extern void tp_segment_read_compressed_block(
 		uint32			 count,
 		uint8			*dest);
 extern void tp_segment_close(TpSegmentReader *reader);
+extern void tp_segment_release_page_pins(TpSegmentReader *reader);
+extern bool tp_segment_field_is_empty(
+		TpSegmentReader *reader, TpFieldId field_id, uint32 doc_id);
 
 /* Lazy CTID lookup for deferred resolution */
 extern void tp_segment_lookup_ctid(
