@@ -334,11 +334,25 @@ tp_compaction_dispatch_possible(void)
 			AmAutoVacuumWorkerProcess() || tp_dispatch_active);
 }
 
+/*
+ * The bm25 reloptions of an index, or NULL when it has none or belongs to
+ * another access method, whose rd_options have a different layout.
+ */
+static TpOptions *
+tp_index_options(Relation index_rel)
+{
+	if ((index_rel->rd_rel->relkind != RELKIND_INDEX &&
+		 index_rel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX) ||
+		index_rel->rd_indam == NULL || index_rel->rd_indam->ambuild != tp_build)
+		return NULL;
+	return (TpOptions *)index_rel->rd_options;
+}
+
 /* Spill-time compaction policy.  No reloption means inline. */
 int
 tp_index_compaction_mode(Relation index_rel)
 {
-	TpOptions *options = (TpOptions *)index_rel->rd_options;
+	TpOptions *options = tp_index_options(index_rel);
 
 	if (options == NULL)
 		return TP_COMPACTION_INLINE;
@@ -350,7 +364,7 @@ tp_index_compaction_mode(Relation index_rel)
 const char *
 tp_index_compaction_schedule(Relation index_rel)
 {
-	TpOptions *options = (TpOptions *)index_rel->rd_options;
+	TpOptions *options = tp_index_options(index_rel);
 
 	if (options == NULL || options->compaction_schedule_offset == 0)
 		return NULL;
@@ -361,7 +375,7 @@ tp_index_compaction_schedule(Relation index_rel)
 const char *
 tp_index_compaction_lineage(Relation index_rel)
 {
-	TpOptions *options = (TpOptions *)index_rel->rd_options;
+	TpOptions *options = tp_index_options(index_rel);
 
 	if (options == NULL || options->compaction_lineage_offset == 0)
 		return NULL;
