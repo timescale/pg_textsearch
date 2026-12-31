@@ -126,6 +126,15 @@ FROM order_by_results o
 JOIN standalone_results s ON o.id = s.id
 ORDER BY o.id;
 
+-- A query at exactly the distinct-term limit still runs.
+SELECT count(*) AS at_term_limit
+FROM (SELECT 1 FROM articles
+      ORDER BY content <@> to_bm25query(
+          (SELECT string_agg('term' || g, ' ')
+           FROM generate_series(1, 9999) g) || ' database',
+          'articles_tapir_idx')
+      LIMIT 1) s;
+
 -- Reject excessive query fan-out before allocating scoring iterators.
 DO $$
 DECLARE

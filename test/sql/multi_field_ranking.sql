@@ -2916,9 +2916,10 @@ FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
       FROM (SELECT 'bm25_field(''body'',repeat(''x '',150000))' f) f) t;
 SELECT split_part(a, ' ', 1) AS index_rows, a = b AS same_scores
 FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
-      FROM (SELECT format('bm25_field(''body'',%L)', string_agg('w' || g, ' ')
+      FROM (SELECT format('bm25_field(''body'',%L)',
+                          string_agg('w' || g || repeat('q', 115), ' ')
                    || ' x') f
-            FROM generate_series(1,160000) g) f) t;
+            FROM generate_series(1,9000) g) f) t;
 DROP FUNCTION mf_round_scores(bool, text);
 DROP TABLE mf_round;
 
