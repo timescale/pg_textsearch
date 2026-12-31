@@ -10,6 +10,7 @@
 # Cases:
 #   past_end         clause table claims more data than the field provides
 #   overlap          clause text ranges overlap
+#   overlap_many     many large overlapping ranges must reject from headers
 #   unterminated     clause text lacks the required trailing NUL
 #   invalid_field_id field_id = UINT16_MAX
 #   nan_weight       clause weight is not finite
@@ -74,6 +75,9 @@ elif case == "past_end":
     body = payload(GOOD[:1], count=2)
 elif case == "overlap":
     body = payload([GOOD[0], clause(1, 1.0, 4, 4)])
+elif case == "overlap_many":
+    text = b"x" * 16384 + b"\x00"
+    body = payload([clause(0, 1.0, 0, 16384)] * 65535, text)
 elif case == "unterminated":
     body = payload(text=b"alphaxbeta\x00")
 elif case == "invalid_field_id":

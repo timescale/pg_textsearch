@@ -157,10 +157,10 @@ typedef struct TpTextSpan
 
 /* Local helper functions */
 static float4 find_term_frequency_in_arrays(
-		char **doc_terms,
-		int32 *doc_frequencies,
-		int	   doc_term_count,
-		char  *query_lexeme);
+		char	  **doc_terms,
+		int32	   *doc_frequencies,
+		int			doc_term_count,
+		const char *query_lexeme);
 static TpQuery *create_tpquery_versioned(
 		const char *query_text,
 		Oid			index_oid,
@@ -453,6 +453,29 @@ tpquery_validate_v3(TpQuery *tpquery)
 			tpquery_invalid_v3_binary(
 					"typed bm25query text range exceeds payload bounds");
 
+		spans[i].begin = clause.text_offset;
+		spans[i].end   = span_end;
+		if ((i & 0x3f) == 0)
+			CHECK_FOR_INTERRUPTS();
+	}
+
+	qsort(spans, clause_count, sizeof(*spans), tpquery_span_compare);
+	for (uint16 i = 1; i < clause_count; i++)
+	{
+		if (spans[i - 1].end > spans[i].begin)
+			tpquery_invalid_v3_binary(
+					"typed bm25query clause text ranges overlap");
+	}
+
+	for (uint16 i = 0; i < clause_count; i++)
+	{
+		TpQueryClause clause;
+		uint32		  text_end;
+
+		memcpy(&clause, tpquery_v3_clause_ptr(tpquery, i), sizeof(clause));
+		text_end = clause.text_offset + clause.text_len;
+		if ((i & 0x3f) == 0)
+			CHECK_FOR_INTERRUPTS();
 		if (text_base[text_end] != '\0')
 			tpquery_invalid_v3_binary(
 					"typed bm25query clause text is not NUL-terminated");
@@ -464,17 +487,6 @@ tpquery_validate_v3(TpQuery *tpquery)
 				text_base + clause.text_offset,
 				clause.text_len,
 				false);
-
-		spans[i].begin = clause.text_offset;
-		spans[i].end   = span_end;
-	}
-
-	qsort(spans, clause_count, sizeof(*spans), tpquery_span_compare);
-	for (uint16 i = 1; i < clause_count; i++)
-	{
-		if (spans[i - 1].end > spans[i].begin)
-			tpquery_invalid_v3_binary(
-					"typed bm25query clause text ranges overlap");
 	}
 	pfree(spans);
 }
@@ -1971,24 +1983,31 @@ validate_and_open_index(
 }
 
 /*
- * Helper: Find term frequency in document by linear scan of the
- * (terms, frequencies) arrays returned by tp_tokenize_text.
+ * The arrays returned by tp_tokenize_text retain tsvector lexical order.
  */
 static float4
 find_term_frequency_in_arrays(
-		char **doc_terms,
-		int32 *doc_frequencies,
-		int	   doc_term_count,
-		char  *query_lexeme)
+		char	  **doc_terms,
+		int32	   *doc_frequencies,
+		int			doc_term_count,
+		const char *query_lexeme)
 {
-	int i;
+	int lo = 0;
+	int hi = doc_term_count;
 
-	for (i = 0; i < doc_term_count; i++)
+	while (lo < hi)
 	{
-		if (strcmp(doc_terms[i], query_lexeme) == 0)
-			return (float4)doc_frequencies[i];
+		int mid = lo + (hi - lo) / 2;
+		int cmp = strcmp(doc_terms[mid], query_lexeme);
+
+		if (cmp < 0)
+			lo = mid + 1;
+		else
+			hi = mid;
 	}
 
+	if (lo < doc_term_count && strcmp(doc_terms[lo], query_lexeme) == 0)
+		return (float4)doc_frequencies[lo];
 	return 0.0f; /* Term not found */
 }
 
@@ -2121,8 +2140,11 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 	int32				   *doc_frequencies = NULL;
 	int						doc_term_count	= 0;
 	int						raw_doc_length;
-	char				  **query_terms		  = NULL;
-	int32				   *query_frequencies = NULL;
+	char				  **query_terms		   = NULL;
+	int32				   *query_frequencies  = NULL;
+	float4				   *query_tfs		   = NULL;
+	uint32				   *memtable_doc_freqs = NULL;
+	bool				   *needs_doc_freq	   = NULL;
 	TpLocalIndexState	   *index_state;
 	TpDataSource *volatile memtable_src = NULL;
 	float4			  avg_doc_len;
@@ -2410,6 +2432,28 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				&doc_frequencies,
 				&doc_term_count);
 
+		query_tfs		   = palloc0(sizeof(*query_tfs) * query_term_count);
+		memtable_doc_freqs = palloc0(
+				sizeof(*memtable_doc_freqs) * query_term_count);
+		needs_doc_freq = palloc0(sizeof(*needs_doc_freq) * query_term_count);
+		for (q_i = 0; q_i < query_term_count; q_i++)
+		{
+			uint32 cached_doc_freq;
+
+			query_tfs[q_i] = find_term_frequency_in_arrays(
+					doc_terms,
+					doc_frequencies,
+					doc_term_count,
+					query_terms[q_i]);
+			needs_doc_freq[q_i] = query_tfs[q_i] != 0.0f &&
+								  lookup_cached_idf(
+										  cache,
+										  query_terms[q_i],
+										  &cached_doc_freq) < 0.0f;
+			if ((q_i & 0x3ff) == 0)
+				CHECK_FOR_INTERRUPTS();
+		}
+
 		if (query_cache_misses_document_term(
 					cache,
 					query_terms,
@@ -2418,6 +2462,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					doc_frequencies,
 					doc_term_count))
 		{
+			CHECK_FOR_INTERRUPTS();
 			memtable_src = tp_memtable_source_create_for_snapshot(
 					index_state,
 					index_rel,
@@ -2425,6 +2470,51 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					scoring->recovery,
 					NULL,
 					0);
+			for (q_i = 0; q_i < query_term_count; q_i++)
+			{
+				TpPostingData *postings;
+
+				if (!needs_doc_freq[q_i] || memtable_src == NULL)
+					continue;
+				postings = tp_source_get_postings(
+						memtable_src, score_field_id, query_terms[q_i]);
+				if (postings != NULL)
+				{
+					memtable_doc_freqs[q_i] = (uint32)postings->count;
+					tp_source_free_postings(memtable_src, postings);
+				}
+			}
+			if (memtable_src != NULL)
+			{
+				tp_source_close(memtable_src);
+				memtable_src = NULL;
+			}
+			CHECK_FOR_INTERRUPTS();
+		}
+
+		Assert(segment_snapshot->roots_captured);
+		for (q_i = 0; q_i < query_term_count; q_i++)
+		{
+			uint32 segment_doc_freq;
+			uint32 unified_doc_freq;
+
+			if (!needs_doc_freq[q_i])
+				continue;
+			segment_doc_freq = tp_segment_roots_get_doc_freq(
+					index_rel,
+					segment_snapshot->roots,
+					segment_snapshot->root_count,
+					score_field_id,
+					query_terms[q_i]);
+			unified_doc_freq = memtable_doc_freqs[q_i] + segment_doc_freq;
+			if (unified_doc_freq != 0)
+				cache_term_idf(
+						cache,
+						query_terms[q_i],
+						unified_doc_freq,
+						tp_calculate_idf(unified_doc_freq, total_docs));
+			if ((q_i & 0x3f) == 0)
+				CHECK_FOR_INTERRUPTS();
 		}
 
 		/*
@@ -2444,9 +2534,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			float4 tf; /* term frequency in document */
 			float4 term_score;
 
-			/* Find term frequency in the document */
-			tf = find_term_frequency_in_arrays(
-					doc_terms, doc_frequencies, doc_term_count, query_lexeme);
+			tf = query_tfs[q_i];
 
 			if (tf == 0.0f)
 				continue; /* Query term not in document */
@@ -2461,46 +2549,7 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 				idf = lookup_cached_idf(cache, query_lexeme, &cached_doc_freq);
 
 				if (idf < 0.0f)
-				{
-					/* Cache miss - calculate IDF and cache it */
-					uint32 unified_doc_freq	 = 0;
-					uint32 memtable_doc_freq = 0;
-					uint32 segment_doc_freq	 = 0;
-
-					/*
-					 * Phase 4 of issue #374: query the memtable via the
-					 * chain source built above (DSA posting lists are dead
-					 * code in the live path).
-					 */
-					if (memtable_src != NULL)
-					{
-						TpPostingData *postings = tp_source_get_postings(
-								memtable_src, score_field_id, query_lexeme);
-
-						if (postings != NULL)
-						{
-							memtable_doc_freq = (uint32)postings->count;
-							tp_source_free_postings(memtable_src, postings);
-						}
-					}
-
-					Assert(segment_snapshot->roots_captured);
-
-					segment_doc_freq = tp_segment_roots_get_doc_freq(
-							index_rel,
-							segment_snapshot->roots,
-							segment_snapshot->root_count,
-							score_field_id,
-							query_lexeme);
-
-					unified_doc_freq = memtable_doc_freq + segment_doc_freq;
-					if (unified_doc_freq == 0)
-						continue;
-
-					/* Calculate IDF and cache it */
-					idf = tp_calculate_idf(unified_doc_freq, total_docs);
-					cache_term_idf(cache, query_lexeme, unified_doc_freq, idf);
-				}
+					continue;
 			}
 
 			/*
@@ -2533,6 +2582,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 			 * The legacy weight is 1.0, which leaves its sum unchanged.
 			 */
 			result += (float8)term_score * score_weight;
+			if ((q_i & 0x3ff) == 0)
+				CHECK_FOR_INTERRUPTS();
 		}
 
 		/* Clean up */
