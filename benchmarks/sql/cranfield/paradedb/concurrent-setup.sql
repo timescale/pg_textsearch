@@ -73,6 +73,13 @@ SELECT doc_id, title, author, bibliography, content
 FROM cranfield_full_documents
 ORDER BY doc_id;
 
+-- Keep the queries for paradedb/02-queries.sql after the inserts
+CREATE TABLE cranfield_paradedb_queries (
+    query_id INTEGER PRIMARY KEY,
+    query_text TEXT NOT NULL
+);
+INSERT INTO cranfield_paradedb_queries SELECT * FROM cranfield_full_queries;
+
 -- Drop temp tables
 DROP TABLE cranfield_full_documents CASCADE;
 DROP TABLE cranfield_full_queries CASCADE;

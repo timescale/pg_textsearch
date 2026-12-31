@@ -17,6 +17,7 @@
 
 typedef struct TpLocalIndexState TpLocalIndexState;
 struct TpBMWFilter;
+struct TpZeroTail;
 
 /*
  * Document score entry for query result accumulation.
@@ -41,7 +42,8 @@ extern int tp_score_documents(
 		int					max_results,
 		ItemPointer			result_ctids,
 		float4			  **result_scores,
-		struct TpBMWFilter *filter);
+		struct TpBMWFilter *filter,
+		struct TpZeroTail **zero_tail);
 
 /* IDF calculation */
 extern float4 tp_calculate_idf(int32 doc_freq, int32 total_docs);

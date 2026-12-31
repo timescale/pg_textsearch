@@ -104,6 +104,16 @@ LIMIT 5;
 `<@>` returns negative BM25 scores for ascending index scans, so lower scores
 rank first.
 
+Rows with equal scores come back in no particular order, and which of them
+fill the last slots of a `LIMIT` can change between runs. For stable paging,
+add a unique column after the score:
+
+```sql
+SELECT * FROM documents
+ORDER BY content <@> 'database system', id
+LIMIT 20 OFFSET 40;
+```
+
 `<@>` can also score rows outside a BM25 index scan. This is standalone
 scoring; it still uses corpus statistics from the selected BM25 index.
 
@@ -437,7 +447,7 @@ conditions can drive it from matching postings.
 |---|---|
 | Ranked search, small `LIMIT` | BMW can skip noncompetitive blocks |
 | Selective ranked `@@` filter | Can seek to Boolean candidates |
-| Independent or generic ranked `@@` | Ordered scan retains zero-score matches |
+| Independent or generic ranked `@@` | Zero-score matches stream after scored ones |
 | Counts or exhaustive retrieval | Must visit all matching candidates |
 | Phrase, prefix, or weight restriction | May retokenize rows for rechecks |
 | Other filters on a BM25 scan | Post-filtering may require deeper scoring |
@@ -521,6 +531,7 @@ Setting | Default | Description
 --- | --- | ---
 `pg_textsearch.default_limit` | 1000 | Initial scoring batch when no SQL LIMIT is available
 `pg_textsearch.compress_segments` | on | Compress posting blocks in new segments
+`pg_textsearch.enable_boolean_pushdown` | on | Let BM25 indexes evaluate `text @@ tsquery`; when off, `@@` is checked on the heap, under a ranked BM25 scan only if the filter implies a ranking term
 `pg_textsearch.segments_per_level` | 8 | Count-triggered compaction threshold and maximum inputs per opportunistic merge (2-64)
 `pg_textsearch.max_segment_size` | 4095MB | Conservative size budget for newly merged multi-source segments (1-4095MB)
 `pg_textsearch.background_compaction_schedule` | `*/5 * * * *` | Default cron schedule captured by indexes entering managed background mode
@@ -741,6 +752,7 @@ encounter a conflict,
 
 Version | Highlights
 --- | ---
+[`v1.7.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.7.0) | Multi-field BM25 indexes, faster top-k and Boolean-filtered ranked queries, and `pg_upgrade`-safe text search configs
 [`v1.6.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.1) | Restore cached BM25 scores for correlated filters
 [`v1.6.0`](https://github.com/timescale/pg_textsearch/releases/tag/v1.6.0) | Ranked Boolean filter pushdown, PostgreSQL 19 support, and planner, scoring, and cache fixes
 [`v1.5.1`](https://github.com/timescale/pg_textsearch/releases/tag/v1.5.1) | Fix concurrent spill/merge corruption, expression indexes, and maintenance without the extension

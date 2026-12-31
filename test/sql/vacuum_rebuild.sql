@@ -177,6 +177,28 @@ LIMIT 1;
 DROP TABLE vacuum_noop;
 
 -- ================================================================
+-- VACUUM marks a deleted row dead only once no snapshot can still see it.
+-- A backend such as an autovacuum worker running ANALYZE, whose xmin or
+-- running XID is not newer than the deleting transaction, holds it back.
+CREATE FUNCTION vacuum_mf_wait_for_horizon(deleter xid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleter) OR
+                   age(backend_xid) >= age(deleter)));
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+
 -- Test 5: Multi-field VACUUM statistics survive a rebuild
 -- ================================================================
 --
@@ -215,7 +237,11 @@ INSERT INTO vacuum_mf_rebuild VALUES
     (5, 'alpha five extra', 'beta five extra');
 SELECT bm25_spill_index('vacuum_mf_rebuild_idx') > 0 AS mf_rebuild_l0_b;
 
+BEGIN;
 DELETE FROM vacuum_mf_rebuild WHERE id = 5;
+SELECT pg_current_xact_id()::xid AS vacuum_mf_deleter \gset
+COMMIT;
+SELECT vacuum_mf_wait_for_horizon(:'vacuum_mf_deleter');
 VACUUM vacuum_mf_rebuild;
 
 -- Dropping the second segment removes 1 document and 3 tokens from
@@ -249,6 +275,7 @@ FROM (
 
 RESET pg_textsearch.segments_per_level;
 DROP TABLE vacuum_mf_rebuild;
+DROP FUNCTION vacuum_mf_wait_for_horizon(xid);
 
 RESET enable_seqscan;
 

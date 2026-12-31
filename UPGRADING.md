@@ -72,14 +72,14 @@ update the index’s header without rebuilding its contents.
 versions each listed reader accepts. A Yes does not establish complete
 query results; the version notes explain the rebuild cases.
 
-| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.x | v1.7.0-dev |
-|----------|---------------------|--------|-----------------|-----------------|------------|
+| Metapage | Written at build by | v1.3.0 | v1.3.1 / v1.4.0 | v1.5.x / v1.6.x | v1.7.0 |
+|----------|---------------------|--------|-----------------|-----------------|--------|
 | <=5 | v0.5.0 or earlier | No | No | No | No |
 | 6 | v0.5.1–v1.2.0 | Yes | Yes | Yes | Yes |
 | 7 | v1.3.0 | Yes | Yes | Yes | Yes |
 | 8 | v1.3.1–v1.4.0 | No | Yes | Yes | Yes |
 | 9 | v1.5.0–v1.6.x | No | No | Yes | Yes |
-| 10 | v1.7.0-dev | No | No | No | Yes |
+| 10 | v1.7.0 | No | No | No | Yes |
 
 The build column refers to the binary used for the last full build or
 rebuild. The header may have advanced since then. Extend this table as
@@ -164,7 +164,7 @@ the partition-aware scoring functions for `text` and `text[]`.
 No additional index-format changes from v1.6.0. Upgrading from v1.6.0 does
 not require rebuilding indexes.
 
-### v1.7.0 (in development)
+### v1.7.0
 
 On the same cluster, v1.7.0 can read and maintain indexes with header
 versions 6 through 9. The format change alone doesn't require REINDEX.

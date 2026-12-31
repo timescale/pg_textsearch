@@ -357,20 +357,24 @@ INSERT INTO bmw_hybrid (content) VALUES
 -- The memtable docs with higher tf should rank at top
 SELECT id, content <@> 'searchterm'::bm25query as score
 FROM bmw_hybrid
-ORDER BY content <@> 'searchterm'::bm25query LIMIT 10;
+ORDER BY content <@> 'searchterm'::bm25query LIMIT 2;
   id  |    score     
 ------+--------------
  1001 | -0.000743765
  1002 | -0.000685663
-    1 |  -0.00049868
-    2 |  -0.00049868
-    3 |  -0.00049868
-    4 |  -0.00049868
-  551 |  -0.00049868
-  501 |  -0.00049868
-  502 |  -0.00049868
-  503 |  -0.00049868
-(10 rows)
+(2 rows)
+
+-- The other 1,000 rows tie, so any 8 of them complete the top 10
+SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids,
+       bool_or(id <= 1000) AS has_segment_rows
+FROM (
+    SELECT id FROM bmw_hybrid
+    ORDER BY content <@> 'searchterm'::bm25query LIMIT 10
+) top;
+ rows | distinct_ids | has_segment_rows 
+------+--------------+------------------
+   10 |           10 | t
+(1 row)
 
 DROP TABLE bmw_hybrid;
 -- ============================================================
@@ -534,20 +538,13 @@ NOTICE:  BM25 index build completed: 643 documents, avg_length=4.00
 -- This validates block-max scoring finds them across multiple blocks
 SELECT id, content <@> 'searchword'::bm25query as score
 FROM bmw_blocks
-ORDER BY content <@> 'searchword'::bm25query LIMIT 10;
- id  |    score     
------+--------------
- 641 |  -0.00132976
- 642 |  -0.00131441
- 643 |  -0.00128961
-   1 | -0.000776699
-   2 | -0.000776699
-   3 | -0.000776699
-   4 | -0.000776699
-   5 | -0.000776699
-   6 | -0.000776699
-   7 | -0.000776699
-(10 rows)
+ORDER BY content <@> 'searchword'::bm25query LIMIT 3;
+ id  |    score    
+-----+-------------
+ 641 | -0.00132976
+ 642 | -0.00131441
+ 643 | -0.00128961
+(3 rows)
 
 -- Validation: top 3 must be our high-tf docs
 WITH top3 AS (
@@ -1649,7 +1646,6 @@ NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 200 documents, avg_length=3.00
 -- Test: With 200 identical-score docs, LIMIT 10 should return 10
--- and they should be ordered by CTID (id 1-10)
 SELECT 'threshold-boundary' as test,
     CASE WHEN (SELECT COUNT(*) FROM (
         SELECT id FROM bmw_threshold
@@ -1661,12 +1657,12 @@ SELECT 'threshold-boundary' as test,
  threshold-boundary | PASS
 (1 row)
 
--- Verify CTID ordering for tied scores (should be ids 1-10)
+-- Tied scores are unordered: any 10 distinct rows are correct
 SELECT 'threshold-tiebreak' as test,
-    CASE WHEN (SELECT array_agg(id ORDER BY id) FROM (
+    CASE WHEN (SELECT count(DISTINCT id) FROM (
         SELECT id FROM bmw_threshold
         ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
-    ) x) = ARRAY[1,2,3,4,5,6,7,8,9,10]
+    ) x) = 10
     THEN 'PASS' ELSE 'FAIL' END as result;
         test        | result 
 --------------------+--------

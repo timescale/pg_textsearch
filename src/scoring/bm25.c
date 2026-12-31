@@ -195,7 +195,8 @@ tp_score_documents(
 		int				   max_results,
 		ItemPointer		   result_ctids,
 		float4			 **result_scores,
-		TpBMWFilter		  *filter)
+		TpBMWFilter		  *filter,
+		TpZeroTail		 **zero_tail)
 {
 	float4					avg_doc_len;
 	int32					total_docs;
@@ -214,7 +215,9 @@ tp_score_documents(
 	Assert(query_terms != NULL);
 	Assert(result_ctids != NULL);
 	Assert(result_scores != NULL);
+	Assert(zero_tail != NULL);
 
+	*zero_tail = NULL;
 	if ((query_term_count <= 0 && filter == NULL) || max_results <= 0)
 		return 0;
 
@@ -314,7 +317,8 @@ tp_score_documents(
 				result_ctids,
 				scores,
 				&stats,
-				filter);
+				filter,
+				zero_tail);
 
 		/* Log BMW stats if enabled */
 		if (tp_log_bmw_stats)
@@ -337,8 +341,6 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 
@@ -393,7 +395,8 @@ tp_score_documents(
 				result_ctids,
 				scores,
 				&stats,
-				filter);
+				filter,
+				zero_tail);
 
 		pfree(idfs);
 
@@ -418,8 +421,6 @@ tp_score_documents(
 		}
 
 		*result_scores = scores;
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 }
@@ -1129,8 +1130,7 @@ tp_test_score_fields_impl(FunctionCallInfo fcinfo, bool optimized)
 
 	/*
 	 * Hold the per-index shared lock across metapage, memtable and
-	 * segment reads, exactly like the ranked scan path, so a concurrent
-	 * spill cannot publish between them.
+	 * segment reads so a concurrent spill cannot publish between them.
 	 */
 	tp_acquire_index_lock(state, LW_SHARED);
 	if (optimized)

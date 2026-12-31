@@ -97,7 +97,7 @@ tp_alloc_posting_list(dsa_area *dsa)
 
 	Assert(dsa != NULL);
 
-	posting_list_dp = dsa_allocate(dsa, sizeof(TpPostingList));
+	posting_list_dp = tp_dsa_allocate(dsa, sizeof(TpPostingList));
 	if (!DsaPointerIsValid(posting_list_dp))
 		elog(ERROR, "Failed to allocate posting list in DSA");
 
@@ -159,7 +159,7 @@ tp_add_document_to_posting_list(
 		new_size = (Size)new_capacity * sizeof(TpPostingEntry);
 
 		TP_INJECTION_POINT(TP_INJECTION_CACHE_ALLOC_ENTRIES);
-		new_entries_dp = dsa_allocate(local_state->dsa, new_size);
+		new_entries_dp = tp_dsa_allocate(local_state->dsa, new_size);
 		if (!DsaPointerIsValid(new_entries_dp))
 			elog(ERROR, "Failed to allocate posting entries in DSA");
 
@@ -262,7 +262,7 @@ tp_doclength_table_create(dsa_area *area)
 	params.copy_function	= tp_doclength_copy_function;
 	params.tranche_id		= tp_tranche_id(TP_DOCLENGTH_HASH_TRANCHE_ID);
 
-	return dshash_create(area, &params, area);
+	return tp_dshash_create(area, &params, area);
 }
 
 /*
@@ -330,7 +330,7 @@ tp_store_document_length(
 
 	key	  = (TpDocLengthKey){.ctid = *ctid, .field_id = field_id};
 	entry = (TpDocLengthEntry *)
-			dshash_find_or_insert(doclength_table, &key, &found);
+			tp_dshash_find_or_insert(doclength_table, &key, &found);
 	if (!found)
 	{
 		entry->key		  = key;

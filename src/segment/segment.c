@@ -467,6 +467,10 @@ tp_segment_open_internal(
 		if (special->magic != TP_PAGE_INDEX_MAGIC ||
 			special->page_type != TP_PAGE_FILE_INDEX)
 		{
+			/* Copy the reported fields before releasing their page. */
+			uint32 magic	 = special->magic;
+			uint16 page_type = special->page_type;
+
 			UnlockReleaseBuffer(index_buf);
 			ReleaseBuffer(reader->header_buffer);
 			pfree(reader->page_map);
@@ -479,9 +483,9 @@ tp_segment_open_internal(
 					 errdetail(
 							 "magic=0x%08X (expected 0x%08X), "
 							 "page_type=%u (expected %u)",
-							 special->magic,
+							 magic,
 							 TP_PAGE_INDEX_MAGIC,
-							 special->page_type,
+							 page_type,
 							 TP_PAGE_FILE_INDEX)));
 		}
 
@@ -524,7 +528,9 @@ tp_segment_open_internal(
 
 	if (pages_loaded != reader->num_pages)
 	{
-		/* Free allocated memory before erroring out */
+		/* Copy the expected count before freeing reader. */
+		uint32 num_pages = reader->num_pages;
+
 		if (reader->page_map)
 			pfree(reader->page_map);
 		pfree(reader);
@@ -534,7 +540,7 @@ tp_segment_open_internal(
 				 errmsg("segment page index is incomplete"),
 				 errdetail(
 						 "Expected %u pages but only loaded %u pages",
-						 reader->num_pages,
+						 num_pages,
 						 pages_loaded),
 				 errhint("The index may be corrupted and should be rebuilt")));
 	}
@@ -715,6 +721,14 @@ tp_segment_get_fieldnorm(
 			&fieldnorm,
 			sizeof(fieldnorm));
 	return fieldnorm;
+}
+
+/* Only a document with no indexed term in the field encodes norm 0. */
+bool
+tp_segment_field_is_empty(
+		TpSegmentReader *reader, TpFieldId field_id, uint32 doc_id)
+{
+	return tp_segment_get_fieldnorm(reader, field_id, doc_id) == 0;
 }
 
 void
@@ -1741,6 +1755,28 @@ tp_segment_lookup_ctid(
 			&reader->ctid_offsets_logical_page);
 
 	ItemPointerSet(ctid_out, page, offset);
+}
+
+/*
+ * Drop the reader's cached data and CTID page pins; later reads pin them
+ * again.  Lets a reader kept open across executor calls retain only its
+ * header pin.
+ */
+void
+tp_segment_release_page_pins(TpSegmentReader *reader)
+{
+	if (BufferIsValid(reader->current_buffer))
+		ReleaseBuffer(reader->current_buffer);
+	reader->current_buffer		 = InvalidBuffer;
+	reader->current_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_pages_buffer))
+		ReleaseBuffer(reader->ctid_pages_buffer);
+	reader->ctid_pages_buffer		= InvalidBuffer;
+	reader->ctid_pages_logical_page = UINT32_MAX;
+	if (BufferIsValid(reader->ctid_offsets_buffer))
+		ReleaseBuffer(reader->ctid_offsets_buffer);
+	reader->ctid_offsets_buffer		  = InvalidBuffer;
+	reader->ctid_offsets_logical_page = UINT32_MAX;
 }
 
 void

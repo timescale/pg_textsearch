@@ -104,20 +104,24 @@ sed -i "s/$guard/IF lib_ver OPERATOR(pg_catalog.<>) '$CURRENT_VERSION' THEN/" \
 # Pre-1.6 projections now use float4 index scores; BMW display precision
 # follows today's suite. Release patches adapt intentional planner/storage
 # changes and replace direct calls to the now-private scoring stub.
+# Tied scores are now unordered, so tie-order checks are relaxed.
 # Never regenerate expected output or ignore a failing test at runtime.
 patches=()
 case "$OLD_VERSION" in
   1.4.0)
-    patches=(pre-1.6 1.4.0)
+    patches=(pre-1.6 1.4.0 unordered-ties-1.4.0)
     ;;
   1.5.0|1.5.1)
-    patches=(pre-1.6 1.5)
+    patches=(pre-1.6 1.5 unordered-ties)
     ;;
   1.6.0)
-    patches=(1.6.0 ranked-boolean-generic-plan)
+    patches=(1.6.0 ranked-boolean-generic-plan unordered-ties)
     ;;
   1.6.1)
-    patches=(ranked-boolean-generic-plan)
+    patches=(ranked-boolean-generic-plan unordered-ties)
+    ;;
+  1.7.0)
+    patches=(unordered-ties unordered-ties-1.7.0)
     ;;
   *)
     echo "Unsupported historical suite: $OLD_VERSION" >&2

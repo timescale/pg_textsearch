@@ -141,7 +141,7 @@ SELECT * FROM (
     SELECT id, content, ROUND((content <@> to_bm25query('enhanced database', 'concurrent_idx1'))::numeric, 4) as score
     FROM concurrent_test_docs
     ORDER BY content <@> to_bm25query('enhanced database', 'concurrent_idx1')
-    LIMIT 10
+    LIMIT 7
 ) sub ORDER BY score, id;
 
 -- Test 7: Delete operations
