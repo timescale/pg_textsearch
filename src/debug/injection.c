@@ -5,6 +5,9 @@
 
 #include <postgres.h>
 
+#include <signal.h>
+#include <unistd.h>
+
 #include "access/xlog.h"
 #include "access/xlog_internal.h"
 #include "debug/injection.h"
@@ -31,6 +34,7 @@ static uint64 injected_vacuum_total_tokens	   = 0;
 #ifdef USE_INJECTION_POINTS
 extern PGDLLEXPORT void tp_injection_panic(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void tp_injection_dsm_failure(TP_INJECTION_CALLBACK_ARGS);
+extern PGDLLEXPORT void tp_injection_cancel(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void
 		tp_injection_segment_count_limit(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void
@@ -158,6 +162,22 @@ tp_injection_dsm_failure(TP_INJECTION_CALLBACK_ARGS)
 			 errmsg("could not create shared memory segment for "
 					"injection point %s",
 					name)));
+}
+
+void
+tp_injection_cancel(TP_INJECTION_CALLBACK_ARGS)
+{
+	const TpInjectionCondition *condition = private_data;
+
+#if PG_VERSION_NUM >= 180000
+	(void)arg;
+#endif
+	(void)name;
+	if (!tp_injection_pid_matches(condition->pid))
+		return;
+
+	if (kill(condition->pid, SIGINT) != 0)
+		elog(ERROR, "could not cancel injection point backend");
 }
 
 void

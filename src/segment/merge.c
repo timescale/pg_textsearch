@@ -768,8 +768,7 @@ build_merged_docmap(
 				header->fieldnorm_offset,
 				ms->fieldnorms,
 				tp_docmap_matrix_size(field_count, ms->num_docs));
-		if ((++interrupt_work & 0x3ff) == 0)
-			CHECK_FOR_INTERRUPTS();
+		CHECK_FOR_INTERRUPTS();
 	}
 
 	/* Step 2: Allocate output arrays (palloc(0) is valid in PG) */

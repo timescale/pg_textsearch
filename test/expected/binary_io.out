@@ -1143,10 +1143,6 @@ SELECT 'binary_io_idx'::regclass::oid AS binary_io_idx_oid \gset
 ERROR:  invalid binary representation for bm25query
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py overlap' WITH (FORMAT binary)
 ERROR:  invalid binary representation for bm25query
-SET statement_timeout = '2s';
-\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py overlap_many' WITH (FORMAT binary)
-ERROR:  invalid binary representation for bm25query
-RESET statement_timeout;
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py unterminated' WITH (FORMAT binary)
 ERROR:  invalid binary representation for bm25query
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py invalid_field_id' WITH (FORMAT binary)

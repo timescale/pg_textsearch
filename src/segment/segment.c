@@ -53,6 +53,14 @@
 /* External: compression GUC from mod.c */
 extern bool tp_compress_segments;
 
+#define TP_SEGMENT_INTERRUPT_BYTES (64 * 1024)
+
+static inline void
+tp_segment_read_check_interrupts(void)
+{
+	CHECK_FOR_INTERRUPTS();
+}
+
 static void
 tp_segment_init_legacy_field_metadata(TpSegmentHeader *header)
 {
@@ -1800,6 +1808,9 @@ tp_segment_read(
 	char  *dest_ptr	  = (char *)dest;
 	uint64 bytes_read = 0;
 
+	if (len > TP_SEGMENT_INTERRUPT_BYTES)
+		TP_INJECTION_POINT(TP_INJECTION_SEGMENT_READ);
+
 	/*
 	 * BufFile fast path: flat byte stream, no page boundaries.
 	 * logical_offset maps directly to file position.
@@ -1812,7 +1823,22 @@ tp_segment_read(
 		tp_buffile_decompose_offset(
 				reader->buffile_base + logical_offset, &fileno, &offset);
 		BufFileSeek(reader->buffile, fileno, offset, SEEK_SET);
-		BufFileReadExact(reader->buffile, dest, len);
+		if (len <= TP_SEGMENT_INTERRUPT_BYTES)
+			BufFileReadExact(reader->buffile, dest, len);
+		else
+		{
+			while (bytes_read < len)
+			{
+				uint64 to_read =
+						Min(len - bytes_read,
+							(uint64)TP_SEGMENT_INTERRUPT_BYTES);
+
+				BufFileReadExact(
+						reader->buffile, dest_ptr + bytes_read, to_read);
+				bytes_read += to_read;
+				tp_segment_read_check_interrupts();
+			}
+		}
 		return;
 	}
 
@@ -1893,6 +1919,10 @@ tp_segment_read(
 		/* Advance pointers */
 		bytes_read += to_read;
 		logical_offset += to_read;
+		if (len > TP_SEGMENT_INTERRUPT_BYTES &&
+			bytes_read / TP_SEGMENT_INTERRUPT_BYTES !=
+					(bytes_read - to_read) / TP_SEGMENT_INTERRUPT_BYTES)
+			tp_segment_read_check_interrupts();
 	}
 }
 

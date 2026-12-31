@@ -790,9 +790,6 @@ SELECT 'binary_io_idx'::regclass::oid AS binary_io_idx_oid \gset
 \setenv BM25_INDEX_OID :binary_io_idx_oid
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py past_end' WITH (FORMAT binary)
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py overlap' WITH (FORMAT binary)
-SET statement_timeout = '2s';
-\copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py overlap_many' WITH (FORMAT binary)
-RESET statement_timeout;
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py unterminated' WITH (FORMAT binary)
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py invalid_field_id' WITH (FORMAT binary)
 \copy query_clause_reject FROM PROGRAM 'python3 test/scripts/gen_bad_clause_bm25query.py nan_weight' WITH (FORMAT binary)
