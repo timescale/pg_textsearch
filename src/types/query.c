@@ -1865,6 +1865,26 @@ lookup_leaf_score(
 	return leaf;
 }
 
+/*
+ * The optional relation/attribute pairs a set operation passes as an
+ * oidvector, or NULL when the call carries none.
+ */
+static oidvector *
+score_extra_pairs(FunctionCallInfo fcinfo)
+{
+	oidvector *extra;
+
+	if (PG_NARGS() != 5 || PG_ARGISNULL(4) ||
+		get_fn_expr_argtype(fcinfo->flinfo, 4) != OIDVECTOROID)
+		return NULL;
+	extra = (oidvector *)PG_GETARG_POINTER(4);
+	if (extra->dim1 % 2 != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid BM25 scoring source list")));
+	return extra;
+}
+
 /* A computed set arm supplies scalar text. Only relax the named-leaf
  * check if no bare input could have supplied this physical partition. */
 static bool
@@ -1876,12 +1896,10 @@ score_row_bound(FunctionCallInfo fcinfo, int64 desc, Oid table_oid)
 		return PG_NARGS() == 3 || OidIsValid(relid);
 	if (relid == table_oid)
 		return true;
-	if (PG_NARGS() == 5 &&
-		get_fn_expr_argtype(fcinfo->flinfo, 4) == OIDVECTOROID)
 	{
-		oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
+		oidvector *extra = score_extra_pairs(fcinfo);
 
-		for (int i = 0; i < extra->dim1; i += 2)
+		for (int i = 0; extra != NULL && i < extra->dim1; i += 2)
 			if (extra->values[i] == table_oid)
 				return true;
 	}
@@ -2243,7 +2261,8 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		if (state->anchor_index != named || state->anchor_desc != desc ||
 			state->anchor_field != field)
 		{
-			int slot = 0;
+			int		   slot = 0;
+			oidvector *extra;
 
 			tp_validate_anchor(
 					named,
@@ -2251,11 +2270,9 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					tp_anchor_desc_attno(desc),
 					typed,
 					tp_anchor_desc_ranked(desc));
-			if (PG_NARGS() == 5 &&
-				get_fn_expr_argtype(fcinfo->flinfo, 4) == OIDVECTOROID)
+			extra = score_extra_pairs(fcinfo);
+			if (extra != NULL)
 			{
-				oidvector *extra = (oidvector *)PG_GETARG_POINTER(4);
-
 				if (binding)
 					tp_report_cannot_bind_error();
 				for (int i = 0; i < extra->dim1; i += 2)
@@ -2956,15 +2973,24 @@ bm25_text_text_score(PG_FUNCTION_ARGS)
 Datum
 bm25_textarray_bm25query_score(PG_FUNCTION_ARGS)
 {
+	FunctionCallInfo text_fcinfo;
+	Datum			 result;
+
 	/*
-	 * Replace the first argument with the flattened text, then delegate to
-	 * the scalar scoring function, which decides what a NULL one means.
+	 * Delegate through a private copy of the call frame with the flattened
+	 * text as the first argument; the executor's frame stays as received.
+	 * The scalar scoring function decides what a NULL first argument means.
 	 */
+	text_fcinfo = palloc(SizeForFunctionCallInfo(PG_NARGS()));
+	memcpy(text_fcinfo, fcinfo, SizeForFunctionCallInfo(PG_NARGS()));
 	if (!PG_ARGISNULL(0))
-		fcinfo->args[0].value = PointerGetDatum(
+		text_fcinfo->args[0].value = PointerGetDatum(
 				tp_flatten_text_array(PG_GETARG_DATUM(0)));
 
-	return bm25_text_bm25query_score(fcinfo);
+	result		   = bm25_text_bm25query_score(text_fcinfo);
+	fcinfo->isnull = text_fcinfo->isnull;
+	pfree(text_fcinfo);
+	return result;
 }
 
 /*
