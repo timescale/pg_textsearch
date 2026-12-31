@@ -4064,12 +4064,39 @@ tp_alter_table_detaches_partition(AlterTableStmt *stmt)
 	return false;
 }
 
+static LOCKMODE
+tp_detached_partition_lockmode(AlterTableCmd *cmd)
+{
+	PartitionCmd *partition_cmd;
+
+	if (cmd->subtype == AT_DetachPartitionFinalize)
+		return AccessExclusiveLock;
+
+	Assert(cmd->subtype == AT_DetachPartition);
+	partition_cmd = castNode(PartitionCmd, cmd->def);
+	return partition_cmd->concurrent ? ShareUpdateExclusiveLock
+									 : AccessExclusiveLock;
+}
+
 static List *
-tp_detached_partition_oids(AlterTableStmt *stmt)
+tp_detached_partition_oids(AlterTableStmt *stmt, Oid *parent_oid)
 {
 	List	 *partition_oids = NIL;
+	List	 *children;
 	ListCell *lc;
+	LOCKMODE  parent_lockmode = AlterTableGetLockLevel(stmt->cmds);
 
+	*parent_oid = RangeVarGetRelidExtended(
+			stmt->relation,
+			parent_lockmode,
+			stmt->missing_ok ? RVR_MISSING_OK : 0,
+			RangeVarCallbackOwnsRelation,
+			NULL);
+	if (!OidIsValid(*parent_oid))
+		return NIL;
+
+	children = find_inheritance_children_extended(
+			*parent_oid, false, NoLock, NULL, NULL);
 	foreach (lc, stmt->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -4080,29 +4107,47 @@ tp_detached_partition_oids(AlterTableStmt *stmt)
 			cmd->subtype != AT_DetachPartitionFinalize)
 			continue;
 		partition_cmd = castNode(PartitionCmd, cmd->def);
-		partition_oid = RangeVarGetRelidExtended(
-				partition_cmd->name, NoLock, RVR_MISSING_OK, NULL, NULL);
-		if (OidIsValid(partition_oid))
+		partition_oid = RangeVarGetRelid(
+				partition_cmd->name,
+				tp_detached_partition_lockmode(cmd),
+				false);
+		if (list_member_oid(children, partition_oid))
+		{
+			if (!object_ownercheck(
+						RelationRelationId, partition_oid, GetUserId()))
+				aclcheck_error(
+						ACLCHECK_NOT_OWNER,
+						get_relkind_objtype(get_rel_relkind(partition_oid)),
+						partition_cmd->name->relname);
 			partition_oids =
 					list_append_unique_oid(partition_oids, partition_oid);
+		}
 	}
+	list_free(children);
 	return partition_oids;
 }
 
 static void
-tp_reconcile_completed_partition_detaches(List *partition_oids)
+tp_reconcile_completed_partition_detaches(Oid parent_oid, List *partition_oids)
 {
+	List	 *children;
 	ListCell *lc;
 
+	if (!OidIsValid(parent_oid))
+		return;
+
+	children = find_inheritance_children_extended(
+			parent_oid, false, NoLock, NULL, NULL);
 	foreach (lc, partition_oids)
 	{
 		Oid partition_oid = lfirst_oid(lc);
 
 		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(partition_oid)) ||
-			get_rel_relispartition(partition_oid))
+			list_member_oid(children, partition_oid))
 			continue;
 		tp_reconcile_detached_partition_lineages(partition_oid);
 	}
+	list_free(children);
 }
 
 static void
@@ -4879,7 +4924,9 @@ tp_process_utility_impl(
 
 		if (tp_alter_table_detaches_partition(stmt))
 		{
-			List *partition_oids = tp_detached_partition_oids(stmt);
+			Oid	  parent_oid;
+			List *partition_oids =
+					tp_detached_partition_oids(stmt, &parent_oid);
 
 			if (prev_process_utility_hook)
 				prev_process_utility_hook(
@@ -4901,7 +4948,8 @@ tp_process_utility_impl(
 						queryEnv,
 						dest,
 						qc);
-			tp_reconcile_completed_partition_detaches(partition_oids);
+			tp_reconcile_completed_partition_detaches(
+					parent_oid, partition_oids);
 			list_free(partition_oids);
 			return;
 		}
