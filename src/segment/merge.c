@@ -686,6 +686,7 @@ build_merged_docmap(
 	/* Initialize mapping arrays */
 	mapping->num_sources = num_sources;
 	mapping->old_to_new	 = (uint32 **)palloc0(num_sources * sizeof(uint32 *));
+	mapping->num_docs	 = (uint32 *)palloc0(num_sources * sizeof(uint32));
 
 	/*
 	 * Every source segment merged together must share the same
@@ -721,6 +722,7 @@ build_merged_docmap(
 					 errmsg("pg_textsearch: segment exceeds %u documents",
 							TP_MAX_GROWABLE_CAPACITY)));
 		total_docs += ms->num_docs;
+		mapping->num_docs[i]   = ms->num_docs;
 		mapping->old_to_new[i] = palloc_extended(
 				ms->num_docs * sizeof(uint32), MCXT_ALLOC_HUGE);
 
@@ -1014,6 +1016,20 @@ free_merge_doc_mapping(TpMergeDocMapping *mapping)
 			pfree(mapping->old_to_new[i]);
 	}
 	pfree((void *)mapping->old_to_new);
+	pfree(mapping->num_docs);
+}
+
+static inline uint32
+merge_map_doc_id(const TpMergeDocMapping *mapping, int src, uint32 doc_id)
+{
+	if (doc_id >= mapping->num_docs[src])
+		ereport(ERROR,
+				(errcode(ERRCODE_INDEX_CORRUPTED),
+				 errmsg("bm25 posting document ID %u is out of range for a "
+						"segment with %u documents",
+						doc_id,
+						mapping->num_docs[src])));
+	return mapping->old_to_new[src][doc_id];
 }
 
 /*
@@ -1325,8 +1341,8 @@ write_merged_segment_to_sink(
 							&psources[src].block_postings
 									 [psources[src].current_in_block];
 					int	   seg_idx = terms[i].segment_refs[src].segment_idx;
-					uint32 new_id =
-							doc_mapping.old_to_new[seg_idx][bp->doc_id];
+					uint32 new_id  = merge_map_doc_id(
+							 &doc_mapping, seg_idx, bp->doc_id);
 
 					if (new_id == TP_MERGE_DOC_DEAD)
 					{
@@ -1366,16 +1382,17 @@ write_merged_segment_to_sink(
 				for (int src = 0; src < num_psources; src++)
 				{
 					TpPostingMergeSource *ps = &psources[src];
-					int seg_idx = terms[i].segment_refs[src].segment_idx;
-					const uint32 *old_to_new = doc_mapping.old_to_new[seg_idx];
-					uint32		  new_id	 = TP_MERGE_DOC_DEAD;
+					int	   seg_idx = terms[i].segment_refs[src].segment_idx;
+					uint32 new_id  = TP_MERGE_DOC_DEAD;
 
 					/* Skip the postings of deleted documents. */
 					while (!ps->exhausted)
 					{
-						new_id = old_to_new
-								[ps->block_postings[ps->current_in_block]
-										 .doc_id];
+						new_id = merge_map_doc_id(
+								&doc_mapping,
+								seg_idx,
+								ps->block_postings[ps->current_in_block]
+										.doc_id);
 						if (new_id != TP_MERGE_DOC_DEAD)
 							break;
 						posting_source_advance(ps);
