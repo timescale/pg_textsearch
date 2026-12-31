@@ -3838,6 +3838,50 @@ RESET ROLE;
 RESET enable_seqscan;
 DROP TABLE mf_acl_child_queries, mf_acl_child, mf_acl_parent;
 DROP ROLE mf_acl_parent_reader;
+-- Fields map to the queried table by name, not position: the child below
+-- has a different physical column order and a dropped column.
+CREATE TABLE mf_acl_parent2(id int, t text);
+CREATE INDEX mf_acl_parent2_idx ON mf_acl_parent2 USING bm25(t)
+WITH (text_config='simple') WHERE id < 0;
+NOTICE:  BM25 index build started for relation mf_acl_parent2_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 0 documents, avg_length=0.00
+CREATE TABLE mf_acl_child2(junk int, c text, t text, id int);
+ALTER TABLE mf_acl_child2 DROP COLUMN junk;
+ALTER TABLE mf_acl_child2 INHERIT mf_acl_parent2;
+INSERT INTO mf_acl_child2(id, t, c) VALUES
+    (20, 'inherited needle', 'child needle'),
+    (21, 'inherited other', 'child other');
+CREATE INDEX mf_acl_child2_idx ON mf_acl_child2 USING bm25(t, c)
+WITH (text_config='simple');
+NOTICE:  BM25 index build started for relation mf_acl_child2_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=4.00
+CREATE ROLE mf_acl_layout_reader;
+GRANT SELECT ON mf_acl_parent2 TO mf_acl_layout_reader;
+SET enable_seqscan = off;
+SET ROLE mf_acl_layout_reader;
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_acl_layout_rank(bm25rowquery) AS
+SELECT id FROM mf_acl_parent2 ORDER BY mf_acl_parent2 <@> $1 LIMIT 2;
+EXECUTE mf_acl_layout_rank(bm25_query(
+    'mf_acl_child2_idx', bm25_field('c', 'needle')));
+ERROR:  permission denied for column "c" of relation "mf_acl_parent2"
+EXECUTE mf_acl_layout_rank(bm25_query(
+    'mf_acl_child2_idx', bm25_field('t', 'needle')));
+ id 
+----
+ 20
+(1 row)
+
+DEALLOCATE mf_acl_layout_rank;
+RESET plan_cache_mode;
+RESET ROLE;
+RESET enable_seqscan;
+DROP TABLE mf_acl_child2, mf_acl_parent2;
+DROP ROLE mf_acl_layout_reader;
 -- An inheritance child index is used for a typed query only when every key
 -- corresponds in order; a reordered child must not be scanned silently.
 CREATE TABLE mfi_parent(id int, a text, b text, c text);
