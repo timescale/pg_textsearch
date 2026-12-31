@@ -126,6 +126,28 @@ FROM order_by_results o
 JOIN standalone_results s ON o.id = s.id
 ORDER BY o.id;
 
+-- Reject excessive query fan-out before allocating scoring iterators.
+DO $$
+DECLARE
+    oversized text;
+BEGIN
+    SELECT string_agg('term' || g, ' ') INTO oversized
+    FROM generate_series(1, 10001) g;
+
+    BEGIN
+        PERFORM content
+        FROM articles
+        ORDER BY content <@> to_bm25query(
+            oversized, 'articles_tapir_idx')
+        LIMIT 1;
+        RAISE EXCEPTION 'expected program_limit_exceeded';
+    EXCEPTION
+        WHEN program_limit_exceeded THEN
+            RAISE NOTICE 'oversized BM25 query rejected';
+    END;
+END
+$$;
+
 -- Cleanup
 DROP TABLE articles CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

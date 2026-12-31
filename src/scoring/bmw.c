@@ -7,6 +7,7 @@
 #include <postgres.h>
 
 #include <access/xlog.h>
+#include <common/hashfn.h>
 #include <float.h>
 #include <math.h>
 #include <miscadmin.h>
@@ -40,6 +41,75 @@ typedef struct TpFilterSet
 	TpBooleanFilter **filters;
 	int				  count;
 } TpFilterSet;
+
+typedef struct TpQueryTermSeen
+{
+	struct TpQueryTermSeen *next;
+	const char			   *term;
+	TpFieldId				field_id;
+} TpQueryTermSeen;
+
+static void
+check_query_term_limit(const TpScoringQuery *ranking)
+{
+	TpQueryTermSeen **buckets;
+	int				  distinct	   = 0;
+	uint64			  total		   = 0;
+	const int		  bucket_count = 16384;
+
+	for (uint16 c = 0; c < ranking->clause_count; c++)
+		total += (uint64)Max(ranking->clauses[c].term_count, 0);
+	if (total <= TP_MAX_QUERY_TERMS)
+		return;
+
+	buckets = palloc0(sizeof(*buckets) * bucket_count);
+	for (uint16 c = 0; c < ranking->clause_count; c++)
+	{
+		const TpScoringClause *clause = &ranking->clauses[c];
+
+		for (int i = 0; i < clause->term_count; i++)
+		{
+			const char *term = clause->terms[i];
+			uint32		hash =
+					hash_bytes((const unsigned char *)term, strlen(term));
+			uint32 bucket = (hash ^ ((uint32)clause->field_id * 0x9e3779b9U)) &
+							(bucket_count - 1);
+			TpQueryTermSeen *seen;
+
+			for (seen = buckets[bucket]; seen != NULL; seen = seen->next)
+				if (seen->field_id == clause->field_id &&
+					strcmp(seen->term, term) == 0)
+					break;
+			if (seen != NULL)
+				continue;
+
+			if (++distinct > TP_MAX_QUERY_TERMS)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("BM25 queries support at most %d distinct "
+								"field-term pairs",
+								TP_MAX_QUERY_TERMS)));
+			seen			= palloc(sizeof(*seen));
+			seen->term		= term;
+			seen->field_id	= clause->field_id;
+			seen->next		= buckets[bucket];
+			buckets[bucket] = seen;
+		}
+	}
+	for (int bucket = 0; bucket < bucket_count; bucket++)
+	{
+		TpQueryTermSeen *seen = buckets[bucket];
+
+		while (seen != NULL)
+		{
+			TpQueryTermSeen *next = seen->next;
+
+			pfree(seen);
+			seen = next;
+		}
+	}
+	pfree(buckets);
+}
 
 static bool
 filters_accept_source(const TpFilterSet *set, ItemPointer ctid)
@@ -2278,6 +2348,13 @@ tp_score_multi_term_bmw(
 	int			  result_count;
 	int			  i;
 
+	if (term_count > TP_MAX_QUERY_TERMS)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("BM25 queries support at most %d distinct field-term "
+						"pairs",
+						TP_MAX_QUERY_TERMS)));
+
 	/* Initialize stats */
 	if (stats)
 		memset(stats, 0, sizeof(TpBMWStats));
@@ -2690,6 +2767,8 @@ score_filtered_bmw(
 				 errmsg("bm25 scoring query targets index %u, not \"%s\"",
 						ranking->index_oid,
 						RelationGetRelationName(index))));
+
+	check_query_term_limit(ranking);
 
 	metap		 = &snapshot->metapage;
 	k1			 = metap->k1;
