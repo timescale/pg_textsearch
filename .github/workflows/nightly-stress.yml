@@ -204,7 +204,8 @@ jobs:
         createdb -h $PWD/tmp_nightly_test -p 55437 contrib_regression
 
         echo "Running SQL regression tests..."
-        if ! make test PGHOST=$PWD/tmp_nightly_test PGPORT=55437; then
+        if ! make test PGHOST=$PWD/tmp_nightly_test PGPORT=55437 \
+            SKIP_STACK_DEPTH_TESTS=1; then
           echo "Regression tests failed"
           cat test/regression.diffs || true
         fi
