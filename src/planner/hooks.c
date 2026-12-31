@@ -6525,7 +6525,11 @@ tp_ranked_indexquals_are_exact(IndexScan *scan)
 
 static void
 tp_attach_seed_hint(
-		IndexScan *scan, Limit *limit, List *rtable, BM25OidCache *oids)
+		IndexScan	 *scan,
+		Limit		 *limit,
+		bool		  tie_margin,
+		List		 *rtable,
+		BM25OidCache *oids)
 {
 	ListCell	  *lc;
 	int64		   k;
@@ -6536,13 +6540,22 @@ tp_attach_seed_hint(
 	if (list_length(scan->indexorderby) != 1 || !tp_limit_k(limit, &k) ||
 		scan->scan.scanrelid <= 0)
 		return;
+	/*
+	 * A tiebreak sort reads past the limit to the end of the last score
+	 * group.  Equal BM25 scores are common, so leave room for a tie group
+	 * rather than pay for a second scoring pass.
+	 */
+	if (tie_margin)
+		k = Min(k + k / 2 + 1, (int64)PG_INT32_MAX);
 	if (get_rel_relam(scan->indexid) != oids->bm25_am_oid)
 		return;
 	if (!tp_ranked_indexquals_are_exact(scan))
 		return;
-	/* A large Boolean LIMIT can grow through the usual executor backoff. */
-	if (scan->indexqual != NIL)
-		k = Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
+	/*
+	 * Cap the first batch; a larger LIMIT grows through the usual executor
+	 * backoff instead of allocating its whole batch up front.
+	 */
+	k	= Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
 	rte = rt_fetch(scan->scan.scanrelid, rtable);
 	if (rte == NULL || !OidIsValid(rte->relid))
 		return;
@@ -6593,7 +6606,24 @@ tp_attach_seed_hints(Plan *plan, List *rtable, BM25OidCache *oids)
 	if (IsA(plan, Limit) && plan->lefttree != NULL &&
 		IsA(plan->lefttree, IndexScan))
 		tp_attach_seed_hint(
-				(IndexScan *)plan->lefttree, (Limit *)plan, rtable, oids);
+				(IndexScan *)plan->lefttree,
+				(Limit *)plan,
+				false,
+				rtable,
+				oids);
+
+	/* ORDER BY score, tiebreak: the scan's order is the presorted prefix. */
+	if (IsA(plan, Limit) && plan->lefttree != NULL &&
+		IsA(plan->lefttree, IncrementalSort) &&
+		((IncrementalSort *)plan->lefttree)->nPresortedCols >= 1 &&
+		plan->lefttree->lefttree != NULL &&
+		IsA(plan->lefttree->lefttree, IndexScan))
+		tp_attach_seed_hint(
+				(IndexScan *)plan->lefttree->lefttree,
+				(Limit *)plan,
+				true,
+				rtable,
+				oids);
 	tp_attach_seed_hints(plan->lefttree, rtable, oids);
 	tp_attach_seed_hints(plan->righttree, rtable, oids);
 	switch (nodeTag(plan))
