@@ -248,6 +248,55 @@ SELECT assert_upgrade_hit('tailneedle', 301);
 SELECT assert_upgrade_hit('newneedle', 401);
 SELECT assert_upgrade_hit('updatedneedle', 1);
 SQL
+
+if [ "$OLD_VERSION" = "1.6.1" ]; then
+  psql -X -v ON_ERROR_STOP=1 -d binary_upgrade_check \
+    <<'SQL' | tee "$OUTPUT_DIR/extension-oid-lookup.log"
+CREATE TABLE oid_lookup_docs (id integer);
+INSERT INTO oid_lookup_docs VALUES (1);
+
+CREATE TYPE bm25rowquery AS ENUM ('enum query');
+CREATE FUNCTION user_row_score(record, bm25rowquery)
+RETURNS double precision
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+  RETURN 17.0;
+END
+$$;
+CREATE OPERATOR <@> (
+  LEFTARG = record,
+  RIGHTARG = bm25rowquery,
+  FUNCTION = user_row_score
+);
+SELECT 1 / ((d <@> 'enum query'::bm25rowquery) = 17.0)::integer
+FROM oid_lookup_docs AS d;
+
+DROP OPERATOR <@> (record, bm25rowquery);
+DROP FUNCTION user_row_score(record, bm25rowquery);
+DROP TYPE bm25rowquery;
+
+CREATE DOMAIN bm25rowquery AS int8;
+CREATE FUNCTION user_row_score(record, bm25rowquery)
+RETURNS double precision
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+BEGIN
+  RETURN 23.0;
+END
+$$;
+CREATE OPERATOR <@> (
+  LEFTARG = record,
+  RIGHTARG = bm25rowquery,
+  FUNCTION = user_row_score
+);
+SELECT 1 / ((d <@> 1::bm25rowquery) = 23.0)::integer
+FROM oid_lookup_docs AS d;
+SQL
+fi
+
 dropdb binary_upgrade_check
 # Keep the regression suite's cluster-wide cache assertions independent
 # of the fixture database.
