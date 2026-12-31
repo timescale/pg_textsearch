@@ -17,6 +17,7 @@
 #include <tsearch/ts_cache.h>
 #include <tsearch/ts_type.h>
 #include <tsearch/ts_utils.h>
+#include <utils/builtins.h>
 #include <utils/float.h>
 #include <utils/lsyscache.h>
 #include <utils/rel.h>
@@ -101,6 +102,89 @@ tp_boolean_index_config_matches(IndexPath *path, Oid indexoid)
 	pfree(metap);
 	index_close(index_rel, AccessShareLock);
 	return matches;
+}
+
+/*
+ * Whether every row passing the path's constant @@ clauses on its ranked key
+ * contains a term of its single-field ranking query.  Only then can an
+ * ordered scan that checks @@ on the heap return every match: it never
+ * yields a row that scores zero.  The heap check parses text with the
+ * session's configuration, so that must also be the key's.
+ */
+bool
+tp_boolean_filter_implies_ranking_term(IndexPath *path)
+{
+	Node		   *orderby;
+	Node		   *query_node;
+	TpQuery		   *ranking_query;
+	Relation		index_rel;
+	TpIndexMetaPage metap;
+	Oid				text_config;
+	int				column;
+	TSVector		ranking_vector;
+	const char	  **ranking_terms;
+	ListCell	   *lc;
+	bool			implies = false;
+
+	if (list_length(path->indexorderbys) != 1)
+		return false;
+	orderby = linitial(path->indexorderbys);
+	if (!IsA(orderby, OpExpr) || list_length(((OpExpr *)orderby)->args) != 2)
+		return false;
+	query_node = lsecond(((OpExpr *)orderby)->args);
+	while (query_node != NULL && IsA(query_node, RelabelType))
+		query_node = (Node *)castNode(RelabelType, query_node)->arg;
+	if (query_node == NULL || !IsA(query_node, Const) ||
+		castNode(Const, query_node)->constisnull)
+		return false;
+	ranking_query = (TpQuery *)PG_DETOAST_DATUM(
+			castNode(Const, query_node)->constvalue);
+	if (tpquery_is_multifield(ranking_query))
+		return false;
+
+	column		= linitial_int(path->indexorderbycols);
+	index_rel	= index_open(path->indexinfo->indexoid, AccessShareLock);
+	metap		= tp_get_metapage(index_rel);
+	text_config = column < (int)metap->field_count
+						? tp_resolve_index_text_config(
+								  index_rel, metap, column, true)
+						: InvalidOid;
+	pfree(metap);
+	index_close(index_rel, AccessShareLock);
+	if (!OidIsValid(text_config) || text_config != getTSCurrentConfig(true))
+		return false;
+
+	ranking_vector = DatumGetTSVector(DirectFunctionCall2Coll(
+			to_tsvector_byid,
+			InvalidOid,
+			ObjectIdGetDatum(text_config),
+			PointerGetDatum(
+					cstring_to_text(get_tpquery_text(ranking_query)))));
+	ranking_terms  = palloc(Max(ranking_vector->size, 1) * sizeof(char *));
+	for (int i = 0; i < ranking_vector->size; i++)
+	{
+		WordEntry *entry = &ARRPTR(ranking_vector)[i];
+
+		ranking_terms[i] =
+				pnstrdup(STRPTR(ranking_vector) + entry->pos, entry->len);
+	}
+
+	foreach (lc, path->indexclauses)
+	{
+		IndexClause *clause = lfirst_node(IndexClause, lc);
+		TSQuery		 query;
+
+		if (clause->indexcol == column &&
+			tp_boolean_get_constant_query(clause, &query) &&
+			(query->size == 0 ||
+			 tp_boolean_query_implies_terms(
+					 query, ranking_terms, ranking_vector->size)))
+		{
+			implies = true;
+			break;
+		}
+	}
+	return implies;
 }
 
 static bool
@@ -386,7 +470,13 @@ tp_costestimate(
 	bool			has_boolean		  = path->indexclauses != NIL;
 	bool			boolean_full_scan = false;
 
+	/*
+	 * With Boolean pushdown off, no path evaluates @@ in the index.  The
+	 * set_rel_pathlist hook adds the clause-free ordered path that ranked
+	 * queries then use, checking @@ as a heap filter.
+	 */
 	if ((!has_orderby && !has_boolean) ||
+		(has_boolean && !tp_enable_boolean_pushdown) ||
 		(has_boolean && has_orderby &&
 		 (!path->indexinfo || !OidIsValid(path->indexinfo->indexoid))) ||
 		(has_orderby && list_length(path->indexorderbys) != 1) ||

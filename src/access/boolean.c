@@ -1272,6 +1272,31 @@ tp_boolean_implies_ranking_term(
 	}
 }
 
+/* Whether every document matching query contains one of terms. */
+bool
+tp_boolean_query_implies_terms(
+		TSQuery query, const char *const *terms, int term_count)
+{
+	TpBooleanRankingTerm *sorted_terms;
+	bool				  implies;
+
+	sorted_terms = palloc(Max(term_count, 1) * sizeof(TpBooleanRankingTerm));
+	for (int i = 0; i < term_count; i++)
+	{
+		sorted_terms[i].lexeme = terms[i];
+		sorted_terms[i].length = strlen(terms[i]);
+	}
+	/* Sorted once so long predicates do not rescan every term. */
+	qsort(sorted_terms,
+		  term_count,
+		  sizeof(TpBooleanRankingTerm),
+		  tp_boolean_compare_ranking_terms);
+	implies = tp_boolean_implies_ranking_term(
+			GETQUERY(query), GETOPERAND(query), sorted_terms, term_count);
+	pfree(sorted_terms);
+	return implies;
+}
+
 TpBMWFilter *
 tp_ranked_boolean_filter_create(
 		TSQuery			   query,
@@ -1282,7 +1307,6 @@ tp_ranked_boolean_filter_create(
 {
 	TpBMWFilter			  *predicate;
 	TpBooleanRankedFilter *filter;
-	TpBooleanRankingTerm  *sorted_terms;
 	const char			 **terms;
 	bool				  *required;
 	QueryItem			  *items = GETQUERY(query);
@@ -1302,19 +1326,6 @@ tp_ranked_boolean_filter_create(
 				!*recheck &&
 				tp_boolean_negation_needs_recheck(query, field_count);
 	}
-
-	/* Sorted once so long predicates do not rescan every ranking term. */
-	sorted_terms = palloc(
-			Max(ranking_term_count, 1) * sizeof(TpBooleanRankingTerm));
-	for (int i = 0; i < ranking_term_count; i++)
-	{
-		sorted_terms[i].lexeme = ranking_terms[i];
-		sorted_terms[i].length = strlen(ranking_terms[i]);
-	}
-	qsort(sorted_terms,
-		  ranking_term_count,
-		  sizeof(TpBooleanRankingTerm),
-		  tp_boolean_compare_ranking_terms);
 
 	terms	 = palloc(Max(filter->query.term_count, 1) * sizeof(char *));
 	required = palloc(Max(filter->query.term_count, 1) * sizeof(bool));
@@ -1336,12 +1347,8 @@ tp_ranked_boolean_filter_create(
 	predicate->terms			   = terms;
 	predicate->required			   = required;
 	predicate->term_count		   = filter->query.term_count;
-	predicate->include_zero_scores = !tp_boolean_implies_ranking_term(
-			GETQUERY(query),
-			GETOPERAND(query),
-			sorted_terms,
-			ranking_term_count);
-	pfree(sorted_terms);
+	predicate->include_zero_scores = !tp_boolean_query_implies_terms(
+			query, ranking_terms, ranking_term_count);
 	predicate->state			= filter;
 	predicate->memtable_matches = tp_boolean_ranked_memtable_matches;
 	predicate->segment_matches	= tp_boolean_ranked_segment_matches;
