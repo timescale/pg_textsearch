@@ -533,5 +533,150 @@ RESET search_path;
 DROP TABLE bm25_renamed.schema_docs;
 DROP EXTENSION pg_textsearch;
 DROP SCHEMA bm25_renamed;
+-- Parse analysis must not execute user-defined immutable functions in score
+-- operands. Planning the stored query may still fold the function.
+CREATE EXTENSION pg_textsearch;
+CREATE TABLE parse_fold_docs (id integer, body text);
+INSERT INTO parse_fold_docs VALUES (1, 'q'), (2, 'other');
+CREATE INDEX parse_fold_idx ON parse_fold_docs USING bm25(body)
+    WITH (text_config='simple');
+CREATE ROLE parse_fold_user;
+CREATE SCHEMA AUTHORIZATION parse_fold_user;
+GRANT SELECT ON parse_fold_docs TO parse_fold_user;
+CREATE FUNCTION parse_fold_user_fn(text) RETURNS bm25query
+    LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RAISE NOTICE 'parse_fold_user_fn called';
+    RETURN to_bm25query($1, 'parse_fold_idx');
+END
+$$;
+CREATE TYPE parse_fold_ordered_text;
+CREATE FUNCTION parse_fold_ordered_text_in(cstring)
+    RETURNS parse_fold_ordered_text
+    AS 'textin' LANGUAGE internal IMMUTABLE STRICT;
+CREATE FUNCTION parse_fold_ordered_text_out(parse_fold_ordered_text)
+    RETURNS cstring
+    AS 'textout' LANGUAGE internal IMMUTABLE STRICT;
+CREATE TYPE parse_fold_ordered_text (
+    INPUT = parse_fold_ordered_text_in,
+    OUTPUT = parse_fold_ordered_text_out,
+    INTERNALLENGTH = variable,
+    STORAGE = extended,
+    CATEGORY = 'S',
+    COLLATABLE = true);
+CREATE CAST (parse_fold_ordered_text AS text)
+    WITHOUT FUNCTION AS IMPLICIT;
+CREATE CAST (text AS parse_fold_ordered_text)
+    WITHOUT FUNCTION AS IMPLICIT;
+CREATE FUNCTION parse_fold_cmp(parse_fold_ordered_text,
+                               parse_fold_ordered_text) RETURNS integer
+    LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RAISE NOTICE 'parse_fold_cmp called';
+    RETURN pg_catalog.bttextcmp($1::text, $2::text);
+END
+$$;
+CREATE FUNCTION parse_fold_lt(parse_fold_ordered_text,
+                              parse_fold_ordered_text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::text < $2::text;
+CREATE FUNCTION parse_fold_le(parse_fold_ordered_text,
+                              parse_fold_ordered_text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::text <= $2::text;
+CREATE FUNCTION parse_fold_eq(parse_fold_ordered_text,
+                              parse_fold_ordered_text) RETURNS boolean
+    LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RAISE NOTICE 'parse_fold_eq called';
+    RETURN $1::text = $2::text;
+END
+$$;
+CREATE FUNCTION parse_fold_ge(parse_fold_ordered_text,
+                              parse_fold_ordered_text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::text >= $2::text;
+CREATE FUNCTION parse_fold_gt(parse_fold_ordered_text,
+                              parse_fold_ordered_text) RETURNS boolean
+    LANGUAGE sql IMMUTABLE RETURN $1::text > $2::text;
+CREATE OPERATOR #< (
+    LEFTARG = parse_fold_ordered_text,
+    RIGHTARG = parse_fold_ordered_text,
+    FUNCTION = parse_fold_lt);
+CREATE OPERATOR #<= (
+    LEFTARG = parse_fold_ordered_text,
+    RIGHTARG = parse_fold_ordered_text,
+    FUNCTION = parse_fold_le);
+CREATE OPERATOR = (
+    LEFTARG = parse_fold_ordered_text,
+    RIGHTARG = parse_fold_ordered_text,
+    FUNCTION = parse_fold_eq);
+CREATE OPERATOR #>= (
+    LEFTARG = parse_fold_ordered_text,
+    RIGHTARG = parse_fold_ordered_text,
+    FUNCTION = parse_fold_ge);
+CREATE OPERATOR #> (
+    LEFTARG = parse_fold_ordered_text,
+    RIGHTARG = parse_fold_ordered_text,
+    FUNCTION = parse_fold_gt);
+CREATE OPERATOR CLASS parse_fold_ordered_text_ops
+    DEFAULT FOR TYPE parse_fold_ordered_text USING btree AS
+    OPERATOR 1 #<,
+    OPERATOR 2 #<=,
+    OPERATOR 3 =,
+    OPERATOR 4 #>=,
+    OPERATOR 5 #>,
+    FUNCTION 1 parse_fold_cmp(parse_fold_ordered_text,
+                              parse_fold_ordered_text);
+SET ROLE parse_fold_user;
+SET client_min_messages = notice;
+CREATE VIEW parse_fold_user.user_function_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> parse_fold_user_fn('q') LIMIT 1;
+-- MinMaxExpr invokes its type's comparison procedure without a FuncExpr.
+CREATE VIEW parse_fold_user.user_comparator_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        LEAST('q'::parse_fold_ordered_text,
+              'z'::parse_fold_ordered_text)::text,
+        'parse_fold_idx') LIMIT 1;
+-- Built-in array comparison dispatches to the element equality function.
+CREATE VIEW parse_fold_user.user_array_operator_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        CASE WHEN ARRAY['q'::parse_fold_ordered_text] =
+                       ARRAY['q'::parse_fold_ordered_text]
+             THEN 'q' ELSE 'z' END,
+        'parse_fold_idx') LIMIT 1;
+SET client_min_messages = warning;
+SELECT * FROM parse_fold_user.user_function_view;
+id
+1
+(1 row)
+SELECT * FROM parse_fold_user.user_comparator_view;
+id
+1
+(1 row)
+SELECT * FROM parse_fold_user.user_array_operator_view;
+id
+1
+(1 row)
+-- A stored query may name an index that will be restored later.
+CREATE VIEW parse_fold_user.late_index_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query('q', 'parse_fold_late_idx') LIMIT 1;
+RESET ROLE;
+CREATE INDEX parse_fold_late_idx ON parse_fold_docs USING bm25(body)
+    WITH (text_config='simple');
+SET ROLE parse_fold_user;
+SELECT * FROM parse_fold_user.late_index_view;
+id
+1
+(1 row)
+RESET ROLE;
+DROP SCHEMA parse_fold_user CASCADE;
+DROP OWNED BY parse_fold_user;
+DROP ROLE parse_fold_user;
+DROP FUNCTION parse_fold_user_fn(text);
+DROP TYPE parse_fold_ordered_text CASCADE;
+DROP TABLE parse_fold_docs;
+DROP EXTENSION pg_textsearch;
 RESET client_min_messages;
 \pset format aligned
