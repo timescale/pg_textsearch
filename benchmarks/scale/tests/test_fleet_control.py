@@ -1,3 +1,4 @@
+import datetime as dt
 import json
 import hashlib
 import io
@@ -1066,9 +1067,14 @@ class FleetControlTest(unittest.TestCase):
             },
         ])
 
-        with patch(
-            "benchmarks.scale.fleet_control.time.sleep"
-        ) as sleep:
+        before_deadline = dt.datetime(2026, 11, 26, tzinfo=dt.timezone.utc)
+        with (
+            patch(
+                "benchmarks.scale.fleet_control.dt.datetime", wraps=dt.datetime
+            ) as clock,
+            patch("benchmarks.scale.fleet_control.time.sleep") as sleep,
+        ):
+            clock.now.return_value = before_deadline
             result = control.wait()
 
         self.assertEqual(result["observed"], 174)
