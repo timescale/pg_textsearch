@@ -2030,6 +2030,42 @@ SQL
                    public.lifecycle_intermediate_direct_root;" >/dev/null
 }
 
+test_skipped_partition_detach_reconciliation() {
+    local index_oid job_before jobs_before lineage_before
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_skipped_detach_target (body text);
+CREATE INDEX lifecycle_skipped_detach_target_idx
+    ON public.lifecycle_skipped_detach_target USING bm25(body)
+    WITH (text_config = 'english',
+          compaction = 'background',
+          compaction_schedule = '0 0 1 1 *');
+SQL
+    index_oid="$(sql_super -c "SELECT
+        'public.lifecycle_skipped_detach_target_idx'::regclass::oid;")"
+    lineage_before="$(
+        index_lineage public.lifecycle_skipped_detach_target_idx
+    )"
+    job_before="$(current_generation_job_id "${index_oid}")"
+    jobs_before="$(managed_job_count)"
+
+    sql_as durable_writer -c "
+        ALTER TABLE IF EXISTS public.lifecycle_missing_detach_parent
+          DETACH PARTITION public.lifecycle_skipped_detach_target;" \
+        >/dev/null 2>&1
+
+    assert_eq "skipped detach preserves target lineage" \
+        "${lineage_before}" \
+        "$(index_lineage public.lifecycle_skipped_detach_target_idx)"
+    assert_eq "skipped detach preserves target workflow" \
+        "${job_before}" "$(current_generation_job_id "${index_oid}")"
+    assert_eq "skipped detach starts no workflow" \
+        "${jobs_before}" "$(managed_job_count)"
+
+    sql_as durable_owner -c \
+        "DROP TABLE public.lifecycle_skipped_detach_target;" >/dev/null
+}
+
 test_partition_detach_lineage() {
     local branch_index_oid concurrent_child_index_oid concurrent_detach_output
     local concurrent_detach_pid concurrent_new_lineage concurrent_old_job
@@ -12123,6 +12159,7 @@ run_test test_failed_bulk_reindex_reconciliation
 run_test test_partitioned_create_activation
 run_test test_direct_index_partition_attach
 run_test test_reused_intermediate_partition_options
+run_test test_skipped_partition_detach_reconciliation
 run_test test_partition_detach_lineage
 run_test test_partitioned_existing_leaf_reconciliation
 run_test test_create_tracking_reentry
