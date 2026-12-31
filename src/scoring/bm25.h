@@ -40,7 +40,7 @@ extern int tp_score_documents(
 		int					query_term_count,
 		int					max_results,
 		ItemPointer			result_ctids,
-		float4			  **result_scores,
+		float4			   *result_scores,
 		struct TpBMWFilter *filter);
 
 /* IDF calculation */

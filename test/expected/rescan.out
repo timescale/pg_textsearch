@@ -295,6 +295,64 @@ ORDER BY v.x, t.id;
  rare   | 32 | rare
 (4 rows)
 
+-- Repeated legacy text-query rescans must not retain scoring allocations in
+-- the executor context. Sampling during one statement keeps the executor and
+-- its inner index scan alive for the whole check.
+CREATE TABLE rescan_memory (id int, content text);
+INSERT INTO rescan_memory VALUES
+    (1, 'alpha beta'), (2, 'alpha beta');
+CREATE INDEX rescan_memory_idx ON rescan_memory
+USING bm25(content) WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation rescan_memory_idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+CREATE FUNCTION pg_temp.rescan_executor_bytes() RETURNS bigint
+LANGUAGE sql VOLATILE AS $$
+    SELECT sum(total_bytes)::bigint FROM pg_backend_memory_contexts
+    WHERE name = 'ExecutorState';
+$$;
+CREATE FUNCTION pg_temp.legacy_rescan_memory_check(n int, terms text)
+RETURNS boolean
+LANGUAGE plpgsql AS $$
+DECLARE
+    rows_seen bigint;
+    growth bigint;
+BEGIN
+    PERFORM bm25_debug_scoring_passes(true);
+    EXECUTE format($query$
+        SELECT count(*),
+               max(pg_temp.rescan_executor_bytes()) -
+                   min(pg_temp.rescan_executor_bytes())
+        FROM generate_series(1, %s) g,
+        LATERAL (
+            SELECT id FROM rescan_memory WHERE id >= 1 + g %% 2
+            ORDER BY content <@> %L
+            LIMIT 1
+        ) r
+    $query$, n, terms)
+    INTO rows_seen, growth;
+    RETURN rows_seen = n AND growth < 65536
+           AND bm25_debug_scoring_passes(false) = n;
+END;
+$$;
+SET pg_textsearch.default_limit = 256;
+SET enable_memoize = off;
+\pset tuples_only on
+SELECT pg_temp.legacy_rescan_memory_check(1000, 'alpha')
+    AS legacy_single_term_rescan_memory_bounded;
+ t
+
+SELECT pg_temp.legacy_rescan_memory_check(1000, 'alpha beta')
+    AS legacy_multi_term_rescan_memory_bounded;
+ t
+
+\pset tuples_only off
+RESET enable_memoize;
+RESET pg_textsearch.default_limit;
+DROP TABLE rescan_memory;
+DROP FUNCTION pg_temp.legacy_rescan_memory_check(int,text);
+DROP FUNCTION pg_temp.rescan_executor_bytes();
 -- Filtered and invisible candidates must not impose a scan-wide limit.
 CREATE TABLE rescan_deep (
     id int, tag int, content text
