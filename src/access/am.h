@@ -103,7 +103,7 @@ struct TpBuildContext;
 /* Scan-local score for ORDER BY optimization */
 bool tp_get_scan_score(FunctionCallInfo fcinfo, float8 *score);
 
-/* Reject SQL compaction calls made during a parallel operation */
+/* Reject SQL spill or compaction calls made during a parallel operation */
 void tp_check_compaction_parallel_mode(void);
 
 /*

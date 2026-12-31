@@ -865,14 +865,18 @@ PG_FUNCTION_INFO_V1(tp_spill_memtable);
 Datum
 tp_spill_memtable(PG_FUNCTION_ARGS)
 {
-	text			  *index_name_text = PG_GETARG_TEXT_PP(0);
-	char			  *index_name	   = text_to_cstring(index_name_text);
+	text			  *index_name_text;
+	char			  *index_name;
 	Oid				   index_oid;
 	Relation		   index_rel;
 	TpLocalIndexState *index_state;
 	BlockNumber		   segment_root;
 	RangeVar		  *rv;
 	bool			   spilled;
+
+	tp_check_compaction_parallel_mode();
+	index_name_text = PG_GETARG_TEXT_PP(0);
+	index_name		= text_to_cstring(index_name_text);
 
 	/* Replica is read-only; spill is primary-only. Standby's
 	 * memtable changes only via WAL redo. */
