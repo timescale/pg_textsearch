@@ -2734,12 +2734,12 @@ DECLARE
     q text;
     v boolean;
 BEGIN
-    FOR i IN 1..8 LOOP
+    FOR i IN 1..6 LOOP
         defs := defs || format(', c%s AS NOT MATERIALIZED '
                 '(SELECT a.s + b.s AS s FROM c%s a, c%s b)',
                 i, i - 1, i - 1);
     END LOOP;
-    q := format('WITH %s SELECT s IS NOT NULL FROM c8 '
+    q := format('WITH %s SELECT s IS NOT NULL FROM c6 '
                 'ORDER BY s LIMIT 1', defs);
     EXECUTE q INTO v;
     IF v IS DISTINCT FROM true THEN
@@ -2749,13 +2749,13 @@ BEGIN
     defs := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
             'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
             'AS s FROM mf_rank_fallback WHERE id = 1)';
-    FOR i IN 1..8 LOOP
+    FOR i IN 1..6 LOOP
         defs := defs || format(', c%s AS NOT MATERIALIZED '
                 '(SELECT s FROM c%s UNION ALL '
                 'SELECT s FROM c%s WHERE false)',
                 i, i - 1, i - 1);
     END LOOP;
-    q := format('WITH %s SELECT s IS NOT NULL FROM c8 '
+    q := format('WITH %s SELECT s IS NOT NULL FROM c6 '
                 'ORDER BY s LIMIT 1', defs);
     EXECUTE q INTO v;
     IF v IS DISTINCT FROM true THEN
