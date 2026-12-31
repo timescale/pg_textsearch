@@ -1798,6 +1798,12 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 					 nworkers);
 			}
 
+			/*
+			 * Keep external maintenance out while workers and the leader
+			 * construct and publish the new index storage.  Use the same
+			 * maintenance-before-LWLock order as the serial build.
+			 */
+			tp_compaction_lock(index);
 			par_result =
 					tp_build_parallel(heap, index, indexInfo, k1, b, nworkers);
 
@@ -1826,6 +1832,7 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 				UnlockReleaseBuffer(metabuf);
 			}
 
+			tp_compaction_unlock(index);
 			return par_result;
 		}
 
