@@ -141,8 +141,8 @@ typedef enum
 
 static CacheState	oid_cache_state = CACHE_UNKNOWN;
 static BM25OidCache cached_oids;
-static List *field_providers = NIL; /* Constructor, then default callers */
-static bool	 invalidation_registered = false;
+static HTAB		   *field_provider_cache	= NULL;
+static bool			invalidation_registered = false;
 
 /*
  * Structure to track explicit index requirements for a relation/column.
@@ -505,67 +505,114 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 	return true;
 }
 
-/* Defaults are catalog expressions, not arguments in the parsed call.
- * Follow pg_depend backwards, including defaults calling other defaults.
- * Normally only the constructor is present. PROCOID invalidation refreshes
- * the list with the other OIDs. */
-static void
-cache_field_providers(Oid field_oid)
+typedef enum FieldProviderState
 {
-	List		 *funcs = NIL;
-	MemoryContext old;
+	FIELD_PROVIDER_CHECKING,
+	FIELD_PROVIDER_NO,
+	FIELD_PROVIDER_YES
+} FieldProviderState;
 
-	if (OidIsValid(field_oid))
+typedef struct FieldProviderEntry
+{
+	Oid				   funcid;
+	FieldProviderState state;
+} FieldProviderEntry;
+
+static void
+reset_field_provider_cache(void)
+{
+	if (field_provider_cache != NULL)
+		hash_destroy(field_provider_cache);
+	field_provider_cache = NULL;
+}
+
+/*
+ * Defaults are catalog expressions, not parsed call arguments. Check only a
+ * function whose omitted defaults the statement can actually use, and memoize
+ * the transitive dependency result by OID.
+ */
+static bool
+is_field_provider(Oid funcid, Oid field_oid)
+{
+	FieldProviderEntry *entry;
+	HeapTuple			proc;
+	Relation			deps;
+	ScanKeyData			keys[2];
+	SysScanDesc			scan;
+	HeapTuple			tuple;
+	HASHCTL				ctl =
+			{.keysize = sizeof(Oid), .entrysize = sizeof(FieldProviderEntry)};
+	bool found;
+	bool provides = false;
+
+	CHECK_FOR_INTERRUPTS();
+	if (!OidIsValid(funcid) || !OidIsValid(field_oid))
+		return false;
+	if (funcid == field_oid)
+		return true;
+	if (funcid < FirstNormalObjectId)
+		return false;
+	if (field_provider_cache == NULL)
 	{
-		Relation  deps = table_open(DependRelationId, AccessShareLock);
-		ListCell *lc;
+		MemoryContext old = MemoryContextSwitchTo(CacheMemoryContext);
 
-		funcs = list_make1_oid(field_oid);
-		foreach (lc, funcs)
-		{
-			ScanKeyData keys[2];
-			SysScanDesc scan;
-			HeapTuple	tuple;
-
-			/* PG17 rewrites the scan keys' attribute numbers in place. */
-			ScanKeyInit(
-					&keys[0],
-					Anum_pg_depend_refclassid,
-					BTEqualStrategyNumber,
-					F_OIDEQ,
-					ObjectIdGetDatum(ProcedureRelationId));
-			ScanKeyInit(
-					&keys[1],
-					Anum_pg_depend_refobjid,
-					BTEqualStrategyNumber,
-					F_OIDEQ,
-					ObjectIdGetDatum(lfirst_oid(lc)));
-			scan = systable_beginscan(
-					deps, DependReferenceIndexId, true, NULL, 2, keys);
-			while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-			{
-				Form_pg_depend dep = (Form_pg_depend)GETSTRUCT(tuple);
-				HeapTuple	   proc;
-
-				if (dep->classid != ProcedureRelationId ||
-					list_member_oid(funcs, dep->objid))
-					continue;
-				proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(dep->objid));
-				if (!HeapTupleIsValid(proc))
-					continue;
-				if (((Form_pg_proc)GETSTRUCT(proc))->pronargdefaults)
-					funcs = lappend_oid(funcs, dep->objid);
-				ReleaseSysCache(proc);
-			}
-			systable_endscan(scan);
-		}
-		table_close(deps, AccessShareLock);
+		field_provider_cache = hash_create(
+				"BM25 field default providers",
+				32,
+				&ctl,
+				HASH_ELEM | HASH_BLOBS);
+		MemoryContextSwitchTo(old);
 	}
-	old	  = MemoryContextSwitchTo(CacheMemoryContext);
-	funcs = list_copy(funcs);
-	MemoryContextSwitchTo(old);
-	list_free(field_providers);
-	field_providers = funcs;
+	entry = hash_search(field_provider_cache, &funcid, HASH_ENTER, &found);
+	if (found)
+		return entry->state == FIELD_PROVIDER_YES;
+	entry->state = FIELD_PROVIDER_CHECKING;
+
+	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(proc) ||
+		((Form_pg_proc)GETSTRUCT(proc))->pronargdefaults == 0)
+	{
+		if (HeapTupleIsValid(proc))
+			ReleaseSysCache(proc);
+		entry->state = FIELD_PROVIDER_NO;
+		return false;
+	}
+	ReleaseSysCache(proc);
+
+	deps = table_open(DependRelationId, AccessShareLock);
+	ScanKeyInit(
+			&keys[0],
+			Anum_pg_depend_classid,
+			BTEqualStrategyNumber,
+			F_OIDEQ,
+			ObjectIdGetDatum(ProcedureRelationId));
+	ScanKeyInit(
+			&keys[1],
+			Anum_pg_depend_objid,
+			BTEqualStrategyNumber,
+			F_OIDEQ,
+			ObjectIdGetDatum(funcid));
+	scan = systable_beginscan(
+			deps, DependDependerIndexId, true, NULL, 2, keys);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend)GETSTRUCT(tuple);
+
+		CHECK_FOR_INTERRUPTS();
+		if (dep->refclassid == ProcedureRelationId &&
+			(dep->refobjid == field_oid ||
+			 is_field_provider(dep->refobjid, field_oid)))
+		{
+			provides = true;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(deps, AccessShareLock);
+	entry = hash_search(field_provider_cache, &funcid, HASH_FIND, NULL);
+	Assert(entry != NULL);
+	entry->state = provides ? FIELD_PROVIDER_YES : FIELD_PROVIDER_NO;
+	return provides;
 }
 
 /*
@@ -612,6 +659,8 @@ get_bm25_oids(BM25OidCache *cache)
 		break;
 	}
 
+	reset_field_provider_cache();
+
 	/* Do the actual lookup */
 	if (!lookup_bm25_oids_internal(cache))
 	{
@@ -619,7 +668,6 @@ get_bm25_oids(BM25OidCache *cache)
 		return false;
 	}
 
-	cache_field_providers(cache->bm25_field_func_oid);
 	cached_oids		= *cache;
 	oid_cache_state = CACHE_VALID;
 	return true;
@@ -1168,17 +1216,17 @@ field_weight_arg(FuncExpr *field)
 /* Let the same walkers see constructors in omitted arguments before core
  * expands and immediately simplifies them, including named calls. */
 static void
-expand_field_defaults(FuncExpr *call)
+expand_field_defaults(FuncExpr *call, Oid field_oid)
 {
 	HeapTuple tuple;
 
-	if (list_length(field_providers) <= 1 ||
-		!list_member_oid(field_providers, call->funcid))
+	if (call->funcid < FirstNormalObjectId)
 		return;
 	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(call->funcid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for function %u", call->funcid);
-	if (list_length(call->args) < ((Form_pg_proc)GETSTRUCT(tuple))->pronargs)
+	if (list_length(call->args) < ((Form_pg_proc)GETSTRUCT(tuple))->pronargs &&
+		is_field_provider(call->funcid, field_oid))
 		call->args = expand_function_arguments(
 				call->args, false, call->funcresulttype, tuple);
 	ReleaseSysCache(tuple);
@@ -1199,7 +1247,7 @@ prepare_literal_weight(Node *node, void *context)
 		if (call->funcid == oids->bm25_field_func_oid)
 			field_weight_arg(call);
 		else
-			expand_field_defaults(call);
+			expand_field_defaults(call, oids->bm25_field_func_oid);
 	}
 	return expression_tree_walker(node, prepare_literal_weight, context);
 }
@@ -2028,6 +2076,7 @@ score_source_for_expr(Plan *plan, Node *expr, BM25OidCache *oids)
 {
 	ScoreOuterContext context = {.outer = plan->lefttree};
 
+	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
 	if (IsA(plan, IndexScan))
 	{
@@ -2115,6 +2164,7 @@ replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
 
 	if (plan == NULL)
 		return;
+	CHECK_FOR_INTERRUPTS();
 	check_stack_depth();
 
 	foreach (lc, plan->targetlist)
@@ -2122,6 +2172,7 @@ replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
 		TargetEntry *tle = lfirst_node(TargetEntry, lc);
 		IndexScan	*source;
 
+		CHECK_FOR_INTERRUPTS();
 		if (!is_bm25_score_opexpr((Node *)tle->expr, oids) ||
 			((OpExpr *)tle->expr)->location != TP_RANKED_SCORE_LOCATION)
 			continue;
@@ -2186,12 +2237,13 @@ replace_scores_in_plan(Plan *plan, BM25OidCache *oids)
 
 typedef struct PartitionScoreContext
 {
-	BM25OidCache *oids;
-	List		 *rtable;
-	Plan		 *plan;
-	Query		 *query;
-	List		 *query_stack;
-	Query		 *root; /* the query whose sort keys are followed */
+	BM25OidCache		   *oids;
+	struct ScoreWalkBudget *budget;
+	List				   *rtable;
+	Plan				   *plan;
+	Query				   *query;
+	List				   *query_stack;
+	Query				   *root; /* the query whose sort keys are followed */
 	/* (owning query, score) pairs, matched only within their owner */
 	List *ordering_scores;
 	List *ranked_scores;  /* every score a sort clause ranks by */
@@ -2209,17 +2261,80 @@ typedef struct PartitionScoreContext
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
 	/* the followed input is a VALUES entry or function, not a scan */
 	bool  reject_field_input;
-	List *followed[2][2]; /* columns followed, by mode */
+	HTAB *followed[2][2]; /* columns followed, by mode */
 } PartitionScoreContext;
+
+typedef struct ScoreWalkBudget
+{
+	uint64 steps;
+} ScoreWalkBudget;
+
+#define TP_SCORE_WALK_LIMIT 1048576
+
+static void
+score_walk_step(ScoreWalkBudget *budget)
+{
+	CHECK_FOR_INTERRUPTS();
+	if (budget != NULL && ++budget->steps > TP_SCORE_WALK_LIMIT)
+		tp_report_cannot_bind_error();
+}
 
 /*
  * A fixed leaf can be bound after planning without changing index pathkeys.
  * Expressions receiving rows from several leaves use a tableoid Var that
  * core carries through the plan instead.
  */
+typedef struct ScorePlanColumnKey
+{
+	Plan	  *plan;
+	AttrNumber attno;
+} ScorePlanColumnKey;
+
+typedef struct ScorePlanColumnEntry
+{
+	ScorePlanColumnKey key;
+	Oid				   table_oid;
+	bool			   resolved;
+} ScorePlanColumnEntry;
+
+typedef struct ScorePlanTableContext
+{
+	List *rtable;
+	HTAB *columns;
+	bool  include_partitioned;
+} ScorePlanTableContext;
+
+static Oid score_expression_table_internal(
+		Plan *plan, Node *expr, ScorePlanTableContext *context);
+
 static Oid
-score_expression_table(
-		Plan *plan, Node *expr, List *rtable, bool include_partitioned)
+score_plan_column_table(
+		Plan *plan, AttrNumber attno, ScorePlanTableContext *context)
+{
+	ScorePlanColumnKey	  key = {.plan = plan, .attno = attno};
+	ScorePlanColumnEntry *entry;
+	TargetEntry			 *tle;
+	bool				  found;
+
+	CHECK_FOR_INTERRUPTS();
+	entry = hash_search(context->columns, &key, HASH_ENTER, &found);
+	if (found)
+		return entry->resolved ? entry->table_oid : InvalidOid;
+
+	entry->resolved = false;
+	tle				= get_tle_by_resno(plan->targetlist, attno);
+	if (tle != NULL)
+		entry->table_oid = score_expression_table_internal(
+				plan, (Node *)tle->expr, context);
+	else
+		entry->table_oid = InvalidOid;
+	entry->resolved = true;
+	return entry->table_oid;
+}
+
+static Oid
+score_expression_table_internal(
+		Plan *plan, Node *expr, ScorePlanTableContext *context)
 {
 	List *vars = pull_var_clause(
 			expr,
@@ -2233,6 +2348,7 @@ score_expression_table(
 		Var *var	   = lfirst(lc);
 		Oid	 table_oid = InvalidOid;
 
+		CHECK_FOR_INTERRUPTS();
 		if (!IsA(var, Var))
 		{
 			result = InvalidOid;
@@ -2244,49 +2360,36 @@ score_expression_table(
 												  : plan->righttree;
 
 			if (child != NULL)
-			{
-				TargetEntry *tle =
-						get_tle_by_resno(child->targetlist, var->varattno);
-
-				if (tle != NULL)
-					table_oid = score_expression_table(
-							child,
-							(Node *)tle->expr,
-							rtable,
-							include_partitioned);
-			}
+				table_oid =
+						score_plan_column_table(child, var->varattno, context);
 		}
 		else if (
 				var->varno > 0 &&
-				(unsigned int)var->varno <= (unsigned int)list_length(rtable))
+				(unsigned int)var->varno <=
+						(unsigned int)list_length(context->rtable))
 		{
-			RangeTblEntry *rte = rt_fetch(var->varno, rtable);
+			RangeTblEntry *rte = rt_fetch(var->varno, context->rtable);
 
 			if (rte->rtekind == RTE_RELATION &&
-				(include_partitioned ||
+				(context->include_partitioned ||
 				 (rte->relkind != RELKIND_PARTITIONED_TABLE &&
 				  !(rte->inh && has_subclass(rte->relid)))))
 				table_oid = rte->relid;
 			else if (IsA(plan, SubqueryScan))
 			{
-				Plan		*child = ((SubqueryScan *)plan)->subplan;
-				TargetEntry *tle =
-						get_tle_by_resno(child->targetlist, var->varattno);
+				Plan *child = ((SubqueryScan *)plan)->subplan;
 
-				if (tle != NULL)
-					table_oid = score_expression_table(
-							child,
-							(Node *)tle->expr,
-							rtable,
-							include_partitioned);
+				table_oid =
+						score_plan_column_table(child, var->varattno, context);
 			}
 		}
 
 		/* An Append or aggregate can obscure the physical source. */
-		if (!OidIsValid(table_oid) && include_partitioned &&
-			var->varnosyn > 0 && var->varnosyn <= (Index)list_length(rtable))
+		if (!OidIsValid(table_oid) && context->include_partitioned &&
+			var->varnosyn > 0 &&
+			var->varnosyn <= (Index)list_length(context->rtable))
 		{
-			RangeTblEntry *rte = rt_fetch(var->varnosyn, rtable);
+			RangeTblEntry *rte = rt_fetch(var->varnosyn, context->rtable);
 
 			if (rte->rtekind == RTE_RELATION)
 				table_oid = rte->relid;
@@ -2304,6 +2407,24 @@ score_expression_table(
 	return result;
 }
 
+static Oid
+score_expression_table(
+		Plan *plan, Node *expr, List *rtable, bool include_partitioned)
+{
+	HASHCTL ctl =
+			{.keysize	= sizeof(ScorePlanColumnKey),
+			 .entrysize = sizeof(ScorePlanColumnEntry)};
+	ScorePlanTableContext context =
+			{.rtable = rtable, .include_partitioned = include_partitioned};
+	Oid result;
+
+	context.columns = hash_create(
+			"BM25 score plan columns", 32, &ctl, HASH_ELEM | HASH_BLOBS);
+	result = score_expression_table_internal(plan, expr, &context);
+	hash_destroy(context.columns);
+	return result;
+}
+
 /*
  * Resolve a plain Var score operand to the table column it reads, looking
  * through join, subquery and Append outputs.  Expressions do not resolve.
@@ -2315,6 +2436,7 @@ score_anchor_column(
 	Var	 *var;
 	Plan *child = NULL;
 
+	CHECK_FOR_INTERRUPTS();
 	expr = strip_relabels(expr);
 	var	 = (Var *)expr;
 	if (expr == NULL || !IsA(expr, Var))
@@ -2666,13 +2788,32 @@ collect_nested_score(Node *node, void *arg)
 static bool
 column_followed(PartitionScoreContext *context, void *column)
 {
-	List **followed = &context->followed[context->reject_field_input]
+	HTAB **followed = &context->followed[context->reject_field_input]
 										[context->rows_preserved];
+	HASHCTL ctl = {.keysize = sizeof(void *), .entrysize = sizeof(void *)};
+	bool	found;
 
-	if (list_member_ptr(*followed, column))
-		return true;
-	*followed = lappend(*followed, column);
-	return false;
+	score_walk_step(context->budget);
+	if (*followed == NULL)
+		*followed = hash_create(
+				"BM25 followed score columns",
+				32,
+				&ctl,
+				HASH_ELEM | HASH_BLOBS);
+	hash_search(*followed, &column, HASH_ENTER, &found);
+	return found;
+}
+
+static void
+reset_followed_columns(PartitionScoreContext *context)
+{
+	for (int reject = 0; reject < 2; reject++)
+		for (int preserved = 0; preserved < 2; preserved++)
+		{
+			if (context->followed[reject][preserved] != NULL)
+				hash_destroy(context->followed[reject][preserved]);
+			context->followed[reject][preserved] = NULL;
+		}
 }
 
 static List *
@@ -2691,6 +2832,7 @@ score_subquery_stack(RangeTblEntry *rte, List *stack, CommonTableExpr **source)
 	{
 		CommonTableExpr *cte = lfirst_node(CommonTableExpr, lc);
 
+		CHECK_FOR_INTERRUPTS();
 		if (strcmp(cte->ctename, rte->ctename) == 0)
 		{
 			*source = cte;
@@ -2720,7 +2862,7 @@ collect_ordering_score(
 	CommonTableExpr *cte		= NULL;
 	List			*saved_path = context->cte_path;
 
-	CHECK_FOR_INTERRUPTS();
+	score_walk_step(context->budget);
 	check_stack_depth();
 	if (is_bm25_score_opexpr(expr, context->oids))
 	{
@@ -2799,7 +2941,10 @@ collect_ordering_score(
 				rt_fetch(var->varno, query->rtable)->eref->colnames);
 
 		while (column.varattno++ < ncolumns)
+		{
+			score_walk_step(context->budget);
 			collect_ordering_score((Node *)&column, query_stack, context);
+		}
 		return;
 	}
 
@@ -2812,6 +2957,7 @@ collect_ordering_score(
 		{
 			Node *node = linitial(pending);
 
+			score_walk_step(context->budget);
 			pending = list_delete_first(pending);
 			if (IsA(node, SetOperationStmt))
 			{
@@ -2876,10 +3022,13 @@ collect_ordering_score(
 		/* A VALUES entry or function input is not a scan column. */
 		context->reject_field_input = true;
 		foreach (lc, rte->values_lists)
+		{
+			score_walk_step(context->budget);
 			collect_ordering_score(
 					list_nth(lfirst(lc), var->varattno - 1),
 					query_stack,
 					context);
+		}
 		context->reject_field_input = reject;
 		return;
 	}
@@ -2893,6 +3042,7 @@ collect_ordering_score(
 		{
 			RangeTblFunction *rtfunc = lfirst_node(RangeTblFunction, lc);
 
+			score_walk_step(context->budget);
 			if (attno <= rtfunc->funccolcount)
 			{
 				if (!column_followed(context, rtfunc))
@@ -2968,23 +3118,27 @@ collect_ordering_scores_walker(Node *node, void *arg)
 		/* A grouped sort key still needs its clause field bound per row. */
 		context->rows_preserved = query_preserves_score_rows(query);
 		context->root			= query;
-		memset(context->followed, 0, sizeof(context->followed));
+		reset_followed_columns(context);
 		foreach (lc, query->sortClause)
+		{
+			score_walk_step(context->budget);
 			collect_ordering_score(
 					(Node *)get_sortgroupclause_expr(
 							lfirst(lc), query->targetList),
 					context->query_stack,
 					context);
+		}
 		/* Core can sort either input for comparison, even through a
 		 * projection or a CTE defined outside this query level. */
 		if (query->setOperations)
 		{
 			context->collecting_set = true;
-			memset(context->followed, 0, sizeof(context->followed));
+			reset_followed_columns(context);
 			foreach (lc, query->targetList)
 			{
 				TargetEntry *tle = lfirst_node(TargetEntry, lc);
 
+				score_walk_step(context->budget);
 				if (!tle->resjunk)
 					collect_ordering_score(
 							(Node *)tle->expr, context->query_stack, context);
@@ -2993,6 +3147,7 @@ collect_ordering_scores_walker(Node *node, void *arg)
 		}
 		result = query_tree_walker(
 				query, collect_ordering_scores_walker, arg, 0);
+		reset_followed_columns(context);
 		context->query_stack = saved;
 		return result;
 	}
@@ -3008,8 +3163,15 @@ collect_ordering_scores_walker(Node *node, void *arg)
 typedef struct ScoreCTE
 {
 	CommonTableExpr *cte;
+	ScoreWalkBudget *budget;
 	Index			 depth;
 } ScoreCTE;
+
+typedef struct ExpandScoreContext
+{
+	List			*outputs;
+	ScoreWalkBudget *budget;
+} ExpandScoreContext;
 
 static bool
 score_cte_barrier(Node *node, void *arg)
@@ -3018,10 +3180,11 @@ score_cte_barrier(Node *node, void *arg)
 
 	if (!node)
 		return false;
+	score_walk_step(source->budget);
 	if (IsA(node, Query))
 	{
 		Query	*query = (Query *)node;
-		ScoreCTE sub   = {source->cte, source->depth + 1};
+		ScoreCTE sub   = {source->cte, source->budget, source->depth + 1};
 
 		if (query->commandType != CMD_SELECT || query->rowMarks)
 			return true;
@@ -3046,9 +3209,10 @@ inline_score_cte(Node *node, void *arg)
 
 	if (!node)
 		return false;
+	score_walk_step(source->budget);
 	if (IsA(node, Query))
 	{
-		ScoreCTE sub = {source->cte, source->depth + 1};
+		ScoreCTE sub = {source->cte, source->budget, source->depth + 1};
 
 		return query_tree_walker(
 				(Query *)node, inline_score_cte, &sub, QTW_EXAMINE_RTES_AFTER);
@@ -3080,8 +3244,11 @@ inline_score_cte(Node *node, void *arg)
 static bool
 expand_score_ctes(Node *node, void *arg)
 {
+	ExpandScoreContext *context = arg;
+
 	if (!node)
 		return false;
+	score_walk_step(context->budget);
 	if (IsA(node, Query))
 	{
 		Query	 *query = (Query *)node;
@@ -3092,12 +3259,16 @@ expand_score_ctes(Node *node, void *arg)
 		foreach (lc, query->cteList)
 		{
 			CommonTableExpr *cte	= lfirst_node(CommonTableExpr, lc);
-			ScoreCTE		 source = {cte, 0};
+			ScoreCTE		 source = {cte, context->budget, 0};
 			ListCell		*output;
 
+			score_walk_step(context->budget);
 			foreach (output, castNode(Query, cte->ctequery)->targetList)
-				if (list_member_ptr(arg, lfirst(output)))
+			{
+				score_walk_step(context->budget);
+				if (list_member_ptr(context->outputs, lfirst(output)))
 					break;
+			}
 			if (!output || score_cte_barrier(cte->ctequery, &source) ||
 				contain_volatile_functions(cte->ctequery))
 				continue;
@@ -3583,6 +3754,7 @@ typedef struct GroupBinding
 typedef struct GroupSource
 {
 	struct GroupSource *outer;
+	ScoreWalkBudget	   *budget;
 	List			   *stack;
 	List			   *keys; /* (projected OID Var, key of the outer group) */
 	GroupBinding	   *binding;
@@ -3605,6 +3777,7 @@ projected_oid_var(Query *query, Var *id)
 		TargetEntry	  *tle;
 		Var			  *source;
 
+		CHECK_FOR_INTERRUPTS();
 		if (rte->rtekind != RTE_SUBQUERY ||
 			!query_preserves_score_rows(rte->subquery))
 			break;
@@ -3632,6 +3805,7 @@ projected_oids(GroupSource *input, Var *var, AttrNumber attno)
 		List *pair = lfirst(lc);
 		Var	 *id   = linitial_node(Var, pair);
 
+		score_walk_step(input->budget);
 		if (id->varlevelsup == var->varlevelsup && id->varno == var->varno &&
 			id->varattno == attno)
 			keys = lappend(keys, lsecond(pair));
@@ -3653,6 +3827,7 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 	bool			  left_failed;
 	bool			  right_failed;
 
+	score_walk_step(input->budget);
 	check_stack_depth();
 	if (IsA(node, RangeTblRef))
 	{
@@ -3662,7 +3837,10 @@ set_score_source(Node *node, Var *var, GroupSource *input)
 
 		column.varno = ((RangeTblRef *)node)->rtindex;
 		foreach (lc, arm.keys)
+		{
+			score_walk_step(input->budget);
 			linitial_node(Var, (List *)lfirst(lc))->varno = column.varno;
+		}
 		/* Each arm must prove its source independently of the outer
 		 * materialization barrier, including the leftmost one. */
 		source.opaque = false;
@@ -3757,6 +3935,7 @@ ungrouped_score_source(Node *node, void *arg)
 	if (node == NULL || IsA(node, Aggref) || IsA(node, SubLink) ||
 		IsA(node, GroupingFunc))
 		return false;
+	score_walk_step(input->budget);
 	node = strip_relabels(node);
 	if (!IsA(node, Var))
 	{
@@ -3791,6 +3970,7 @@ ungrouped_score_source(Node *node, void *arg)
 			List *pair = lfirst(lc);
 			Var	 *id   = linitial_node(Var, pair);
 
+			score_walk_step(input->budget);
 			if (id->varlevelsup == var->varlevelsup && id->varno == var->varno)
 			{
 				Var *key = copyObject(id);
@@ -3848,6 +4028,7 @@ ungrouped_score_source(Node *node, void *arg)
 					Var	 *id   = linitial_node(Var, pair);
 					Expr *key  = lsecond(pair);
 
+					score_walk_step(input->budget);
 					if (list_member(input->seed->tableoids, key) &&
 						list_member(
 								projected_oids(input, var, id->varattno), key))
@@ -3888,6 +4069,7 @@ ungrouped_score_source(Node *node, void *arg)
 			TargetEntry *target;
 			Var			*id;
 
+			score_walk_step(input->budget);
 			if (input->row_level)
 			{
 				Var *key;
@@ -3980,12 +4162,16 @@ ungrouped_score_source(Node *node, void *arg)
 /* Inner GROUP BY keys alone cannot identify a regrouped row. A row-level
  * score can still obtain its physical source after subquery pull-up. */
 static GroupBinding
-group_score_binding(Node *left, List *stack, bool grouped)
+group_score_binding(
+		Node *left, List *stack, bool grouped, ScoreWalkBudget *budget)
 {
 	Query		*owner	 = linitial_node(Query, stack);
 	GroupBinding binding = {0};
 	GroupSource	 input =
-			{.stack = stack, .binding = &binding, .row_level = !grouped};
+			{.budget	= budget,
+			 .stack		= stack,
+			 .binding	= &binding,
+			 .row_level = !grouped};
 	ListCell *lc;
 
 	foreach (lc, grouped ? owner->groupClause : NIL)
@@ -3995,6 +4181,7 @@ group_score_binding(Node *left, List *stack, bool grouped)
 				get_sortgroupclause_expr(lfirst(lc), owner->targetList));
 		Expr *grouped_key;
 
+		score_walk_step(budget);
 		if (!IsA(key, Var) || key->vartype != OIDOID || key->varlevelsup != 0)
 			continue;
 		grouped_key = grouped_score_column(owner, key->varno, key->varattno);
@@ -4618,8 +4805,9 @@ bind_partition_score_mutator(Node *node, void *arg)
 		{
 			List *column;
 
-			binding = group_score_binding(left, context->query_stack, grouped);
-			column	= binding.columns ? linitial(binding.columns) : NIL;
+			binding = group_score_binding(
+					left, context->query_stack, grouped, context->budget);
+			column = binding.columns ? linitial(binding.columns) : NIL;
 
 			/* Different set arms need a proven physical source and a
 			 * first-key check for each contributing column. */
@@ -5633,7 +5821,7 @@ prepare_score_walker(Node *node, void *context)
 		if (call->funcid == oids->bm25_field_func_oid)
 			prepare_weight_cast(call, prep);
 		else
-			expand_field_defaults(call);
+			expand_field_defaults(call, oids->bm25_field_func_oid);
 	}
 	else if (IsA(node, OpExpr))
 	{
@@ -5697,32 +5885,6 @@ tp_executor_start(QueryDesc *query, int eflags)
 	PG_END_TRY();
 }
 
-/* Avoid parsing unrelated bodies. Quoting can escape part of a name. */
-static bool
-mentions_field_provider(const char *sql)
-{
-	ListCell *lc;
-
-	foreach (lc, field_providers)
-	{
-		Oid			oid	 = lfirst_oid(lc);
-		const char *func = oid == planning_field_oid ? "bm25_field"
-													 : get_func_name(oid);
-		size_t		len;
-
-		if (!func)
-			continue;
-		if (strchr(func, '"'))
-			return true;
-		len = strlen(func);
-		for (const char *p = sql; *p; p++)
-			if (pg_strncasecmp(p, func, len) == 0 ||
-				pg_strncasecmp(p, "U&\"", 3) == 0)
-				return true;
-	}
-	return false;
-}
-
 /* An earlier schema's identical signature need not accept the same
  * argument names or defaults. Let core match the actual call shape. */
 static bool
@@ -5740,7 +5902,8 @@ raw_weight_call(List *name, int nargs, List *argnames, bool expand_variadic)
 #endif
 	for (; candidate; candidate = candidate->next)
 	{
-		if (!list_member_oid(field_providers, candidate->oid))
+		CHECK_FOR_INTERRUPTS();
+		if (!is_field_provider(candidate->oid, planning_field_oid))
 			continue;
 		if (candidate->oid == planning_field_oid ? nargs == 3
 												 : candidate->ndargs > 0)
@@ -5835,8 +5998,6 @@ raw_weight_candidate(Node *node, SQLFunctionParseInfoPtr info)
 	}
 
 	/* Both d.f and ($1).f can call f(d) with omitted defaults. */
-	if (list_length(field_providers) <= 1)
-		return false;
 	if (IsA(node, ColumnRef))
 	{
 		fields = ((ColumnRef *)node)->fields;
@@ -5900,7 +6061,7 @@ contains_weight(Node *node, void *raw)
 				return true;
 		}
 		else
-			expand_field_defaults(call);
+			expand_field_defaults(call, planning_field_oid);
 	}
 	return expression_tree_walker(node, contains_weight, raw);
 }
@@ -5926,9 +6087,9 @@ sql_body_has_weight(HeapTuple tuple)
 		List *stmts;
 		bool  found;
 
-		if (!mentions_field_provider(sql))
-			return false;
+		CHECK_FOR_INTERRUPTS();
 		stmts = raw_parser(sql, RAW_PARSE_DEFAULT);
+		CHECK_FOR_INTERRUPTS();
 		if (list_length(stmts) != 1)
 			return false;
 		stmt = linitial_node(RawStmt, stmts)->stmt;
@@ -7064,9 +7225,10 @@ tp_planner_hook(
 	MemoryContext	 caller_context	  = CurrentMemoryContext;
 	PlanningContext *saved_context;
 	BM25OidCache	*saved_carry_oids;
-	Oid				 saved_field_oid  = planning_field_oid;
-	ScorePreparation prep			  = {.oids = &oid_cache};
-	List			*row_dependencies = NIL;
+	Oid				 saved_field_oid   = planning_field_oid;
+	ScorePreparation prep			   = {.oids = &oid_cache};
+	ScoreWalkBudget	 score_walk_budget = {0};
+	List			*row_dependencies  = NIL;
 
 	/* Get BM25 OIDs - if extension not installed, just pass through */
 	if (!get_bm25_oids(&oid_cache))
@@ -7110,13 +7272,19 @@ tp_planner_hook(
 	prepare_score_walker((Node *)parse, &prep);
 	if (prep.found)
 	{
-		PartitionScoreContext context = {.oids = &oid_cache};
+		PartitionScoreContext context =
+				{.oids = &oid_cache, .budget = &score_walk_budget};
 
 		collect_ordering_scores_walker((Node *)parse, &context);
 		if (context.score_outputs)
 		{
-			expand_score_ctes((Node *)parse, context.score_outputs);
-			context = (PartitionScoreContext){.oids = &oid_cache};
+			ExpandScoreContext expand =
+					{.outputs = context.score_outputs,
+					 .budget  = &score_walk_budget};
+
+			expand_score_ctes((Node *)parse, &expand);
+			context = (PartitionScoreContext){.oids	  = &oid_cache,
+											  .budget = &score_walk_budget};
 			collect_ordering_scores_walker((Node *)parse, &context);
 		}
 		parse = (Query *)bind_partition_score_mutator((Node *)parse, &context);
