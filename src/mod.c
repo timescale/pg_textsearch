@@ -4112,16 +4112,8 @@ tp_detached_partition_oids(AlterTableStmt *stmt, Oid *parent_oid)
 				tp_detached_partition_lockmode(cmd),
 				false);
 		if (list_member_oid(children, partition_oid))
-		{
-			if (!object_ownercheck(
-						RelationRelationId, partition_oid, GetUserId()))
-				aclcheck_error(
-						ACLCHECK_NOT_OWNER,
-						get_relkind_objtype(get_rel_relkind(partition_oid)),
-						partition_cmd->name->relname);
 			partition_oids =
 					list_append_unique_oid(partition_oids, partition_oid);
-		}
 	}
 	list_free(children);
 	return partition_oids;
