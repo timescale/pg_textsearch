@@ -530,4 +530,26 @@ SELECT indisvalid FROM pg_index WHERE indexrelid = 'pt_idx'::regclass;
 SELECT id, round((title <@> to_bm25query('run', 'pt_idx'))::numeric, 4) AS s
 FROM pt ORDER BY title <@> to_bm25query('run', 'pt_idx'), id LIMIT 10;
 DROP TABLE pt;
+-- ATTACH PARTITION leaves other access methods' index options alone
+CREATE TABLE attach_relopt_parent (id int, body text)
+    PARTITION BY RANGE (id);
+CREATE INDEX attach_relopt_btree ON attach_relopt_parent USING btree (id)
+    WITH (fillfactor = 70);
+CREATE INDEX attach_relopt_brin ON attach_relopt_parent USING brin (id)
+    WITH (pages_per_range = 1);
+CREATE TABLE attach_relopt_child1 (LIKE attach_relopt_parent);
+ALTER TABLE attach_relopt_parent ATTACH PARTITION attach_relopt_child1
+    FOR VALUES FROM (0) TO (10);
+CREATE TABLE attach_relopt_child2 (LIKE attach_relopt_parent);
+CREATE INDEX attach_relopt_child2_btree ON attach_relopt_child2
+    USING btree (id) WITH (fillfactor = 70);
+ALTER TABLE attach_relopt_parent ATTACH PARTITION attach_relopt_child2
+    FOR VALUES FROM (10) TO (20);
+ALTER INDEX attach_relopt_btree
+    ATTACH PARTITION attach_relopt_child2_btree;
+SELECT count(*) AS attached_indexes
+FROM pg_inherits WHERE inhparent IN ('attach_relopt_btree'::regclass,
+                                     'attach_relopt_brin'::regclass);
+DROP TABLE attach_relopt_parent;
+
 DROP EXTENSION pg_textsearch CASCADE;
