@@ -2257,12 +2257,12 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		Oid				named = get_tpquery_index_oid(query);
 		int32			field = typed ? score_field_id + 1 : 0;
 		Oid				relid = tp_anchor_desc_relid(desc);
+		oidvector	   *extra = score_extra_pairs(fcinfo);
 
 		if (state->anchor_index != named || state->anchor_desc != desc ||
 			state->anchor_field != field)
 		{
-			int		   slot = 0;
-			oidvector *extra;
+			int slot = 0;
 
 			tp_validate_anchor(
 					named,
@@ -2270,7 +2270,6 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 					tp_anchor_desc_attno(desc),
 					typed,
 					tp_anchor_desc_ranked(desc));
-			extra = score_extra_pairs(fcinfo);
 			if (extra != NULL)
 			{
 				if (binding)
