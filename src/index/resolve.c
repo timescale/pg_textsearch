@@ -208,6 +208,34 @@ tp_index_field_attnos(
 	return attnos;
 }
 
+static void
+tp_require_column_in_relation(
+		Oid heap_oid, AttrNumber attno, Oid relid, ObjectType objtype)
+{
+	char *name = get_attname(heap_oid, attno, false);
+
+	if (get_attnum(relid, name) == InvalidAttrNumber)
+		aclcheck_error_col(
+				ACLCHECK_NO_PRIV, objtype, get_rel_name(relid), name);
+}
+
+static void
+tp_require_columns_in_relation(Oid heap_oid, Oid relid, ObjectType objtype)
+{
+	Relation  heap = table_open(heap_oid, AccessShareLock);
+	TupleDesc desc = RelationGetDescr(heap);
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, i);
+
+		if (!attr->attisdropped)
+			tp_require_column_in_relation(
+					heap_oid, attr->attnum, relid, objtype);
+	}
+	table_close(heap, AccessShareLock);
+}
+
 /*
  * Require userid's SELECT on relid, or else on each column in attnos (offsets
  * of heap_oid's attributes, mapped to relid by name).  A whole-row reference
@@ -223,9 +251,28 @@ tp_check_heap_column_privileges(
 	bool	   wholerow = false;
 	int		   i		= -1;
 
+	objtype = get_relkind_objtype(get_rel_relkind(relid));
+
+	/*
+	 * SELECT on relid covers only relid's own columns.  When heap_oid is a
+	 * child with extra columns, those must exist in relid before any
+	 * privilege, table-level or column-level, can apply to them.
+	 */
+	if (relid != heap_oid)
+	{
+		while ((i = bms_next_member(attnos, i)) >= 0)
+		{
+			AttrNumber attno = i + FirstLowInvalidHeapAttributeNumber;
+
+			if (attno <= InvalidAttrNumber)
+				tp_require_columns_in_relation(heap_oid, relid, objtype);
+			else
+				tp_require_column_in_relation(heap_oid, attno, relid, objtype);
+		}
+		i = -1;
+	}
 	if (result == ACLCHECK_OK)
 		return;
-	objtype = get_relkind_objtype(get_rel_relkind(relid));
 	if (bms_is_empty(attnos))
 		aclcheck_error(result, objtype, get_rel_name(relid));
 	while ((i = bms_next_member(attnos, i)) >= 0)

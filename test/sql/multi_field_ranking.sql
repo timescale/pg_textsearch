@@ -3071,6 +3071,41 @@ DROP TABLE mf_acl_docs, mf_acl_queries, mf_acl_expr;
 DROP FUNCTION mf_acl_plan(text, bool), mf_acl_shout(text);
 DROP ROLE mf_acl_reader;
 RESET enable_seqscan;
+-- SELECT on an inheritance parent covers only the parent's columns. A field
+-- that exists only in the child is rejected whether the query value is
+-- known at planning or only at run time; an inherited field still ranks.
+CREATE TABLE mf_acl_parent(id int, t text);
+CREATE INDEX mf_acl_parent_idx ON mf_acl_parent USING bm25(t)
+WITH (text_config='simple') WHERE id < 0;
+CREATE TABLE mf_acl_child(c text) INHERITS (mf_acl_parent);
+INSERT INTO mf_acl_child VALUES
+    (10, 'inherited needle', 'child needle'),
+    (11, 'inherited other', 'child other');
+CREATE INDEX mf_acl_child_idx ON mf_acl_child USING bm25(t, c)
+WITH (text_config='simple');
+CREATE TABLE mf_acl_child_queries(q bm25rowquery);
+INSERT INTO mf_acl_child_queries VALUES (bm25_query(
+    'mf_acl_child_idx', bm25_field('c', 'needle')));
+CREATE ROLE mf_acl_parent_reader;
+GRANT SELECT ON mf_acl_parent, mf_acl_child_queries TO mf_acl_parent_reader;
+SET enable_seqscan = off;
+SET ROLE mf_acl_parent_reader;
+SET plan_cache_mode = force_generic_plan;
+PREPARE mf_acl_child_rank(bm25rowquery) AS
+SELECT id FROM mf_acl_parent ORDER BY mf_acl_parent <@> $1 LIMIT 2;
+EXECUTE mf_acl_child_rank(bm25_query(
+    'mf_acl_child_idx', bm25_field('c', 'needle')));
+SELECT id FROM mf_acl_parent
+ORDER BY mf_acl_parent <@> (SELECT q FROM mf_acl_child_queries) LIMIT 2;
+EXECUTE mf_acl_child_rank(bm25_query(
+    'mf_acl_child_idx', bm25_field('t', 'needle')));
+DEALLOCATE mf_acl_child_rank;
+RESET plan_cache_mode;
+RESET ROLE;
+RESET enable_seqscan;
+DROP TABLE mf_acl_child_queries, mf_acl_child, mf_acl_parent;
+DROP ROLE mf_acl_parent_reader;
+
 -- An inheritance child index is used for a typed query only when every key
 -- corresponds in order; a reordered child must not be scanned silently.
 CREATE TABLE mfi_parent(id int, a text, b text, c text);
