@@ -36,6 +36,9 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
+    - name: Test build and run directory handling
+      run: bash test/scripts/valgrind_dirs_test.sh
+
     - name: Cache PostgreSQL ${{ matrix.pg }}
       id: cache-postgresql
       uses: actions/cache@v4
@@ -73,8 +76,8 @@ jobs:
       with:
         name: valgrind-pg${{ matrix.pg }}
         path: |
-          tmp_valgrind/*/logs/
-          tmp_valgrind/*/run.log
-          tmp_valgrind/*/postmaster.log
-          tmp_valgrind/*/regression.diffs
+          tmp_valgrind/run-*/s*/logs/
+          tmp_valgrind/run-*/s*/run.log
+          tmp_valgrind/run-*/s*/postmaster.log
+          tmp_valgrind/run-*/s*/out/*/regression.diffs
         retention-days: 7

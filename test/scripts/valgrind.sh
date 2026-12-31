@@ -12,13 +12,13 @@
 #   VALGRIND_JOBS    clusters to run in parallel (default: 1).  Each
 #                    cluster runs "preload" first (if listed), then pulls
 #                    the remaining tests from a shared queue.
-#   VALGRIND_DIR     work directory (default: tmp_valgrind)
+#   VALGRIND_DIR     parent for run directories (default: tmp_valgrind)
 #   VALGRIND_PORT    first port (default: 55434); cluster N uses PORT+N
-#   VALGRIND_EXTRA   extra valgrind options
+#   VALGRIND_EXTRA   extra whitespace-separated valgrind options
 #
 # Exits non-zero if pg_regress fails or any process reports a memcheck
-# error.  Cluster N leaves per-process logs in $VALGRIND_DIR/sN/logs
-# and each test's pg_regress output in $VALGRIND_DIR/sN/out/TEST.
+# error.  Each invocation creates a run-* directory under $VALGRIND_DIR,
+# with per-process logs in sN/logs and pg_regress output in sN/out/TEST.
 
 set -uo pipefail
 
@@ -49,6 +49,7 @@ if ! "${pg_config}" --cppflags | grep -q -- '-DUSE_VALGRIND' &&
 fi
 
 supp_args=(--suppressions="${repo_root}/test/valgrind.supp")
+read -r -a extra_args <<<"${VALGRIND_EXTRA:-}"
 if [[ -f "${sharedir}/valgrind.supp" ]]; then
 	supp_args+=(--suppressions="${sharedir}/valgrind.supp")
 else
@@ -94,7 +95,7 @@ run_cluster() {
 	cat >>"${data}/postgresql.conf" <<-EOF
 		port = ${port}
 		listen_addresses = ''
-		unix_socket_directories = '${dir}'
+		unix_socket_directories = '"${dir}"'
 		shared_preload_libraries = 'pg_textsearch'
 		max_connections = 20
 		shared_buffers = 128MB
@@ -108,16 +109,18 @@ run_cluster() {
 
 	# pg_ctl -p names the postmaster executable; make that valgrind.
 	# Forked backends and workers inherit the instrumentation.
-	cat >"${wrapper}" <<-EOF
-		#!/usr/bin/env bash
-		exec valgrind --quiet --trace-children=yes --track-origins=yes \\
-		    --read-var-info=yes --num-callers=40 --leak-check=no \\
-		    --gen-suppressions=all \\
-		    --error-markers=VALGRINDERROR-BEGIN,VALGRINDERROR-END \\
-		    ${supp_args[*]} ${VALGRIND_EXTRA:-} \\
-		    --log-file=${logs}/%p.log "${bindir}/postgres" "\$@"
-	EOF
-	chmod +x "${wrapper}"
+	{
+		printf '%s\n' '#!/usr/bin/env bash'
+		printf 'exec valgrind'
+		printf ' %q' --quiet --trace-children=yes --track-origins=yes \
+			--read-var-info=yes --num-callers=40 --leak-check=no \
+			--gen-suppressions=all \
+			--error-markers=VALGRINDERROR-BEGIN,VALGRINDERROR-END \
+			"${supp_args[@]}" "${extra_args[@]}" \
+			"--log-file=${logs}/%p.log" "${bindir}/postgres"
+		printf '%s\n' ' "$@"'
+	} >"${wrapper}" || return 1
+	chmod +x "${wrapper}" || return 1
 
 	if ! "${bindir}/pg_ctl" start -D "${data}" -p "${wrapper}" \
 		-l "${dir}/postmaster.log" -w -t 600 >/dev/null; then
@@ -155,10 +158,14 @@ done
 ((jobs > ${#tests[@]} && ${#tests[@]} > 0)) && jobs=${#tests[@]}
 ((jobs < 1)) && jobs=1
 
-rm -rf "${work}"
-mkdir -p "${work}"
-printf '%s\n' "${tests[@]}" >"${work}/queue"
-echo 0 >"${work}/queue.next"
+if ! run_dir=$(mkdir -p -- "${work}" && CDPATH= cd -- "${work}" &&
+	mktemp -d "${PWD}/run-XXXXXX"); then
+	echo "error: cannot create run directory under ${work}" >&2
+	exit 2
+fi
+work=${run_dir}
+printf '%s\n' "${tests[@]}" >"${work}/queue" || exit 1
+echo 0 >"${work}/queue.next" || exit 1
 echo "Running ${#tests[@]} test(s) in ${jobs} valgrind cluster(s)" \
 	"under ${work}..."
 
@@ -190,10 +197,10 @@ if [[ -n "${error_logs}" ]]; then
 	echo
 	echo "Valgrind reported errors in $(echo "${error_logs}" | wc -l)" \
 		"process(es):"
-	for f in ${error_logs}; do
+	while IFS= read -r f; do
 		echo "==== ${f}"
 		sed -n '/VALGRINDERROR-BEGIN/,/VALGRINDERROR-END/p' "${f}"
-	done
+	done <<<"${error_logs}"
 	exit 1
 fi
 

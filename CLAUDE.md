@@ -117,7 +117,7 @@ make expected          # generate expected output from test results
 
 ### Valgrind
 ```bash
-# Build a USE_VALGRIND server (memcheck then tracks palloc chunks)
+# Build a USE_VALGRIND server in a new or empty source directory
 .github/scripts/build-postgres-valgrind.sh 18.4 ~/pgbuild-vg ~/pg-vg
 make install PG_CONFIG=~/pg-vg/bin/pg_config
 make test-valgrind PG_CONFIG=~/pg-vg/bin/pg_config VALGRIND_JOBS=8
@@ -127,7 +127,8 @@ Expect a ~30x slowdown; the full suite takes hours even when sharded
 (`parallel_build` alone ~1h). Glibc debug symbols must match the
 installed glibc exactly or valgrind refuses to start. Suppressions
 specific to this extension go in `test/valgrind.supp`. CI runs this
-nightly (`valgrind.yml`).
+nightly (`valgrind.yml`). Each run leaves logs in its own
+`tmp_valgrind/run-*` directory.
 
 ### Debug Builds
 ```bash
