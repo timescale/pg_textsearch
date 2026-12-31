@@ -580,8 +580,9 @@ WHERE am.amname = 'bm25';
 ## Limitations
 
 - A ranked query supports at most 10,000 distinct `(field, term)` pairs
-  across all weighted clauses. Larger queries fail with
-  `program_limit_exceeded` before per-term scoring iterators are allocated.
+  and 20,000 analyzed term entries across all weighted clauses. Larger
+  queries fail with `program_limit_exceeded` before per-term scoring
+  iterators are allocated.
 
 ### Row-Level Security
 
