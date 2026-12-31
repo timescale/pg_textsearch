@@ -410,4 +410,56 @@ BEGIN
 END;
 $$;
 SQL
+echo "Testing pre-commit bulk-load check after another session drops the index"
+bulk_fd=
+mkfifo "${TEST_DIR}/bulk.sql"
+exec {bulk_fd}<>"${TEST_DIR}/bulk.sql"
+sql <<'SQL'
+CREATE TABLE bulk_docs (id int, txt text);
+CREATE INDEX bulk_idx ON bulk_docs USING bm25 (txt)
+WITH (text_config = 'english');
+SQL
+PGAPPNAME=drop-rollback-bulk \
+    psql -X -v ON_ERROR_STOP=1 <"${TEST_DIR}/bulk.sql" \
+    >"${TEST_DIR}/reader.out" 2>&1 &
+READER_PID=$!
+cat >&"${bulk_fd}" <<'SQL'
+SET pg_textsearch.bulk_load_threshold = 1;
+BEGIN;
+SAVEPOINT s;
+INSERT INTO bulk_docs SELECT i, 'drug trial ' || i
+FROM generate_series(1, 10) i;
+ROLLBACK TO s;
+\echo bulk_ready
+SQL
+wait_for_reader bulk_ready
+# The rollback released the savepoint's locks, so the drop proceeds.  A new
+# index then takes over the freed shared allocation.
+sql <<'SQL'
+DROP TABLE bulk_docs;
+CREATE TABLE bulk_next (id int, txt text);
+CREATE INDEX bulk_next_idx ON bulk_next USING bm25 (txt)
+WITH (text_config = 'english');
+INSERT INTO bulk_next VALUES (1, 'drug trial');
+SQL
+cat >&"${bulk_fd}" <<'SQL'
+COMMIT;
+\echo bulk_finished
+SQL
+wait_for_reader bulk_finished
+printf '\\q\n' >&"${bulk_fd}"
+wait "${READER_PID}"
+READER_PID=
+exec {bulk_fd}>&-
+sql <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT sum(c) FROM unnest(bm25_level_counts('bulk_next_idx')) c) <> 0
+    THEN
+        RAISE EXCEPTION 'pre-commit check spilled another index';
+    END IF;
+END;
+$$;
+DROP TABLE bulk_next;
+SQL
 echo "DROP rollback tests passed"
