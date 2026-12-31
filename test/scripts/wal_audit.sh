@@ -21,15 +21,31 @@
 #      on-disk memtable chain pages are themselves the durable
 #      record — no docid-page bootstrap is needed.
 #
+#   6. A multi-field bm25 index takes exactly the same WAL path. Its
+#      extra durable state — v10 metapage field descriptors and
+#      per-field statistics, field-qualified dictionaries and
+#      postings, field-major fieldnorms — is written by the same
+#      GenericXLog page mutations and full-page segment writes, so a
+#      build, DML, spill, compaction and VACUUM over two keys must
+#      still emit zero pg_textsearch records, and an UNLOGGED
+#      multi-field index must stay silent.
+#
 # Tests use pg_walinspect (contrib in PG15+). All work happens in
 # the regression's own database; no replication setup needed.
 
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 TEST_PORT=55462
 TEST_DB=wal_audit
 DATA_DIR="${SCRIPT_DIR}/../tmp_wal_audit"
+
+# shellcheck source=mf_lib.sh
+source "${SCRIPT_DIR}/mf_lib.sh"
+MF_IDX=mf_docs_idx
+MF_LABEL="Test 6:"
+MF_HOST=/tmp
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -46,7 +62,10 @@ cleanup() {
     fi
     rm -rf "${DATA_DIR}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+trap 'trap - INT TERM; exit 130' INT
+trap 'trap - INT TERM; exit 143' TERM
 
 setup_node() {
     log "Initializing primary on port ${TEST_PORT}..."
@@ -72,6 +91,14 @@ EOF
 
 sql() {
     psql -h /tmp -p "${TEST_PORT}" -d "${TEST_DB}" -tA -c "$1" 2>&1
+}
+
+# Strict variant: ON_ERROR_STOP so a rejected statement fails the
+# caller instead of returning its error text as if it were a result.
+# `sql` is kept for the places that deliberately inspect error text.
+sql_strict() {
+    psql -v ON_ERROR_STOP=1 -h /tmp -p "${TEST_PORT}" -d "${TEST_DB}" \
+        -tA -c "$1" 2>&1
 }
 
 # Count pg_textsearch WAL records between two LSNs. Argument is an
@@ -253,25 +280,185 @@ got '${total_docs}'"
     log "Test 5 PASSED: WAL recovery preserves the index"
 }
 
+# ---------------------------------------------------------------
+# Static check: the design depends on there being no custom
+# resource manager at all, because replay contexts such as
+# PostgreSQL's single-page WAL-redo helper never load
+# pg_textsearch.so. Test 3/4/5 can only observe a custom rmgr that
+# is both registered and named "pg_textsearch"; this catches the
+# registration itself, under any name, and pins that the two stock
+# helpers the storage layer relies on are still in use.
+# ---------------------------------------------------------------
+test_no_custom_rmgr_in_source() {
+    log "=== Source check: no custom WAL resource manager ==="
+
+    local hits
+    hits=$(grep -rnE 'RegisterCustomRmgr|RmgrData|RM_EXPERIMENTAL_ID' \
+        "${REPO_ROOT}/src" || true)
+    if [ -n "${hits}" ]; then
+        error "src/ registers a custom WAL resource manager; stock \
+replay (including the single-page WAL-redo helper, which never loads \
+pg_textsearch.so) can no longer reconstruct these pages:
+${hits}"
+    fi
+
+    grep -rq 'GenericXLogFinish' "${REPO_ROOT}/src" || \
+        error "src/ no longer calls GenericXLogFinish; in-place and \
+publication mutations must stay Generic WAL records"
+    grep -rq 'log_newpage_buffer' "${REPO_ROOT}/src" || \
+        error "src/ no longer calls log_newpage_buffer; newly written \
+segment pages must stay covered by stock full-page logging"
+
+    log "Source check PASSED: GenericXLog + log_newpage_buffer only"
+}
+
+# ---------------------------------------------------------------
+# Test 6: a multi-field index rides the same stock WAL path.
+#
+# Multi-field indexes add durable state a single-field index does
+# not have (v10 metapage field descriptors and per-field statistics,
+# field-qualified dictionary keys and posting lists, field-major
+# fieldnorms) and a per-key analyzer. None of it may introduce a
+# record type of its own, in either the logged or the UNLOGGED case.
+# ---------------------------------------------------------------
+test_multi_field_uses_stock_wal() {
+    log "=== Test 6: multi-field index emits only Generic WAL ==="
+
+    sql_strict "
+        CREATE TABLE mf_docs (
+            id SERIAL PRIMARY KEY, title TEXT, body TEXT);
+        CREATE INDEX mf_docs_idx ON mf_docs USING bm25 (
+            title text_bm25_ops (text_config='english'),
+            body  text_bm25_ops (text_config='simple'))
+            WITH (compaction = 'manual');
+    " >/dev/null
+
+    local lsn_before
+    lsn_before=$(sql_strict "SELECT pg_current_wal_lsn();")
+
+    # Build, DML, spill, compaction and VACUUM: every writer that
+    # maintains per-field durable state. The segment topology is
+    # asserted at each stage, so a fixture that silently stayed
+    # memtable-only cannot reach the WAL assertions below.
+    local spill1 spill2
+    sql_strict "
+        INSERT INTO mf_docs (title, body)
+            SELECT 'alpha ' || md5(g::text), 'bravo ' || (g % 5)
+            FROM generate_series(1, 300) g;
+    " >/dev/null
+    spill1=$(sql_strict "SELECT bm25_spill_index('mf_docs_idx');")
+    mf_expect_spilled "first spill" "${spill1}"
+    mf_expect_levels "${TEST_PORT}" "after first spill" \
+        "{1,0,0,0,0,0,0,0}"
+
+    sql_strict "
+        INSERT INTO mf_docs (title, body)
+            SELECT 'alpha edge ' || g, NULL
+            FROM generate_series(301, 420) g;
+    " >/dev/null
+    spill2=$(sql_strict "SELECT bm25_spill_index('mf_docs_idx');")
+    mf_expect_spilled "second spill" "${spill2}"
+    mf_expect_levels "${TEST_PORT}" "after second spill" \
+        "{2,0,0,0,0,0,0,0}"
+
+    sql_strict "SELECT bm25_force_merge('mf_docs_idx');" >/dev/null
+    mf_expect_levels "${TEST_PORT}" "after force merge" \
+        "{1,0,0,0,0,0,0,0}"
+
+    sql_strict "
+        UPDATE mf_docs SET body = 'bravo rewritten' WHERE id < 20;
+        DELETE FROM mf_docs WHERE id BETWEEN 100 AND 119;
+    " >/dev/null
+    # VACUUM cannot run inside a transaction block, and psql wraps a
+    # multi-statement -c in one, so it must be issued on its own.
+    # Its bulkdelete phase spills the dirty memtable, which is what
+    # takes the topology back to two published segments.
+    sql_strict "VACUUM mf_docs;" >/dev/null
+    mf_expect_levels "${TEST_PORT}" "after VACUUM" \
+        "{2,0,0,0,0,0,0,0}"
+
+    log "  spill roots: ${spill1}, ${spill2}"
+
+    local lsn_after
+    lsn_after=$(sql_strict "SELECT pg_current_wal_lsn();")
+
+    local custom_count
+    custom_count=$(count_records "${lsn_before}" "${lsn_after}")
+    log "  custom pg_textsearch records: ${custom_count} (expect 0)"
+    if [ "${custom_count}" != "0" ]; then
+        error "Test 6: multi-field writes emitted ${custom_count} \
+pg_textsearch records; the multi-field path must stay on GenericXLog \
+and log_newpage_buffer"
+    fi
+
+    local generic_count
+    generic_count=$(sql_strict "
+        SELECT count(*) FROM
+            pg_get_wal_records_info('${lsn_before}', '${lsn_after}')
+        WHERE resource_manager = 'Generic';")
+    log "  Generic records: ${generic_count} (expect >0)"
+    if [ "${generic_count}" -lt 1 ]; then
+        error "Test 6: expected ≥1 Generic record for the multi-field \
+mutations, got '${generic_count}'. The fixture is not reaching the \
+write path."
+    fi
+
+    # Sanity: the fixture really did build a two-field v10 index, so
+    # the zero-custom-record result is not vacuous.
+    local field_count
+    field_count=$(sql_strict "
+        SELECT count(*) FROM bm25_test_metapage_fields('mf_docs_idx');")
+    if [ "${field_count}" != "2" ]; then
+        error "Test 6: expected 2 durable fields, got '${field_count}'"
+    fi
+
+    # UNLOGGED multi-field index: still zero pg_textsearch records.
+    local lsn_u_before lsn_u_after u_count u_spill
+    lsn_u_before=$(sql_strict "SELECT pg_current_wal_lsn();")
+    sql_strict "
+        CREATE UNLOGGED TABLE mfu_docs (
+            id SERIAL PRIMARY KEY, title TEXT, body TEXT);
+        CREATE INDEX mfu_docs_idx ON mfu_docs USING bm25 (
+            title text_bm25_ops (text_config='english'),
+            body  text_bm25_ops (text_config='simple'));
+        INSERT INTO mfu_docs (title, body)
+            SELECT 'alpha ' || md5(g::text), 'bravo ' || (g % 5)
+            FROM generate_series(1, 200) g;
+    " >/dev/null
+    u_spill=$(sql_strict "SELECT bm25_spill_index('mfu_docs_idx');")
+    lsn_u_after=$(sql_strict "SELECT pg_current_wal_lsn();")
+    mf_expect_spilled "UNLOGGED spill" "${u_spill}"
+    u_count=$(count_records "${lsn_u_before}" "${lsn_u_after}")
+    log "  UNLOGGED multi-field records: ${u_count} (expect 0)"
+    if [ "${u_count}" != "0" ]; then
+        error "Test 6: UNLOGGED multi-field index emitted ${u_count} \
+pg_textsearch records"
+    fi
+
+    log "Test 6 PASSED: multi-field writes use only stock WAL"
+}
+
 main() {
     command -v pg_ctl >/dev/null 2>&1 || error "pg_ctl not found"
     command -v psql >/dev/null 2>&1 || error "psql not found"
     command -v initdb >/dev/null 2>&1 || error "initdb not found"
 
+    test_no_custom_rmgr_in_source
+
     setup_node
 
-    # Subshell each test so one failure doesn't short-circuit the
-    # rest — verify-coverage workflow needs every test to report.
-    local failures=""
-    ( test_unlogged_emits_no_records ) || \
-        failures="${failures} test_unlogged_emits_no_records"
-    ( test_logged_records_described_by_name ) || \
-        failures="${failures} test_logged_records_described_by_name"
-    ( test_crash_replay ) || \
-        failures="${failures} test_crash_replay"
+    # Each test runs in its own subshell so one failure doesn't
+    # short-circuit the rest — the verify-coverage workflow needs
+    # every test to report. run_reported_test keeps errexit live
+    # inside that subshell.
+    FAILURES=""
+    run_reported_test test_unlogged_emits_no_records
+    run_reported_test test_logged_records_described_by_name
+    run_reported_test test_crash_replay
+    run_reported_test test_multi_field_uses_stock_wal
 
-    if [ -n "${failures}" ]; then
-        error "wal_audit failures:${failures}"
+    if [ -n "${FAILURES}" ]; then
+        error "wal_audit failures:${FAILURES}"
     fi
     log "All wal-audit tests passed!"
     exit 0

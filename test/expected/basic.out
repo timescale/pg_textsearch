@@ -40,16 +40,16 @@ SELECT pg_typeof('search terms'::bm25query);
 
 -- Test bm25query input/output
 SELECT 'search terms'::bm25query;
-  bm25query   
---------------
- search terms
+              bm25query               
+--------------------------------------
+ pg_textsearch.query.v2::search terms
 (1 row)
 
 -- Test to_bm25query functions
 SELECT to_bm25query('hello world');
- to_bm25query 
---------------
- hello world
+            to_bm25query             
+-------------------------------------
+ pg_textsearch.query.v2::hello world
 (1 row)
 
 SELECT to_bm25query('test query', 'my_index');

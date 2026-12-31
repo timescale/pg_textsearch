@@ -76,6 +76,16 @@ ORDER BY content <@> 'sentence', id;
 -- Validate BM25 scoring for 'sentence' (incremental)
 SELECT validate_bm25_scoring('scoring3_incr', 'content', 'scoring3_incr_idx', 'sentence', 'english', 1.2, 0.75) as sentence_incr_valid;
 
+-- The exhaustive field-aware scorer is the correctness oracle for BM25
+-- ranking.  On a single-field index it must reproduce the index scan's
+-- ranking exactly; <@> exposes the negation of the oracle's positive
+-- score, so the orders coincide and the values negate.
+SELECT validate_field_oracle_vs_index('scoring3_bulk', 'content',
+    'scoring3_bulk_idx', 'quick', 'english', 10) as quick_bulk_oracle;
+
+SELECT validate_field_oracle_vs_index('scoring3_incr', 'content',
+    'scoring3_incr_idx', 'sentence', 'english', 10) as sentence_incr_oracle;
+
 -- Cleanup
 DROP TABLE scoring3_bulk CASCADE;
 DROP TABLE scoring3_incr CASCADE;

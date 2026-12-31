@@ -42,6 +42,13 @@
 #include "index/source.h"
 #include "index/state.h"
 #include "memtable/chain_walker.h"
+#include "memtable/page.h"
+
+extern void tp_memtable_decode_document(
+		const TpChainWalkerRecord *record,
+		uint16					   expected_field_count,
+		MemoryContext			   mcxt,
+		TpMemtableDocument		  *document);
 
 /*
  * Construct a chain-backed data source for `rel`.

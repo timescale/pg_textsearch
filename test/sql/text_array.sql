@@ -127,10 +127,43 @@ SELECT id,
 FROM docs_domain
 ORDER BY content <@> to_bm25query('domainupdate', 'docs_domain_idx')
 LIMIT 5;
+-- Multi-field serial build with text + text[]
+CREATE TABLE docs_array_multi (
+    id SERIAL PRIMARY KEY,
+    title text,
+    tags text[]
+);
+
+INSERT INTO docs_array_multi (title, tags) VALUES
+    ('alpha', ARRAY['beta', 'gamma']),
+    (NULL, ARRAY['delta epsilon']),
+    ('zeta eta', NULL),
+    (NULL, ARRAY[]::text[]);
+
+CREATE INDEX docs_array_multi_idx ON docs_array_multi
+    USING bm25 (
+        title text_bm25_ops (text_config='simple'),
+        tags  text_array_bm25_ops
+    ) WITH (text_config='simple', compaction='off');
+
+\a
+\t
+
+SELECT bm25_dump_index('docs_array_multi_idx') ~ E'total_docs: 4\\y'
+       AS array_multi_build_one_doc_per_row;
+
+SELECT * FROM bm25_test_metapage_fields('docs_array_multi_idx');
+
+SELECT bm25_dump_index('docs_array_multi_idx') LIKE
+       '%field=1 ''gamma%' AS array_field_terms_are_flattened;
+
+\a
+\t
 
 -- Clean up
 DROP TABLE docs_domain;
 DROP DOMAIN text_array_domain;
 DROP TABLE docs_array CASCADE;
 DROP TABLE docs_scalar CASCADE;
+DROP TABLE docs_array_multi CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

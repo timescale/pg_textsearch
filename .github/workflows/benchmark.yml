@@ -1,4 +1,10 @@
 name: Benchmarks
+run-name: >-
+  ${{ github.event_name == 'workflow_dispatch' && inputs.benchmark_suite == 'compare'
+      && inputs.publish_comparison && !inputs.dry_run
+      && format('bm25-compare:v1 {0} {1} {2} {3}', inputs.dataset,
+                inputs.wikipedia_size, inputs.compare_base, inputs.compare_head)
+      || 'Benchmarks' }}
 
 permissions:
   contents: write
@@ -8,7 +14,18 @@ env:
   # ParadeDB (competitive baseline) version for benchmarking
   PARADEDB_VERSION: "0.25.2"
 
+defaults:
+  run:
+    shell: bash
+
 on:
+  pull_request:
+    paths:
+      - 'benchmarks/runner/**'
+      - 'benchmarks/datasets/msmarco-v2/multi_field.py'
+      - '.github/workflows/benchmark.yml'
+      - '.github/workflows/benchmark-report.yml'
+
   # Nightly benchmark
   schedule:
     - cron: '0 6 * * *'  # Every day at 6 AM UTC
@@ -17,7 +34,7 @@ on:
   workflow_dispatch:
     inputs:
       dataset:
-        description: 'Dataset to benchmark'
+        description: 'Compare all: 1M MS MARCO + 100K Wikipedia; full MS MARCO is opt-in'
         required: true
         default: 'all'
         type: choice
@@ -25,9 +42,10 @@ on:
           - cranfield
           - msmarco
           - wikipedia
+          - multi-field
           - all
       wikipedia_size:
-        description: 'Wikipedia subset size'
+        description: 'Individual size; multi-field accepts 10K or 100K (biased samples); all ignores size'
         required: false
         default: '100K'
         type: choice
@@ -42,14 +60,14 @@ on:
         default: false
         type: boolean
       dry_run:
-        description: 'Dry run - skip publishing to GitHub Pages'
+        description: 'Dry run - skip all publication, including PR comparison comments'
         required: false
         default: false
         type: boolean
       compress_segments:
-        description: 'Enable segment compression (delta + bitpacking)'
+        description: 'Enable compression; off runs are artifacts-only, not historical dashboard points'
         required: false
-        default: false
+        default: true
         type: boolean
       validate_compression:
         description: 'Run compression validation (compare compressed vs uncompressed)'
@@ -62,7 +80,7 @@ on:
         default: false
         type: boolean
       benchmark_suite:
-        description: 'Which benchmark suite(s) to run (manual dispatch only). Scheduled runs always execute everything.'
+        description: 'Manual suite; multi-field is compare only. Scheduled runs are unchanged.'
         required: false
         default: 'all'
         type: choice
@@ -72,13 +90,124 @@ on:
           - full
           - paradedb
           - baseline
+          - compare
+      compare_base:
+        description: 'Compare only: reviewed full upstream base commit SHA'
+        required: false
+        type: string
+      compare_head:
+        description: 'Compare only: reviewed full upstream PR/head commit SHA'
+        required: false
+        type: string
+      publish_comparison:
+        description: 'Compare only: request a trusted PR comment (requires reporter on main)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
+  benchmark-checks:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - name: Reject multi-field outside the comparison suite
+      if: inputs.dataset == 'multi-field' && inputs.benchmark_suite != 'compare'
+      run: |
+        echo "::error::Use benchmark_suite=compare and wikipedia_size=10K or 100K"
+        exit 1
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check benchmark helpers
+      run: |
+        bash -n benchmarks/runner/extract_metrics.sh
+        python3 -m unittest discover -s benchmarks/runner -v
+
+  plan-comparison:
+    if: github.event_name == 'workflow_dispatch' && inputs.benchmark_suite == 'compare' && github.repository == 'timescale/pg_textsearch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Select bounded comparison workloads
+      id: plan
+      env:
+        COMPARE_DATASET: ${{ inputs.dataset }}
+        COMPARE_SIZE: ${{ inputs.wikipedia_size }}
+      run: |
+        python3 - <<'PY' >> "$GITHUB_OUTPUT"
+        import json
+        import os
+        import sys
+        sys.path.insert(0, "benchmarks/runner")
+        from compare_cranfield import comparison_matrix
+        matrix = comparison_matrix(
+            os.environ["COMPARE_DATASET"], os.environ["COMPARE_SIZE"])
+        print("matrix=" + json.dumps(matrix))
+        PY
+
+  compare:
+    needs: plan-comparison
+    if: needs.plan-comparison.result == 'success'
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix: ${{ fromJSON(needs.plan-comparison.outputs.matrix) }}
+    name: compare (${{ matrix.dataset }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.dataset != 'cranfield' && 330 || 30 }}
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+        persist-credentials: false
+    - name: Install PostgreSQL 17 build tools
+      run: |
+        wget --quiet --tries=5 --waitretry=5 --retry-on-http-error=429,500,502,503,504 -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | \
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/postgresql-archive-keyring.gpg
+        echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] https://apt.postgresql.org/pub/repos/apt/ noble-pgdg main" | \
+          sudo tee /etc/apt/sources.list.d/pgdg.list
+        sudo apt-get update
+        sudo apt-get install -y postgresql-17 postgresql-server-dev-17 build-essential
+    - uses: actions/setup-python@v5
+      if: matrix.dataset == 'wikipedia'
+      with:
+        python-version: '3.10'
+    - name: Compare reviewed upstream commits
+      timeout-minutes: ${{ matrix.dataset != 'cranfield' && 300 || 25 }}
+      env:
+        BASE_SHA: ${{ inputs.compare_base }}
+        HEAD_SHA: ${{ inputs.compare_head }}
+        COMPARE_DATASET: ${{ matrix.dataset }}
+        COMPARE_SIZE: ${{ matrix.size }}
+      run: |
+        export PATH="/usr/lib/postgresql/17/bin:$PATH"
+        python3 benchmarks/runner/compare_cranfield.py "$BASE_SHA" "$HEAD_SHA" \
+          --dataset "$COMPARE_DATASET" --size "$COMPARE_SIZE"
+    - name: Upload comparison and diagnostics
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: revision-comparison-${{ matrix.dataset }}-${{ github.run_id }}-${{ github.run_attempt }}
+        path: comparison-results/
+        if-no-files-found: warn
+        retention-days: 90
+
   # CPU profiling job (separate from timing benchmarks)
   profile:
     runs-on: ubuntu-latest
     timeout-minutes: 120  # Allow 2 hours for full dataset profiling
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.enable_profile == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.dataset != 'multi-field'
+      && inputs.benchmark_suite != 'compare' && inputs.enable_profile
 
     steps:
     - uses: actions/checkout@v4
@@ -541,7 +670,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     # Run for any dataset selection or scheduled runs
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'paradedb' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'paradedb' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -830,23 +962,23 @@ jobs:
         if [ "$DATASET" = "all" ]; then
           # Extract each dataset separately with section filter
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_cranfield_metrics.json "paradedb_cranfield" "ParadeDB Cranfield" || true
+              paradedb_cranfield_metrics.json "paradedb_cranfield" "ParadeDB Cranfield"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_msmarco_metrics.json "paradedb_msmarco" "ParadeDB MS MARCO" || true
+              paradedb_msmarco_metrics.json "paradedb_msmarco" "ParadeDB MS MARCO"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_wikipedia_metrics.json "paradedb_wikipedia" "ParadeDB Wikipedia" || true
+              paradedb_wikipedia_metrics.json "paradedb_wikipedia" "ParadeDB Wikipedia"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_cranfield_insert_metrics.json "paradedb_cranfield_insert" "ParadeDB Cranfield Insert" || true
+              paradedb_cranfield_insert_metrics.json "paradedb_cranfield_insert" "ParadeDB Cranfield Insert"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_msmarco_insert_metrics.json "paradedb_msmarco_insert" "ParadeDB MS MARCO Insert" || true
+              paradedb_msmarco_insert_metrics.json "paradedb_msmarco_insert" "ParadeDB MS MARCO Insert"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_wikipedia_insert_metrics.json "paradedb_wikipedia_insert" "ParadeDB Wikipedia Insert" || true
+              paradedb_wikipedia_insert_metrics.json "paradedb_wikipedia_insert" "ParadeDB Wikipedia Insert"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_cranfield_concurrent_metrics.json "paradedb_cranfield_concurrent" "ParadeDB Cranfield Concurrent" || true
+              paradedb_cranfield_concurrent_metrics.json "paradedb_cranfield_concurrent" "ParadeDB Cranfield Concurrent"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_msmarco_concurrent_metrics.json "paradedb_msmarco_concurrent" "ParadeDB MS MARCO Concurrent" || true
+              paradedb_msmarco_concurrent_metrics.json "paradedb_msmarco_concurrent" "ParadeDB MS MARCO Concurrent"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_wikipedia_concurrent_metrics.json "paradedb_wikipedia_concurrent" "ParadeDB Wikipedia Concurrent" || true
+              paradedb_wikipedia_concurrent_metrics.json "paradedb_wikipedia_concurrent" "ParadeDB Wikipedia Concurrent"
         else
           # Map dataset slug to display name for section matching
           case "$DATASET" in
@@ -856,14 +988,35 @@ jobs:
             *) DD="$DATASET" ;;
           esac
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_metrics.json "paradedb_${DATASET}" "ParadeDB ${DD}" || true
+              paradedb_metrics.json "paradedb_${DATASET}" "ParadeDB ${DD}"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_${DATASET}_insert_metrics.json "paradedb_${DATASET}_insert" "ParadeDB ${DD} Insert" || true
+              paradedb_${DATASET}_insert_metrics.json "paradedb_${DATASET}_insert" "ParadeDB ${DD} Insert"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              paradedb_${DATASET}_concurrent_metrics.json "paradedb_${DATASET}_concurrent" "ParadeDB ${DD} Concurrent" || true
+              paradedb_${DATASET}_concurrent_metrics.json "paradedb_${DATASET}_concurrent" "ParadeDB ${DD} Concurrent"
         fi
 
+    - name: Format ParadeDB metrics for benchmark tracking
+      if: always()
+      run: |
+        chmod +x benchmarks/runner/format_for_action.sh
+        for f in paradedb_*_metrics.json; do
+          if [ -f "$f" ]; then
+            base="${f%_metrics.json}"
+            ./benchmarks/runner/format_for_action.sh "$f" "${base}_action.json"
+          fi
+        done
+        if [ -f paradedb_metrics.json ]; then
+          ./benchmarks/runner/format_for_action.sh \
+              paradedb_metrics.json paradedb_action.json
+        fi
+
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success()
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload results
+      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: paradedb-benchmark-${{ github.run_id }}
@@ -914,23 +1067,8 @@ jobs:
           output_paradedb_table "paradedb_metrics.json" "$DATASET"
         fi
 
-    - name: Format ParadeDB metrics for benchmark tracking
-      if: always()
-      run: |
-        chmod +x benchmarks/runner/format_for_action.sh
-        for f in paradedb_*_metrics.json; do
-          if [ -f "$f" ]; then
-            base="${f%_metrics.json}"
-            ./benchmarks/runner/format_for_action.sh "$f" "${base}_action.json"
-          fi
-        done
-        if [ -f paradedb_metrics.json ]; then
-          ./benchmarks/runner/format_for_action.sh \
-              paradedb_metrics.json paradedb_action.json
-        fi
-
     - name: Publish ParadeDB Cranfield benchmark
-      if: always() && hashFiles('paradedb_cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield Benchmarks'
@@ -945,7 +1083,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO benchmark
-      if: always() && hashFiles('paradedb_msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco Benchmarks'
@@ -960,7 +1098,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia benchmark
-      if: always() && hashFiles('paradedb_wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia Benchmarks'
@@ -975,7 +1113,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Cranfield insert benchmark
-      if: always() && hashFiles('paradedb_cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield_insert Benchmarks'
@@ -990,7 +1128,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO insert benchmark
-      if: always() && hashFiles('paradedb_msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco_insert Benchmarks'
@@ -1005,7 +1143,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia insert benchmark
-      if: always() && hashFiles('paradedb_wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia_insert Benchmarks'
@@ -1020,7 +1158,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Cranfield concurrent benchmark
-      if: always() && hashFiles('paradedb_cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_cranfield_concurrent Benchmarks'
@@ -1035,7 +1173,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB MS MARCO concurrent benchmark
-      if: always() && hashFiles('paradedb_msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_msmarco_concurrent Benchmarks'
@@ -1050,7 +1188,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish ParadeDB Wikipedia concurrent benchmark
-      if: always() && hashFiles('paradedb_wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('paradedb_wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'paradedb_wikipedia_concurrent Benchmarks'
@@ -1075,7 +1213,10 @@ jobs:
   full-benchmark:
     runs-on: ubuntu-latest  # Standard runner (2-4 vCPUs)
     timeout-minutes: 360  # 6 hours max for full Wikipedia
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'full' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'full' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -1153,11 +1294,8 @@ jobs:
         shared_preload_libraries = '${LIB_NAME}'
         EOF
 
-        # Enable compression if requested
-        if [ "${{ github.event.inputs.compress_segments }}" = "true" ]; then
-          echo "pg_textsearch.compress_segments = on" >> tmp_bench/data/postgresql.conf
-          echo "Compression enabled for this benchmark run"
-        fi
+        # Preserve nightly's effective default; honor both manual values.
+        echo "pg_textsearch.compress_segments = ${{ github.event_name == 'schedule' || inputs.compress_segments }}" >> tmp_bench/data/postgresql.conf
 
         if ! pg_ctl start -D tmp_bench/data -l tmp_bench/postgres.log -w; then
           echo "PostgreSQL failed to start. Log:"
@@ -1358,7 +1496,7 @@ jobs:
         echo "**Date:** $(date -u)" >> benchmark_summary.md
         echo "**Commit:** ${{ github.sha }}" >> benchmark_summary.md
         echo "**Dataset:** ${{ steps.datasets.outputs.dataset }}" >> benchmark_summary.md
-        echo "**Compression:** ${{ github.event.inputs.compress_segments == 'true' && 'enabled' || 'disabled' }}" >> benchmark_summary.md
+        echo "**Compression:** $(psql -d bench_test -Atc 'SHOW pg_textsearch.compress_segments')" >> benchmark_summary.md
         echo "" >> benchmark_summary.md
 
         chmod +x benchmarks/runner/extract_metrics.sh
@@ -1368,21 +1506,21 @@ jobs:
         if [ "$DATASET" = "all" ]; then
           # Extract each dataset separately (with section filter for accurate metrics)
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              cranfield_metrics.json "cranfield" "Cranfield" || true
+              cranfield_metrics.json "cranfield" "Cranfield"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              msmarco_metrics.json "msmarco" "MS MARCO" || true
+              msmarco_metrics.json "msmarco" "MS MARCO"
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              wikipedia_metrics.json "wikipedia" "Wikipedia" || true
+              wikipedia_metrics.json "wikipedia" "Wikipedia"
         else
           ./benchmarks/runner/extract_metrics.sh benchmark_results.txt \
-              benchmark_metrics.json "$DATASET" || true
+              benchmark_metrics.json "$DATASET"
         fi
 
         # Extract VACUUM benchmark metrics (from dedicated log)
         if [ -f msmarco_vacuum_results.txt ]; then
           ./benchmarks/runner/extract_metrics.sh \
               msmarco_vacuum_results.txt \
-              msmarco_vacuum_metrics.json "msmarco_vacuum" || true
+              msmarco_vacuum_metrics.json "msmarco_vacuum"
         fi
 
         # Add metrics to summary
@@ -1417,7 +1555,44 @@ jobs:
         tail -300 benchmark_results.txt >> benchmark_summary.md
         echo '```' >> benchmark_summary.md
 
+    - name: Format metrics for benchmark tracking
+      if: always()
+      id: format_metrics
+      run: |
+        chmod +x benchmarks/runner/format_for_action.sh
+        DATASET="${{ steps.datasets.outputs.dataset }}"
+
+        if [ "$DATASET" = "all" ]; then
+          # Format each dataset separately
+          for name in cranfield msmarco wikipedia; do
+            if [ -f "${name}_metrics.json" ]; then
+              ./benchmarks/runner/format_for_action.sh \
+                  "${name}_metrics.json" "${name}_action.json"
+            fi
+          done
+          echo "is_all=true" >> $GITHUB_OUTPUT
+        else
+          if [ -f benchmark_metrics.json ]; then
+            ./benchmarks/runner/format_for_action.sh \
+                benchmark_metrics.json benchmark_action.json
+            echo "dataset=$DATASET" >> $GITHUB_OUTPUT
+          fi
+          echo "is_all=false" >> $GITHUB_OUTPUT
+        fi
+
+        # Format VACUUM metrics if available
+        if [ -f msmarco_vacuum_metrics.json ]; then
+          ./benchmarks/runner/format_for_action.sh \
+              msmarco_vacuum_metrics.json msmarco_vacuum_action.json
+        fi
+
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success() && (github.event_name == 'schedule' || inputs.compress_segments)
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload benchmark results
+      if: always()
       uses: actions/upload-artifact@v4
       with:
         name: benchmark-results-${{ github.run_id }}
@@ -1442,7 +1617,7 @@ jobs:
           fi
           echo "### pg_textsearch ${name} Results" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          if [ "${{ github.event.inputs.compress_segments }}" = "true" ]; then
+          if [ "${{ github.event_name == 'schedule' || inputs.compress_segments }}" = "true" ]; then
             echo "**Compression: enabled**" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
           fi
@@ -1486,39 +1661,8 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
         fi
 
-    - name: Format metrics for benchmark tracking
-      if: always()
-      id: format_metrics
-      run: |
-        chmod +x benchmarks/runner/format_for_action.sh
-        DATASET="${{ steps.datasets.outputs.dataset }}"
-
-        if [ "$DATASET" = "all" ]; then
-          # Format each dataset separately
-          for name in cranfield msmarco wikipedia; do
-            if [ -f "${name}_metrics.json" ]; then
-              ./benchmarks/runner/format_for_action.sh \
-                  "${name}_metrics.json" "${name}_action.json"
-            fi
-          done
-          echo "is_all=true" >> $GITHUB_OUTPUT
-        else
-          if [ -f benchmark_metrics.json ]; then
-            ./benchmarks/runner/format_for_action.sh \
-                benchmark_metrics.json benchmark_action.json
-            echo "dataset=$DATASET" >> $GITHUB_OUTPUT
-          fi
-          echo "is_all=false" >> $GITHUB_OUTPUT
-        fi
-
-        # Format VACUUM metrics if available
-        if [ -f msmarco_vacuum_metrics.json ]; then
-          ./benchmarks/runner/format_for_action.sh \
-              msmarco_vacuum_metrics.json msmarco_vacuum_action.json
-        fi
-
     - name: Publish Cranfield benchmark
-      if: always() && hashFiles('cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield Benchmarks'
@@ -1533,7 +1677,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO benchmark
-      if: always() && hashFiles('msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco Benchmarks'
@@ -1548,7 +1692,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO VACUUM benchmark
-      if: always() && hashFiles('msmarco_vacuum_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_vacuum_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_vacuum Benchmarks'
@@ -1563,7 +1707,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia benchmark
-      if: always() && hashFiles('wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia Benchmarks'
@@ -1578,7 +1722,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish single dataset benchmark
-      if: always() && steps.format_metrics.outputs.is_all == 'false' && hashFiles('benchmark_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && steps.format_metrics.outputs.is_all == 'false' && hashFiles('benchmark_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: '${{ steps.format_metrics.outputs.dataset }} Benchmarks'
@@ -1593,7 +1737,7 @@ jobs:
         fail-on-alert: false
 
     - name: Update benchmark dashboard
-      if: always() && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && github.event.inputs.dry_run != 'true'"
       run: |
         # Save the new pages before switching branches
         cp benchmarks/gh-pages/index.html /tmp/new_index.html
@@ -1659,7 +1803,10 @@ jobs:
   insert-benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'insert' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'insert' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -1731,6 +1878,8 @@ jobs:
         shared_preload_libraries = '${LIB_NAME}'
         EOF
 
+        echo "pg_textsearch.compress_segments = ${{ github.event_name == 'schedule' || inputs.compress_segments }}" >> tmp_bench/data/postgresql.conf
+
         if ! pg_ctl start -D tmp_bench/data -l tmp_bench/postgres.log -w; then
           echo "PostgreSQL failed to start. Log:"
           cat tmp_bench/postgres.log
@@ -1787,7 +1936,7 @@ jobs:
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
         time psql -f 02-queries.sql 2>&1 | \
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
-        time psql -f insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f insert/size_report.sql 2>&1 | \
             tee -a "$GITHUB_WORKSPACE/insert_results.txt"
 
         echo "End: $(date)" | tee -a "$GITHUB_WORKSPACE/insert_results.txt"
@@ -1807,7 +1956,7 @@ jobs:
             tee -a insert_results.txt
         time psql -f benchmarks/datasets/msmarco/queries.sql 2>&1 | \
             tee -a insert_results.txt
-        time psql -f benchmarks/datasets/msmarco/insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f benchmarks/datasets/msmarco/insert/size_report.sql 2>&1 | \
             tee -a insert_results.txt
 
         echo "End: $(date)" | tee -a insert_results.txt
@@ -1867,7 +2016,7 @@ jobs:
             tee -a insert_results.txt
         time psql -f benchmarks/datasets/wikipedia/queries.sql 2>&1 | \
             tee -a insert_results.txt
-        time psql -f benchmarks/datasets/wikipedia/insert/size_report.sql 2>&1 | \
+        time psql -v ON_ERROR_STOP=1 -f benchmarks/datasets/wikipedia/insert/size_report.sql 2>&1 | \
             tee -a insert_results.txt
 
         echo "End: $(date)" | tee -a insert_results.txt
@@ -2172,17 +2321,17 @@ jobs:
 
         if [ "$DATASET" = "all" ]; then
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              cranfield_insert_metrics.json "cranfield_insert" "Cranfield Insert" || true
+              cranfield_insert_metrics.json "cranfield_insert" "Cranfield Insert"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              msmarco_insert_metrics.json "msmarco_insert" "MS MARCO Insert" || true
+              msmarco_insert_metrics.json "msmarco_insert" "MS MARCO Insert"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              wikipedia_insert_metrics.json "wikipedia_insert" "Wikipedia Insert" || true
+              wikipedia_insert_metrics.json "wikipedia_insert" "Wikipedia Insert"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              cranfield_concurrent_metrics.json "cranfield_concurrent" "Cranfield Concurrent" || true
+              cranfield_concurrent_metrics.json "cranfield_concurrent" "Cranfield Concurrent"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              msmarco_concurrent_metrics.json "msmarco_concurrent" "MS MARCO Concurrent" || true
+              msmarco_concurrent_metrics.json "msmarco_concurrent" "MS MARCO Concurrent"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              wikipedia_concurrent_metrics.json "wikipedia_concurrent" "Wikipedia Concurrent" || true
+              wikipedia_concurrent_metrics.json "wikipedia_concurrent" "Wikipedia Concurrent"
         else
           # Map dataset slug to display name for section matching
           case "$DATASET" in
@@ -2192,9 +2341,9 @@ jobs:
             *) DD="$DATASET" ;;
           esac
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              ${DATASET}_insert_metrics.json "${DATASET}_insert" "${DD} Insert" || true
+              ${DATASET}_insert_metrics.json "${DATASET}_insert" "${DD} Insert"
           ./benchmarks/runner/extract_metrics.sh insert_results.txt \
-              ${DATASET}_concurrent_metrics.json "${DATASET}_concurrent" "${DD} Concurrent" || true
+              ${DATASET}_concurrent_metrics.json "${DATASET}_concurrent" "${DD} Concurrent"
         fi
 
     # Format runs BEFORE Upload so generated *_action.json files are
@@ -2214,6 +2363,11 @@ jobs:
     # `if: always()` is critical: when a step above times out (or fails)
     # we still need postgres.log + diagnostics.log to root-cause the hang.
     # Without it, GitHub Actions skips this step and we lose all evidence.
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success() && (github.event_name == 'schedule' || inputs.compress_segments)
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
     - name: Upload insert benchmark results
       if: always()
       uses: actions/upload-artifact@v4
@@ -2231,7 +2385,7 @@ jobs:
         if-no-files-found: warn
 
     - name: Publish Cranfield insert benchmark
-      if: always() && hashFiles('cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_insert Benchmarks'
@@ -2246,7 +2400,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO insert benchmark
-      if: always() && hashFiles('msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_insert Benchmarks'
@@ -2261,7 +2415,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia insert benchmark
-      if: always() && hashFiles('wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_insert Benchmarks'
@@ -2276,7 +2430,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield concurrent benchmark
-      if: always() && hashFiles('cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_concurrent Benchmarks'
@@ -2291,7 +2445,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO concurrent benchmark
-      if: always() && hashFiles('msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_concurrent Benchmarks'
@@ -2306,7 +2460,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia concurrent benchmark
-      if: always() && hashFiles('wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_concurrent Benchmarks'
@@ -2331,7 +2485,10 @@ jobs:
   baseline-benchmark:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.benchmark_suite == 'all' || github.event.inputs.benchmark_suite == 'baseline' || github.event.inputs.benchmark_suite == ''))
+    if: >-
+      github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch'
+      && inputs.dataset != 'multi-field' && (inputs.benchmark_suite == 'all'
+      || inputs.benchmark_suite == 'baseline' || inputs.benchmark_suite == ''))
 
     steps:
     - uses: actions/checkout@v4
@@ -2589,23 +2746,23 @@ jobs:
 
         if [ "$DATASET" = "all" ]; then
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              cranfield_gin_metrics.json "cranfield_gin" "Cranfield GIN" || true
+              cranfield_gin_metrics.json "cranfield_gin" "Cranfield GIN"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              msmarco_gin_metrics.json "msmarco_gin" "MS MARCO GIN" || true
+              msmarco_gin_metrics.json "msmarco_gin" "MS MARCO GIN"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              wikipedia_gin_metrics.json "wikipedia_gin" "Wikipedia GIN" || true
+              wikipedia_gin_metrics.json "wikipedia_gin" "Wikipedia GIN"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              cranfield_gin_insert_metrics.json "cranfield_gin_insert" "Cranfield GIN Insert" || true
+              cranfield_gin_insert_metrics.json "cranfield_gin_insert" "Cranfield GIN Insert"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              msmarco_gin_insert_metrics.json "msmarco_gin_insert" "MS MARCO GIN Insert" || true
+              msmarco_gin_insert_metrics.json "msmarco_gin_insert" "MS MARCO GIN Insert"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              wikipedia_gin_insert_metrics.json "wikipedia_gin_insert" "Wikipedia GIN Insert" || true
+              wikipedia_gin_insert_metrics.json "wikipedia_gin_insert" "Wikipedia GIN Insert"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              cranfield_gin_concurrent_metrics.json "cranfield_gin_concurrent" "Cranfield GIN Concurrent" || true
+              cranfield_gin_concurrent_metrics.json "cranfield_gin_concurrent" "Cranfield GIN Concurrent"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              msmarco_gin_concurrent_metrics.json "msmarco_gin_concurrent" "MS MARCO GIN Concurrent" || true
+              msmarco_gin_concurrent_metrics.json "msmarco_gin_concurrent" "MS MARCO GIN Concurrent"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              wikipedia_gin_concurrent_metrics.json "wikipedia_gin_concurrent" "Wikipedia GIN Concurrent" || true
+              wikipedia_gin_concurrent_metrics.json "wikipedia_gin_concurrent" "Wikipedia GIN Concurrent"
         else
           # Map dataset slug to display name for section matching
           case "$DATASET" in
@@ -2615,25 +2772,12 @@ jobs:
             *) DD="$DATASET" ;;
           esac
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              ${DATASET}_gin_metrics.json "${DATASET}_gin" "${DD} GIN" || true
+              ${DATASET}_gin_metrics.json "${DATASET}_gin" "${DD} GIN"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              ${DATASET}_gin_insert_metrics.json "${DATASET}_gin_insert" "${DD} GIN Insert" || true
+              ${DATASET}_gin_insert_metrics.json "${DATASET}_gin_insert" "${DD} GIN Insert"
           ./benchmarks/runner/extract_metrics.sh gin_results.txt \
-              ${DATASET}_gin_concurrent_metrics.json "${DATASET}_gin_concurrent" "${DD} GIN Concurrent" || true
+              ${DATASET}_gin_concurrent_metrics.json "${DATASET}_gin_concurrent" "${DD} GIN Concurrent"
         fi
-
-    - name: Upload GIN benchmark results
-      uses: actions/upload-artifact@v4
-      with:
-        name: baseline-benchmark-results-${{ github.run_id }}
-        path: |
-          gin_results.txt
-          *_gin_metrics.json
-          *_gin_insert_metrics.json
-          *_gin_concurrent_metrics.json
-          *_action.json
-          tmp_bench/postgres.log
-        retention-days: 90
 
     - name: Format GIN metrics for benchmark tracking
       if: always()
@@ -2646,8 +2790,27 @@ jobs:
           fi
         done
 
+    - name: Mark successfully produced metrics
+      id: publish_ready
+      if: success()
+      run: echo "ready=true" >> "$GITHUB_OUTPUT"
+
+    - name: Upload GIN benchmark results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: baseline-benchmark-results-${{ github.run_id }}
+        path: |
+          gin_results.txt
+          *_gin_metrics.json
+          *_gin_insert_metrics.json
+          *_gin_concurrent_metrics.json
+          *_action.json
+          tmp_bench/postgres.log
+        retention-days: 90
+
     - name: Publish Cranfield GIN benchmark
-      if: always() && hashFiles('cranfield_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin Benchmarks'
@@ -2662,7 +2825,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN benchmark
-      if: always() && hashFiles('msmarco_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin Benchmarks'
@@ -2677,7 +2840,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN benchmark
-      if: always() && hashFiles('wikipedia_gin_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin Benchmarks'
@@ -2692,7 +2855,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield GIN insert benchmark
-      if: always() && hashFiles('cranfield_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin_insert Benchmarks'
@@ -2707,7 +2870,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN insert benchmark
-      if: always() && hashFiles('msmarco_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin_insert Benchmarks'
@@ -2722,7 +2885,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN insert benchmark
-      if: always() && hashFiles('wikipedia_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_insert_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin_insert Benchmarks'
@@ -2737,7 +2900,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Cranfield GIN concurrent benchmark
-      if: always() && hashFiles('cranfield_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('cranfield_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'cranfield_gin_concurrent Benchmarks'
@@ -2752,7 +2915,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish MS MARCO GIN concurrent benchmark
-      if: always() && hashFiles('msmarco_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('msmarco_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'msmarco_gin_concurrent Benchmarks'
@@ -2767,7 +2930,7 @@ jobs:
         fail-on-alert: false
 
     - name: Publish Wikipedia GIN concurrent benchmark
-      if: always() && hashFiles('wikipedia_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'
+      if: "!cancelled() && steps.publish_ready.outputs.ready == 'true' && hashFiles('wikipedia_gin_concurrent_action.json') != '' && github.event.inputs.dry_run != 'true'"
       uses: benchmark-action/github-action-benchmark@v1
       with:
         name: 'wikipedia_gin_concurrent Benchmarks'
@@ -2792,7 +2955,9 @@ jobs:
   validate-compression:
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    if: github.event_name == 'workflow_dispatch' && github.event.inputs.validate_compression == 'true'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.dataset != 'multi-field'
+      && inputs.benchmark_suite != 'compare' && inputs.validate_compression
 
     steps:
     - uses: actions/checkout@v4

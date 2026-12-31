@@ -143,7 +143,7 @@ FROM rls_projected ORDER BY score LIMIT 1;
   2 | -0.18232156336307526
 (1 row)
 
-SELECT id, bm25_get_current_score() AS score
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
 FROM rls_projected
 ORDER BY content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
  id |        score         
@@ -151,6 +151,16 @@ ORDER BY content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
   2 | -0.18232156336307526
 (1 row)
 
+DO $$
+BEGIN
+    PERFORM bm25_get_current_score();
+    RAISE EXCEPTION 'direct score accessor unexpectedly succeeded';
+EXCEPTION WHEN insufficient_privilege THEN
+    IF SQLERRM <> 'bm25_get_current_score() is planner-only' THEN
+        RAISE;
+    END IF;
+END
+$$;
 RESET ROLE;
 ALTER POLICY rls_projected_policy ON rls_projected
     USING (id::text = current_setting('rls_test.visible_id'));
@@ -176,6 +186,110 @@ ORDER BY d.content <@> to_bm25query('needle', 'rls_projected_idx') LIMIT 1;
 
 RESET enable_hashjoin;
 RESET enable_mergejoin;
+RESET ROLE;
+CREATE FUNCTION pg_temp.rls_score_is_cached()
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    plan jsonb;
+    scan jsonb;
+BEGIN
+    EXECUTE $q$
+        EXPLAIN (FORMAT JSON, COSTS OFF, VERBOSE)
+        SELECT id, content <@>
+               to_bm25query('needle', 'rls_projected_idx') AS score
+        FROM rls_projected ORDER BY score LIMIT 1
+    $q$ INTO plan;
+    scan := jsonb_path_query_first(plan,
+        '$.** ? (@."Index Name" == "rls_projected_idx")');
+    IF scan IS NULL THEN
+        RAISE EXCEPTION 'expected the BM25 index scan: %', plan;
+    END IF;
+    RETURN (scan->'Output')::text LIKE '%bm25_get_current_score(%';
+END
+$$;
+-- InitPlans and opaque policy helpers must retain score reuse (#643).
+ALTER POLICY rls_projected_policy ON rls_projected
+    USING (id::text = (SELECT current_setting('rls_test.visible_id')));
+SET ROLE rls_projected_reader;
+SELECT pg_temp.rls_score_is_cached() AS initplan_score_cached;
+ initplan_score_cached 
+-----------------------
+ t
+(1 row)
+
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+FROM rls_projected ORDER BY score LIMIT 1;
+ id |        score         
+----+----------------------
+  2 | -0.18232156336307526
+(1 row)
+
+RESET ROLE;
+CREATE FUNCTION pg_temp.rls_visible_id()
+RETURNS integer LANGUAGE plpgsql STABLE SECURITY DEFINER AS $$
+BEGIN
+    PERFORM id FROM rls_projected
+    ORDER BY content <@> to_bm25query('padding', 'rls_projected_idx') LIMIT 1;
+    RETURN current_setting('rls_test.visible_id')::integer;
+END
+$$;
+ALTER POLICY rls_projected_policy ON rls_projected
+    USING (id = pg_temp.rls_visible_id());
+SET ROLE rls_projected_reader;
+SELECT pg_temp.rls_score_is_cached() AS definer_score_cached;
+ definer_score_cached 
+----------------------
+ t
+(1 row)
+
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+FROM rls_projected ORDER BY score LIMIT 1;
+ id |        score         
+----+----------------------
+  2 | -0.18232156336307526
+(1 row)
+
+RESET ROLE;
+ALTER POLICY rls_projected_policy ON rls_projected
+    USING (id = (SELECT pg_temp.rls_visible_id()));
+SET ROLE rls_projected_reader;
+SELECT pg_temp.rls_score_is_cached() AS definer_initplan_score_cached;
+ definer_initplan_score_cached 
+-------------------------------
+ t
+(1 row)
+
+-- The helper's nested BM25 scan must not overwrite this row's score.
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+FROM rls_projected ORDER BY score LIMIT 1;
+ id |        score         
+----+----------------------
+  2 | -0.18232156336307526
+(1 row)
+
+RESET ROLE;
+ALTER POLICY rls_projected_policy ON rls_projected
+    USING (id IN (SELECT id FROM rls_projected_labels));
+SET ROLE rls_projected_reader;
+SELECT pg_temp.rls_score_is_cached() AS hashed_policy_score_cached;
+ hashed_policy_score_cached 
+----------------------------
+ t
+(1 row)
+
+SELECT id, content <@> to_bm25query('needle', 'rls_projected_idx') AS score
+FROM rls_projected ORDER BY score LIMIT 1;
+ id |        score         
+----+----------------------
+  2 | -0.18232156336307526
+(1 row)
+
+RESET ROLE;
+ALTER POLICY rls_projected_policy ON rls_projected
+    USING (id::text = current_setting('rls_test.visible_id'));
+DROP FUNCTION pg_temp.rls_visible_id();
+DROP FUNCTION pg_temp.rls_score_is_cached();
+SET ROLE rls_projected_reader;
 -- A different projected query must keep its own standalone score under RLS.
 SELECT id,
        round((content <@> to_bm25query(

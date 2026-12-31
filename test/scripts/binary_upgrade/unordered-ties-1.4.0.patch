@@ -1,0 +1,2224 @@
+--- a/test/expected/bmw.out
++++ b/test/expected/bmw.out
+@@ -357,20 +357,24 @@
+ -- The memtable docs with higher tf should rank at top
+ SELECT id, content <@> 'searchterm'::bm25query as score
+ FROM bmw_hybrid
+-ORDER BY content <@> 'searchterm'::bm25query LIMIT 10;
++ORDER BY content <@> 'searchterm'::bm25query LIMIT 2;
+   id  |    score     
+ ------+--------------
+  1001 | -0.000743765
+  1002 | -0.000685663
+-    1 |  -0.00049868
+-    2 |  -0.00049868
+-    3 |  -0.00049868
+-    4 |  -0.00049868
+-    5 |  -0.00049868
+-    6 |  -0.00049868
+-    7 |  -0.00049868
+-    8 |  -0.00049868
+-(10 rows)
++(2 rows)
++
++-- The other 1,000 rows tie, so any 8 of them complete the top 10
++SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids,
++       bool_or(id <= 1000) AS has_segment_rows
++FROM (
++    SELECT id FROM bmw_hybrid
++    ORDER BY content <@> 'searchterm'::bm25query LIMIT 10
++) top;
++ rows | distinct_ids | has_segment_rows 
++------+--------------+------------------
++   10 |           10 | t
++(1 row)
+ 
+ DROP TABLE bmw_hybrid;
+ -- ============================================================
+@@ -534,20 +538,13 @@
+ -- This validates block-max scoring finds them across multiple blocks
+ SELECT id, content <@> 'searchword'::bm25query as score
+ FROM bmw_blocks
+-ORDER BY content <@> 'searchword'::bm25query LIMIT 10;
+- id  |    score     
+------+--------------
+- 641 |  -0.00132976
+- 642 |  -0.00131441
+- 643 |  -0.00128961
+-   1 | -0.000776699
+-   2 | -0.000776699
+-   3 | -0.000776699
+-   4 | -0.000776699
+-   5 | -0.000776699
+-   6 | -0.000776699
+-   7 | -0.000776699
+-(10 rows)
++ORDER BY content <@> 'searchword'::bm25query LIMIT 3;
++ id  |    score    
++-----+-------------
++ 641 | -0.00132976
++ 642 | -0.00131441
++ 643 | -0.00128961
++(3 rows)
+ 
+ -- Validation: top 3 must be our high-tf docs
+ WITH top3 AS (
+@@ -1032,7 +1029,6 @@
+ NOTICE:  Using index options: k1=1.20, b=0.75
+ NOTICE:  BM25 index build completed: 200 documents, avg_length=3.00
+ -- Test: With 200 identical-score docs, LIMIT 10 should return 10
+--- and they should be ordered by CTID (id 1-10)
+ SELECT 'threshold-boundary' as test,
+     CASE WHEN (SELECT COUNT(*) FROM (
+         SELECT id FROM bmw_threshold
+@@ -1044,12 +1040,12 @@
+  threshold-boundary | PASS
+ (1 row)
+ 
+--- Verify CTID ordering for tied scores (should be ids 1-10)
++-- Tied scores are unordered: any 10 distinct rows are correct
+ SELECT 'threshold-tiebreak' as test,
+-    CASE WHEN (SELECT array_agg(id ORDER BY id) FROM (
++    CASE WHEN (SELECT count(DISTINCT id) FROM (
+         SELECT id FROM bmw_threshold
+         ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
+-    ) x) = ARRAY[1,2,3,4,5,6,7,8,9,10]
++    ) x) = 10
+     THEN 'PASS' ELSE 'FAIL' END as result;
+         test        | result 
+ --------------------+--------
+--- a/test/expected/bmw.out.orig
++++ b/test/expected/bmw.out.orig
+@@ -1,1196 +0,0 @@
+--- BMW (Block-Max WAND) Algorithm Tests
+--- Tests the top-k optimization for both single-term and multi-term queries
+--- Setup: Create extension
+-CREATE EXTENSION pg_textsearch;
+--- Force index scan so ORDER BY uses the BM25 index (small tables
+--- would otherwise prefer seq scan, returning non-matching rows)
+-SET enable_seqscan = off;
+--- Index scores are float4; do not assert compiler-dependent trailing bits.
+-SET extra_float_digits = -9;
+-\set ECHO none
+--- ============================================================
+--- SECTION 1: Basic BMW correctness
+--- ============================================================
+-CREATE TABLE bmw_basic (id SERIAL PRIMARY KEY, content TEXT);
+--- Insert documents with known term frequencies
+-INSERT INTO bmw_basic (content) VALUES
+-    ('apple apple apple'),           -- id=1, tf=3
+-    ('apple apple'),                 -- id=2, tf=2
+-    ('apple'),                       -- id=3, tf=1
+-    ('apple apple apple apple'),     -- id=4, tf=4
+-    ('banana'),                      -- id=5, no apple
+-    ('apple banana'),                -- id=6, tf=1
+-    ('apple apple banana banana');   -- id=7, tf=2
+-CREATE INDEX bmw_basic_idx ON bmw_basic USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_basic_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 7 documents, avg_length=2.43
+--- Test: Single-term BMW should return docs in score order
+-SELECT id, content <@> 'apple'::bm25query as score
+-FROM bmw_basic
+-ORDER BY score LIMIT 5;
+- id |   score   
+-----+-----------
+-  4 |    -0.316
+-  1 | -0.310629
+-  2 | -0.300414
+-  3 | -0.273441
+-  7 | -0.241546
+-(5 rows)
+-
+-DROP TABLE bmw_basic;
+--- ============================================================
+--- SECTION 2: Empty and edge result counts
+--- ============================================================
+-CREATE TABLE bmw_empty (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_empty (content) VALUES
+-    ('cat dog bird'),
+-    ('fish whale shark'),
+-    ('lion tiger bear');
+-CREATE INDEX bmw_empty_idx ON bmw_empty USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_empty_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 3 documents, avg_length=3.00
+--- Test: Query term not in corpus (empty results)
+-SELECT id FROM bmw_empty
+-ORDER BY content <@> 'elephant'::bm25query LIMIT 10;
+- id 
+-----
+-(0 rows)
+-
+--- Test: Only 1 document matches
+-SELECT id FROM bmw_empty
+-ORDER BY content <@> 'whale'::bm25query LIMIT 10;
+- id 
+-----
+-  2
+-(1 row)
+-
+--- Test: Fewer results than LIMIT (3 docs match, LIMIT 10)
+-SELECT id FROM bmw_empty
+-ORDER BY content <@> 'cat fish lion'::bm25query LIMIT 10;
+- id 
+-----
+-  1
+-  2
+-  3
+-(3 rows)
+-
+-DROP TABLE bmw_empty;
+--- ============================================================
+--- SECTION 3: Tie-breaking with identical scores
+--- ============================================================
+-CREATE TABLE bmw_ties (id SERIAL PRIMARY KEY, content TEXT);
+--- Create documents with IDENTICAL scores (same tf, same doc length)
+-INSERT INTO bmw_ties (content) VALUES
+-    ('unique term here'),      -- id=1
+-    ('exact same length'),     -- id=2, same length as id=1
+-    ('exact same length'),     -- id=3, same length
+-    ('exact same length'),     -- id=4, same length
+-    ('exact same length');     -- id=5, same length
+-CREATE INDEX bmw_ties_idx ON bmw_ties USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_ties_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 5 documents, avg_length=2.00
+--- Test: Documents with identical scores should be ordered by CTID (id)
+--- All "exact same length" docs have tf=1 and same doc_len
+-SELECT id, content <@> 'exact'::bm25query as score
+-FROM bmw_ties
+-ORDER BY content <@> 'exact'::bm25query LIMIT 10;
+- id |   score   
+-----+-----------
+-  2 | -0.287682
+-  3 | -0.287682
+-  4 | -0.287682
+-  5 | -0.287682
+-(4 rows)
+-
+-DROP TABLE bmw_ties;
+--- ============================================================
+--- SECTION 4: LIMIT edge cases
+--- ============================================================
+-CREATE TABLE bmw_limits (id SERIAL PRIMARY KEY, content TEXT);
+--- Create 20 documents with term "test"
+-INSERT INTO bmw_limits (content)
+-SELECT 'test document number ' || i
+-FROM generate_series(1, 20) i;
+-CREATE INDEX bmw_limits_idx ON bmw_limits USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_limits_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 20 documents, avg_length=4.00
+--- Test: LIMIT 1 (minimum)
+-SELECT id FROM bmw_limits
+-ORDER BY content <@> 'test'::bm25query LIMIT 1;
+- id 
+-----
+-  1
+-(1 row)
+-
+--- Test: LIMIT equals exact document count
+-SELECT COUNT(*) FROM (
+-    SELECT id FROM bmw_limits
+-    ORDER BY content <@> 'test'::bm25query LIMIT 20
+-) x;
+- count 
+--------
+-    20
+-(1 row)
+-
+--- Test: LIMIT exceeds document count
+-SELECT COUNT(*) FROM (
+-    SELECT id FROM bmw_limits
+-    ORDER BY content <@> 'test'::bm25query LIMIT 100
+-) x;
+- count 
+--------
+-    20
+-(1 row)
+-
+-DROP TABLE bmw_limits;
+--- ============================================================
+--- SECTION 5: Multi-term query edge cases
+--- ============================================================
+-CREATE TABLE bmw_multi (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_multi (content) VALUES
+-    ('alpha beta gamma'),           -- id=1, has all 3
+-    ('alpha beta'),                 -- id=2, has 2
+-    ('alpha'),                      -- id=3, has 1
+-    ('beta gamma'),                 -- id=4, has 2
+-    ('delta epsilon'),              -- id=5, has none
+-    ('alpha alpha alpha beta'),     -- id=6, high tf for alpha
+-    ('gamma gamma gamma gamma');    -- id=7, high tf for gamma
+-CREATE INDEX bmw_multi_idx ON bmw_multi USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_multi_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 7 documents, avg_length=2.57
+--- Test: 2-term query
+-SELECT id, content <@> 'alpha beta'::bm25query as score
+-FROM bmw_multi
+-ORDER BY score LIMIT 5;
+- id |   score   
+-----+-----------
+-  6 |  -1.27677
+-  2 |   -1.2658
+-  1 |  -1.07728
+-  3 | -0.767152
+-  4 | -0.632901
+-(5 rows)
+-
+--- Test: 3-term query
+-SELECT id, content <@> 'alpha beta gamma'::bm25query as score
+-FROM bmw_multi
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  1 | -1.85119
+-  4 | -1.54225
+-  6 | -1.27677
+-  7 | -1.27628
+-  2 |  -1.2658
+-(5 rows)
+-
+--- Test: Query with non-existent term (partial match)
+-SELECT id, content <@> 'alpha nonexistent'::bm25query as score
+-FROM bmw_multi
+-ORDER BY score LIMIT 5;
+- id |   score   
+-----+-----------
+-  6 | -0.807958
+-  3 | -0.767152
+-  2 | -0.632901
+-  1 | -0.538639
+-(4 rows)
+-
+--- Test: Query where all terms are non-existent
+-SELECT id FROM bmw_multi
+-ORDER BY content <@> 'xxx yyy zzz'::bm25query LIMIT 5;
+- id 
+-----
+-(0 rows)
+-
+-DROP TABLE bmw_multi;
+--- ============================================================
+--- SECTION 6: 8-term boundary (max for multi-term BMW)
+--- ============================================================
+-CREATE TABLE bmw_8term (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_8term (content) VALUES
+-    ('one two three four five six seven eight nine ten'),
+-    ('one two three four'),
+-    ('five six seven eight'),
+-    ('one three five seven nine'),
+-    ('two four six eight ten');
+-CREATE INDEX bmw_8term_idx ON bmw_8term USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_8term_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 5 documents, avg_length=5.60
+--- Test: Exactly 8 terms (should use multi-term BMW)
+-SELECT id, content <@> 'one two three four five six seven eight'::bm25query as score
+-FROM bmw_8term
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  1 | -3.26311
+-  2 | -2.44134
+-  3 | -2.44134
+-  4 | -2.25482
+-  5 | -2.25482
+-(5 rows)
+-
+--- Test: 9+ terms (should fall back to exhaustive, but still work)
+-SELECT id, content <@> 'one two three four five six seven eight nine'::bm25query as score
+-FROM bmw_8term
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  1 | -3.92563
+-  4 | -3.17042
+-  2 | -2.44134
+-  3 | -2.44134
+-  5 | -2.25482
+-(5 rows)
+-
+-DROP TABLE bmw_8term;
+--- ============================================================
+--- SECTION 7: Document length extremes
+--- ============================================================
+-CREATE TABLE bmw_lengths (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_lengths (content) VALUES
+-    ('x'),                                              -- id=1, very short
+-    ('word'),                                           -- id=2, short
+-    (repeat('word ', 100)),                             -- id=3, medium (100 words)
+-    (repeat('word ', 1000)),                            -- id=4, long (1000 words)
+-    ('word ' || repeat('filler ', 500));                -- id=5, word + filler
+-CREATE INDEX bmw_lengths_idx ON bmw_lengths USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_lengths_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 5 documents, avg_length=122.60
+--- Test: Query should rank by BM25 (considers doc length)
+--- Short docs with term should score higher than long docs
+-SELECT id, length(content) as doc_chars,
+-       content <@> 'word'::bm25query as score
+-FROM bmw_lengths
+-ORDER BY content <@> 'word'::bm25query LIMIT 5;
+- id | doc_chars |   score   
+-----+-----------+-----------
+-  4 |      5000 | -0.627681
+-  3 |       500 | -0.626605
+-  2 |         4 | -0.484113
+-  5 |      3505 | -0.202817
+-(4 rows)
+-
+-DROP TABLE bmw_lengths;
+--- ============================================================
+--- SECTION 8: High term frequency
+--- ============================================================
+-CREATE TABLE bmw_highfreq (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_highfreq (content) VALUES
+-    (repeat('keyword ', 1)),      -- id=1, tf=1
+-    (repeat('keyword ', 10)),     -- id=2, tf=10
+-    (repeat('keyword ', 50)),     -- id=3, tf=50
+-    (repeat('keyword ', 100)),    -- id=4, tf=100
+-    (repeat('keyword ', 200));    -- id=5, tf=200
+-CREATE INDEX bmw_highfreq_idx ON bmw_highfreq USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_highfreq_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 5 documents, avg_length=72.20
+--- Test: High TF documents should rank higher (with saturation)
+-SELECT id, content <@> 'keyword'::bm25query as score
+-FROM bmw_highfreq
+-ORDER BY content <@> 'keyword'::bm25query LIMIT 5;
+- id |   score   
+-----+-----------
+-  5 | -0.188789
+-  4 | -0.188602
+-  3 | -0.187954
+-  2 | -0.183627
+-  1 | -0.145851
+-(5 rows)
+-
+--- Verify: Order should be 5,4,3,2,1 (highest tf first)
+--- But scores should show diminishing returns due to BM25 saturation
+-DROP TABLE bmw_highfreq;
+--- ============================================================
+--- SECTION 9: Segment + Memtable combination
+--- ============================================================
+-CREATE TABLE bmw_hybrid (id SERIAL PRIMARY KEY, content TEXT);
+--- Insert batch 1 (will go to segment via CREATE INDEX)
+-INSERT INTO bmw_hybrid (content)
+-SELECT 'segment document ' || i || ' with searchterm'
+-FROM generate_series(1, 500) i;
+-CREATE INDEX bmw_hybrid_idx ON bmw_hybrid USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_hybrid_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=4.00
+--- Batch 2: insert and spill to create a second segment
+-INSERT INTO bmw_hybrid (content)
+-SELECT 'more segment data ' || i || ' searchterm'
+-FROM generate_series(501, 1000) i;
+-SELECT bm25_spill_index('bmw_hybrid_idx');
+- bm25_spill_index 
+-------------------
+-               13
+-(1 row)
+-
+--- Insert recent data (stays in memtable)
+-INSERT INTO bmw_hybrid (content) VALUES
+-    ('fresh memtable searchterm searchterm searchterm'),  -- High relevance
+-    ('another memtable searchterm searchterm');
+--- Test: BMW should find results from both segment and memtable
+--- The memtable docs with higher tf should rank at top
+-SELECT id, content <@> 'searchterm'::bm25query as score
+-FROM bmw_hybrid
+-ORDER BY content <@> 'searchterm'::bm25query LIMIT 10;
+-  id  |    score     
+-------+--------------
+- 1001 | -0.000743765
+- 1002 | -0.000685663
+-    1 |  -0.00049868
+-    2 |  -0.00049868
+-    3 |  -0.00049868
+-    4 |  -0.00049868
+-  551 |  -0.00049868
+-  501 |  -0.00049868
+-  502 |  -0.00049868
+-  503 |  -0.00049868
+-(10 rows)
+-
+-DROP TABLE bmw_hybrid;
+--- ============================================================
+--- SECTION 10: Validate BMW equals exhaustive (LARGE SCALE)
+--- ============================================================
+--- CRITICAL: Must use >128 docs to test block skipping!
+--- Block size is 128 docs, so we need multiple blocks for skip testing.
+-CREATE TABLE bmw_validate (id SERIAL PRIMARY KEY, content TEXT);
+--- Create 1000 diverse documents - spans ~8 blocks
+--- Varying term frequencies to create score diversity
+-INSERT INTO bmw_validate (content)
+-SELECT
+-    CASE (i % 10)
+-        WHEN 0 THEN 'apple apple apple banana cherry'  -- high apple tf
+-        WHEN 1 THEN 'apple apple banana'
+-        WHEN 2 THEN 'cherry cherry cherry'
+-        WHEN 3 THEN 'apple cherry'
+-        WHEN 4 THEN 'banana banana cherry cherry'
+-        WHEN 5 THEN 'apple'
+-        WHEN 6 THEN 'banana apple cherry'
+-        WHEN 7 THEN 'cherry banana'
+-        WHEN 8 THEN 'apple apple apple apple'  -- highest apple tf
+-        WHEN 9 THEN 'banana'
+-    END || ' document number ' || i
+-FROM generate_series(1, 1000) i;
+--- Force to segment with low memory limit
+-CREATE INDEX bmw_validate_idx ON bmw_validate USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_validate_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 1000 documents, avg_length=5.80
+--- Test: BMW (LIMIT) should match exhaustive (subquery LIMIT)
+--- Single-term
+-WITH bmw AS (
+-    SELECT id, content <@> 'apple'::bm25query as score
+-    FROM bmw_validate
+-    ORDER BY content <@> 'apple'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'apple'::bm25query as score
+-        FROM bmw_validate
+-        ORDER BY content <@> 'apple'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'single-term' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-    test     | result 
+--------------+--------
+- single-term | PASS
+-(1 row)
+-
+--- Multi-term
+-WITH bmw AS (
+-    SELECT id, content <@> 'apple banana'::bm25query as score
+-    FROM bmw_validate
+-    ORDER BY content <@> 'apple banana'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'apple banana'::bm25query as score
+-        FROM bmw_validate
+-        ORDER BY content <@> 'apple banana'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'multi-term' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-    test    | result 
+-------------+--------
+- multi-term | PASS
+-(1 row)
+-
+--- Three-term
+-WITH bmw AS (
+-    SELECT id, content <@> 'apple banana cherry'::bm25query as score
+-    FROM bmw_validate
+-    ORDER BY content <@> 'apple banana cherry'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'apple banana cherry'::bm25query as score
+-        FROM bmw_validate
+-        ORDER BY content <@> 'apple banana cherry'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'three-term' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-    test    | result 
+-------------+--------
+- three-term | PASS
+-(1 row)
+-
+-DROP TABLE bmw_validate;
+--- ============================================================
+--- SECTION 11: Score monotonicity with multiple blocks
+--- ============================================================
+--- Use 500 docs to span multiple blocks (~4 blocks)
+-CREATE TABLE bmw_monotonic (id SERIAL PRIMARY KEY, content TEXT);
+--- Create varying scores by varying term frequency
+-INSERT INTO bmw_monotonic (content)
+-SELECT
+-    CASE
+-        WHEN i % 50 = 0 THEN repeat('target ', 5)  -- high tf every 50 docs
+-        WHEN i % 10 = 0 THEN repeat('target ', 3)  -- medium tf every 10 docs
+-        ELSE 'target other words here'              -- low tf
+-    END || ' doc' || i
+-FROM generate_series(1, 500) i;
+-CREATE INDEX bmw_monotonic_idx ON bmw_monotonic USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_monotonic_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=3.14
+--- Test: Scores must be monotonically descending (more negative)
+--- This tests that BMW correctly orders results from multiple blocks
+-WITH ranked AS (
+-    SELECT id,
+-           content <@> 'target'::bm25query as score,
+-           LAG(content <@> 'target'::bm25query) OVER (ORDER BY content <@> 'target'::bm25query) as prev_score
+-    FROM bmw_monotonic
+-    ORDER BY content <@> 'target'::bm25query
+-    LIMIT 50
+-)
+-SELECT 'monotonic-multiblock' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM ranked
+-WHERE prev_score IS NOT NULL AND score < prev_score;
+-         test         | result 
+-----------------------+--------
+- monotonic-multiblock | PASS
+-(1 row)
+-
+-DROP TABLE bmw_monotonic;
+--- ============================================================
+--- SECTION 12: Block boundary stress test
+--- ============================================================
+--- Test with 640 docs = exactly 5 blocks of 128 docs each
+--- Place high-scoring docs at specific positions to test block skipping
+-CREATE TABLE bmw_blocks (id SERIAL PRIMARY KEY, content TEXT);
+--- Insert 640 base documents (5 blocks worth)
+-INSERT INTO bmw_blocks (content)
+-SELECT 'baseline searchword document ' || i
+-FROM generate_series(1, 640) i;
+--- Insert high-scoring docs at specific block positions:
+--- These should all appear in top-10 regardless of which block they're in
+-INSERT INTO bmw_blocks (content) VALUES
+-    ('searchword searchword searchword searchword searchword'),  -- id=641, tf=5
+-    ('searchword searchword searchword searchword'),             -- id=642, tf=4
+-    ('searchword searchword searchword');                        -- id=643, tf=3
+-CREATE INDEX bmw_blocks_idx ON bmw_blocks USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_blocks_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 643 documents, avg_length=4.00
+--- Test: High-tf docs (641,642,643) must be in top results
+--- This validates block-max scoring finds them across multiple blocks
+-SELECT id, content <@> 'searchword'::bm25query as score
+-FROM bmw_blocks
+-ORDER BY content <@> 'searchword'::bm25query LIMIT 10;
+- id  |    score     
+------+--------------
+- 641 |  -0.00132976
+- 642 |  -0.00131441
+- 643 |  -0.00128961
+-   1 | -0.000776699
+-   2 | -0.000776699
+-   3 | -0.000776699
+-   4 | -0.000776699
+-   5 | -0.000776699
+-   6 | -0.000776699
+-   7 | -0.000776699
+-(10 rows)
+-
+--- Validation: top 3 must be our high-tf docs
+-WITH top3 AS (
+-    SELECT id FROM bmw_blocks
+-    ORDER BY content <@> 'searchword'::bm25query LIMIT 3
+-)
+-SELECT 'block-boundary' as test,
+-    CASE WHEN COUNT(*) = 3 AND
+-              641 IN (SELECT id FROM top3) AND
+-              642 IN (SELECT id FROM top3) AND
+-              643 IN (SELECT id FROM top3)
+-         THEN 'PASS' ELSE 'FAIL' END as result
+-FROM top3;
+-      test      | result 
+-----------------+--------
+- block-boundary | PASS
+-(1 row)
+-
+-DROP TABLE bmw_blocks;
+--- ============================================================
+--- SECTION 13: Repeated query terms
+--- ============================================================
+-CREATE TABLE bmw_repeat (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_repeat (content) VALUES
+-    ('cat cat cat'),
+-    ('cat dog'),
+-    ('dog dog dog');
+-CREATE INDEX bmw_repeat_idx ON bmw_repeat USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_repeat_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 3 documents, avg_length=2.67
+--- Test: Repeated terms in query should boost relevance
+-SELECT id, content <@> 'cat cat'::bm25query as score
+-FROM bmw_repeat
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  1 | -1.43862
+-  2 |  -1.0471
+-(2 rows)
+-
+-DROP TABLE bmw_repeat;
+--- ============================================================
+--- SECTION 14: Unicode and special characters
+--- ============================================================
+-CREATE TABLE bmw_unicode (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_unicode (content) VALUES
+-    ('cafe with accent'),
+-    ('naïve approach'),
+-    ('北京 beijing china'),
+-    ('emoji test'),
+-    ('simple ascii text');
+-CREATE INDEX bmw_unicode_idx ON bmw_unicode USING bm25(content)
+-    WITH (text_config='simple');  -- simple config for unicode
+-NOTICE:  BM25 index build started for relation bmw_unicode_idx
+-NOTICE:  Using text search configuration: simple
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 5 documents, avg_length=2.60
+--- Test: Should handle various character sets
+-SELECT id, content <@> 'beijing'::bm25query as score
+-FROM bmw_unicode
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  3 | -1.30421
+-(1 row)
+-
+-SELECT id, content <@> 'simple'::bm25query as score
+-FROM bmw_unicode
+-ORDER BY score LIMIT 5;
+- id |  score   
+-----+----------
+-  5 | -1.30421
+-(1 row)
+-
+-DROP TABLE bmw_unicode;
+--- ============================================================
+--- SECTION 15: Top-K scattered across blocks
+--- ============================================================
+--- This is the CRITICAL test for BMW: best docs are spread across
+--- different blocks, forcing the algorithm to check multiple blocks.
+-CREATE TABLE bmw_scattered (id SERIAL PRIMARY KEY, content TEXT);
+--- Create 1000 docs where high-scoring docs are deliberately scattered:
+--- - Every 100th doc (100,200,300...) has tf=4 (highest)
+--- - Every 50th doc has tf=3
+--- - Every 10th doc has tf=2
+--- - Others have tf=1
+--- This ensures top-10 must come from DIFFERENT blocks
+-INSERT INTO bmw_scattered (content)
+-SELECT
+-    CASE
+-        WHEN i % 100 = 0 THEN 'scattered scattered scattered scattered'
+-        WHEN i % 50 = 0 THEN 'scattered scattered scattered'
+-        WHEN i % 10 = 0 THEN 'scattered scattered'
+-        ELSE 'scattered filler words here'
+-    END || ' doc' || i
+-FROM generate_series(1, 1000) i;
+-CREATE INDEX bmw_scattered_idx ON bmw_scattered USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_scattered_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 1000 documents, avg_length=3.93
+--- The top-10 should include docs 100,200,300,400,500,600,700,800,900,1000
+--- These are spread across 8 different blocks (1000/128 = ~8 blocks)
+-SELECT id, content <@> 'scattered'::bm25query as score
+-FROM bmw_scattered
+-ORDER BY content <@> 'scattered'::bm25query LIMIT 10;
+-  id  |    score    
+-------+-------------
+-  100 | -0.00080747
+-  200 | -0.00080747
+-  300 | -0.00080747
+-  400 | -0.00080747
+-  500 | -0.00080747
+-  600 | -0.00080747
+-  700 | -0.00080747
+-  800 | -0.00080747
+-  900 | -0.00080747
+- 1000 | -0.00080747
+-(10 rows)
+-
+--- Validation: Verify top 10 includes the high-tf docs from different blocks
+-WITH top10 AS (
+-    SELECT id FROM bmw_scattered
+-    ORDER BY content <@> 'scattered'::bm25query LIMIT 10
+-)
+-SELECT 'scattered-blocks' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM top10 WHERE id IN (100,200,300,400,500,600,700,800,900,1000)) >= 8
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-       test       | result 
+-------------------+--------
+- scattered-blocks | PASS
+-(1 row)
+-
+--- Also validate with exhaustive comparison
+-WITH bmw AS (
+-    SELECT id, content <@> 'scattered'::bm25query as score
+-    FROM bmw_scattered
+-    ORDER BY content <@> 'scattered'::bm25query LIMIT 10
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'scattered'::bm25query as score
+-        FROM bmw_scattered
+-        ORDER BY content <@> 'scattered'::bm25query
+-    ) x LIMIT 10
+-)
+-SELECT 'scattered-equals-exhaustive' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-            test             | result 
+------------------------------+--------
+- scattered-equals-exhaustive | PASS
+-(1 row)
+-
+-DROP TABLE bmw_scattered;
+--- ============================================================
+--- SECTION 16: Multi-term with scattered high-scorers
+--- ============================================================
+--- Tests that multi-term BMW also works with scattered results
+-CREATE TABLE bmw_multi_scattered (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO bmw_multi_scattered (content)
+-SELECT
+-    CASE
+-        WHEN i % 100 = 0 THEN 'alpha alpha alpha beta beta gamma'
+-        WHEN i % 50 = 0 THEN 'alpha alpha beta beta'
+-        WHEN i % 10 = 0 THEN 'alpha beta'
+-        ELSE 'alpha filler content'
+-    END || ' doc' || i
+-FROM generate_series(1, 1000) i;
+-CREATE INDEX bmw_multi_scattered_idx ON bmw_multi_scattered USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_multi_scattered_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 1000 documents, avg_length=3.96
+--- Multi-term query - top results should come from scattered positions
+-WITH bmw AS (
+-    SELECT id, content <@> 'alpha beta gamma'::bm25query as score
+-    FROM bmw_multi_scattered
+-    ORDER BY content <@> 'alpha beta gamma'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'alpha beta gamma'::bm25query as score
+-        FROM bmw_multi_scattered
+-        ORDER BY content <@> 'alpha beta gamma'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'multiterm-scattered' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-        test         | result 
+----------------------+--------
+- multiterm-scattered | PASS
+-(1 row)
+-
+-DROP TABLE bmw_multi_scattered;
+--- ============================================================
+--- SECTION 17: Multiple segments
+--- ============================================================
+-CREATE TABLE bmw_multiseg (id SERIAL PRIMARY KEY, content TEXT);
+--- Batch 1 -> segment 1 (via CREATE INDEX)
+-INSERT INTO bmw_multiseg (content)
+-SELECT 'first segment batch ' || i || ' targetword'
+-FROM generate_series(1, 300) i;
+-CREATE INDEX bmw_multiseg_idx ON bmw_multiseg USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_multiseg_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 300 documents, avg_length=5.00
+--- Batch 2 -> segment 2
+-INSERT INTO bmw_multiseg (content)
+-SELECT 'second segment batch ' || i || ' targetword targetword'
+-FROM generate_series(301, 600) i;
+-SELECT bm25_spill_index('bmw_multiseg_idx');
+- bm25_spill_index 
+-------------------
+-               10
+-(1 row)
+-
+--- Batch 3 -> memtable (not spilled)
+-INSERT INTO bmw_multiseg (content)
+-SELECT 'third batch ' || i || ' targetword targetword targetword'
+-FROM generate_series(601, 700) i;
+--- Test: Should find best results across all segments + memtable
+--- Third batch has highest tf, should rank first
+-SELECT id, content <@> 'targetword'::bm25query as score
+-FROM bmw_multiseg
+-ORDER BY content <@> 'targetword'::bm25query LIMIT 10;
+- id  |    score    
+------+-------------
+- 601 | -0.00110307
+- 602 | -0.00110307
+- 603 | -0.00110307
+- 604 | -0.00110307
+- 605 | -0.00110307
+- 606 | -0.00110307
+- 607 | -0.00110307
+- 608 | -0.00110307
+- 609 | -0.00110307
+- 610 | -0.00110307
+-(10 rows)
+-
+--- Verify: Results should include docs from batch 3 (id > 600) at top
+--- Also verify total count is correct (use to_bm25query for count)
+-SELECT COUNT(*) FROM (
+-    SELECT 1 FROM bmw_multiseg
+-    ORDER BY content <@> to_bm25query('targetword', 'bmw_multiseg_idx')
+-) sub;
+- count 
+--------
+-   700
+-(1 row)
+-
+-DROP TABLE bmw_multiseg;
+--- ============================================================
+--- SECTION 18: Partial last block
+--- ============================================================
+--- Test with 150 docs = 1 full block (128) + 1 partial block (22)
+--- This tests off-by-one errors in block iteration
+-CREATE TABLE bmw_partial (id SERIAL PRIMARY KEY, content TEXT);
+--- 150 docs with varying tf to create score diversity
+-INSERT INTO bmw_partial (content)
+-SELECT
+-    CASE
+-        WHEN i <= 5 THEN 'partial partial partial partial'  -- tf=4, in block 0
+-        WHEN i = 130 THEN 'partial partial partial'         -- tf=3, in partial block 1
+-        WHEN i = 145 THEN 'partial partial partial partial partial'  -- tf=5, in partial block 1
+-        ELSE 'partial filler doc' || i
+-    END
+-FROM generate_series(1, 150) i;
+-CREATE INDEX bmw_partial_idx ON bmw_partial USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_partial_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 150 documents, avg_length=3.05
+--- Test: Should find high-tf docs from BOTH blocks
+--- Doc 145 (tf=5) should be #1, docs 1-5 (tf=4) should follow
+-SELECT validate_bm25_scoring('bmw_partial', 'content', 'bmw_partial_idx',
+-    'partial', 'english', 1.2, 0.75) as partial_block_valid;
+- partial_block_valid 
+----------------------
+- t
+-(1 row)
+-
+--- Verify doc 145 is top result (highest tf in partial block)
+-SELECT 'partial-block-top' as test,
+-    CASE WHEN (SELECT id FROM bmw_partial
+-               ORDER BY content <@> to_bm25query('partial', 'bmw_partial_idx') LIMIT 1) = 145
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-       test        | result 
+--------------------+--------
+- partial-block-top | PASS
+-(1 row)
+-
+-DROP TABLE bmw_partial;
+--- ============================================================
+--- SECTION 19: Term only in memtable (not in segments)
+--- ============================================================
+--- Tests the case where segment iterators return "not found"
+--- but memtable has data for the term
+-CREATE TABLE bmw_memonly (id SERIAL PRIMARY KEY, content TEXT);
+--- Insert docs that will go to segment (common term)
+-INSERT INTO bmw_memonly (content)
+-SELECT 'segment content common word doc' || i
+-FROM generate_series(1, 200) i;
+-CREATE INDEX bmw_memonly_idx ON bmw_memonly USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_memonly_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 200 documents, avg_length=5.00
+--- Force spill
+-SELECT bm25_spill_index('bmw_memonly_idx');
+- bm25_spill_index 
+-------------------
+-                 
+-(1 row)
+-
+--- Now insert docs with a NEW term that only exists in memtable
+-INSERT INTO bmw_memonly (content) VALUES
+-    ('uniquememterm uniquememterm uniquememterm'),  -- tf=3
+-    ('uniquememterm uniquememterm'),                -- tf=2
+-    ('uniquememterm');                              -- tf=1
+--- Test: Query for memtable-only term should work
+-SELECT id, content <@> 'uniquememterm'::bm25query as score
+-FROM bmw_memonly
+-ORDER BY content <@> 'uniquememterm'::bm25query LIMIT 5;
+- id  |  score   
+------+----------
+- 201 | -6.97855
+- 202 | -6.71652
+- 203 | -6.03653
+-(3 rows)
+-
+--- Verify: Should return exactly 3 docs, in tf order (201, 202, 203)
+-SELECT 'memtable-only-term' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM (
+-                SELECT 1 FROM bmw_memonly
+-                ORDER BY content <@> to_bm25query('uniquememterm', 'bmw_memonly_idx')
+-           ) sub) = 3
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-        test        | result 
+---------------------+--------
+- memtable-only-term | PASS
+-(1 row)
+-
+--- Test: Multi-term with one term in segment, one in memtable only
+-SELECT id, content <@> 'common uniquememterm'::bm25query as score
+-FROM bmw_memonly
+-ORDER BY content <@> 'common uniquememterm'::bm25query LIMIT 5;
+- id  |   score    
+------+------------
+- 201 |   -6.97855
+- 202 |   -6.71652
+- 203 |   -6.03653
+-   1 | -0.0172426
+-   2 | -0.0172426
+-(5 rows)
+-
+-DROP TABLE bmw_memonly;
+--- ============================================================
+--- SECTION 20: Sparse posting lists (few postings per block)
+--- ============================================================
+--- When a term has very few postings spread across many doc IDs,
+--- each "block" may have only 1-2 postings. This tests block-max
+--- effectiveness when block_max ≈ actual score.
+-CREATE TABLE bmw_sparse (id SERIAL PRIMARY KEY, content TEXT);
+--- Create 500 docs where only every 50th doc has the target term
+--- This creates ~10 postings spread across what would be 4 blocks
+-INSERT INTO bmw_sparse (content)
+-SELECT
+-    CASE
+-        WHEN i % 50 = 0 THEN 'sparse rare term here doc' || i
+-        ELSE 'common filler words only doc' || i
+-    END
+-FROM generate_series(1, 500) i;
+-CREATE INDEX bmw_sparse_idx ON bmw_sparse USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_sparse_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=4.00
+--- Test: Should find all 10 sparse docs
+-SELECT 'sparse-count' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM (
+-                SELECT 1 FROM bmw_sparse
+-                ORDER BY content <@> to_bm25query('sparse', 'bmw_sparse_idx')
+-           ) sub) = 10
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-     test     | result 
+---------------+--------
+- sparse-count | PASS
+-(1 row)
+-
+--- Test: BMW should match exhaustive for sparse terms
+-WITH bmw AS (
+-    SELECT id, content <@> 'sparse'::bm25query as score
+-    FROM bmw_sparse
+-    ORDER BY content <@> 'sparse'::bm25query LIMIT 10
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'sparse'::bm25query as score
+-        FROM bmw_sparse
+-        ORDER BY content <@> 'sparse'::bm25query
+-    ) x LIMIT 10
+-)
+-SELECT 'sparse-equals-exhaustive' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-           test           | result 
+---------------------------+--------
+- sparse-equals-exhaustive | PASS
+-(1 row)
+-
+-DROP TABLE bmw_sparse;
+--- ============================================================
+--- SECTION 21: Multi-term with different block structures
+--- ============================================================
+--- Term A has many postings (many blocks), term B has few (1 block)
+--- Tests WAND traversal when iterators have very different lengths
+-CREATE TABLE bmw_asymmetric (id SERIAL PRIMARY KEY, content TEXT);
+--- 500 docs: "common" in all, "rare" in only 5 specific docs
+-INSERT INTO bmw_asymmetric (content)
+-SELECT
+-    CASE
+-        WHEN i IN (50, 150, 250, 350, 450) THEN 'common rare both terms doc' || i
+-        ELSE 'common only single term doc' || i
+-    END
+-FROM generate_series(1, 500) i;
+-CREATE INDEX bmw_asymmetric_idx ON bmw_asymmetric USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_asymmetric_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=4.00
+--- Test: "common rare" should find only the 5 docs with both terms at top
+--- (they have higher combined score than single-term docs)
+-SELECT validate_bm25_scoring('bmw_asymmetric', 'content', 'bmw_asymmetric_idx',
+-    'common rare', 'english', 1.2, 0.75) as asymmetric_valid;
+- asymmetric_valid 
+-------------------
+- t
+-(1 row)
+-
+--- Verify top 5 are the dual-term docs (they should have best scores)
+-WITH top5 AS (
+-    SELECT id FROM bmw_asymmetric
+-    ORDER BY content <@> 'common rare'::bm25query LIMIT 5
+-)
+-SELECT 'asymmetric-top5' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM top5
+-               WHERE id IN (50, 150, 250, 350, 450)) = 5
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-      test       | result 
+------------------+--------
+- asymmetric-top5 | PASS
+-(1 row)
+-
+-DROP TABLE bmw_asymmetric;
+--- ============================================================
+--- SECTION 22: Threshold exactly equals block_max
+--- ============================================================
+--- Create scenario where block_max score equals the threshold exactly
+--- Tests boundary condition in score < threshold vs score <= threshold
+-CREATE TABLE bmw_threshold (id SERIAL PRIMARY KEY, content TEXT);
+--- Create docs with IDENTICAL scores to force threshold edge case
+--- All docs have tf=1 and same length -> identical BM25 scores
+-INSERT INTO bmw_threshold (content)
+-SELECT 'threshold test word' FROM generate_series(1, 200);
+-CREATE INDEX bmw_threshold_idx ON bmw_threshold USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_threshold_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 200 documents, avg_length=3.00
+--- Test: With 200 identical-score docs, LIMIT 10 should return 10
+--- and they should be ordered by CTID (id 1-10)
+-SELECT 'threshold-boundary' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM (
+-        SELECT id FROM bmw_threshold
+-        ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
+-    ) x) = 10
+-    THEN 'PASS' ELSE 'FAIL' END as result;
+-        test        | result 
+---------------------+--------
+- threshold-boundary | PASS
+-(1 row)
+-
+--- Verify CTID ordering for tied scores (should be ids 1-10)
+-SELECT 'threshold-tiebreak' as test,
+-    CASE WHEN (SELECT array_agg(id ORDER BY id) FROM (
+-        SELECT id FROM bmw_threshold
+-        ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
+-    ) x) = ARRAY[1,2,3,4,5,6,7,8,9,10]
+-    THEN 'PASS' ELSE 'FAIL' END as result;
+-        test        | result 
+---------------------+--------
+- threshold-tiebreak | PASS
+-(1 row)
+-
+-DROP TABLE bmw_threshold;
+--- ============================================================
+--- SECTION 23: All iterators exhaust simultaneously
+--- ============================================================
+--- Create a scenario where multiple term iterators all finish
+--- at exactly the same document
+-CREATE TABLE bmw_simul (id SERIAL PRIMARY KEY, content TEXT);
+--- 100 docs where all have both terms - iterators move in lockstep
+-INSERT INTO bmw_simul (content)
+-SELECT 'alpha beta both terms doc' || i FROM generate_series(1, 100) i;
+--- Add one doc with only alpha at end
+-INSERT INTO bmw_simul (content) VALUES ('alpha only final');
+-CREATE INDEX bmw_simul_idx ON bmw_simul USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_simul_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 101 documents, avg_length=3.98
+--- Test: Should handle simultaneous exhaustion correctly
+-WITH bmw AS (
+-    SELECT id, content <@> 'alpha beta'::bm25query as score
+-    FROM bmw_simul
+-    ORDER BY content <@> 'alpha beta'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'alpha beta'::bm25query as score
+-        FROM bmw_simul
+-        ORDER BY content <@> 'alpha beta'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'simultaneous-exhaust' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-         test         | result 
+-----------------------+--------
+- simultaneous-exhaust | PASS
+-(1 row)
+-
+-DROP TABLE bmw_simul;
+--- ============================================================
+--- SECTION 24: Document length variance within blocks
+--- ============================================================
+--- When a block contains a mix of very short and very long docs,
+--- the block-max upper bound must use the shortest doc's length
+--- (lowest fieldnorm) to produce a valid BM25 upper bound.
+--- This test catches bugs where the longest doc's fieldnorm is
+--- used instead, making the upper bound too tight and causing
+--- BMW to incorrectly skip blocks with high-scoring short docs.
+-CREATE TABLE bmw_length_variance (id SERIAL PRIMARY KEY, content TEXT);
+--- Create 500 docs with high length variance within each 128-doc block.
+--- Short docs (3 words) are interleaved with long docs (100+ words).
+--- A rare term "unicorn" appears only in a few short docs, scattered
+--- across blocks. These short docs should score highest for "unicorn"
+--- because BM25 penalizes longer documents.
+-INSERT INTO bmw_length_variance (content)
+-SELECT
+-    CASE
+-        -- Rare term in short docs at positions that span multiple blocks
+-        WHEN i IN (10, 140, 270, 400) THEN 'unicorn magic sparkle doc' || i
+-        -- Long docs with padding (pushes block fieldnorm high)
+-        WHEN i % 3 = 0 THEN 'common words here doc' || i || ' ' || repeat('padding ', 100)
+-        -- Medium docs
+-        WHEN i % 3 = 1 THEN 'common words here with more content doc' || i
+-        -- Short docs without the rare term
+-        ELSE 'common words here doc' || i
+-    END
+-FROM generate_series(1, 500) i;
+-CREATE INDEX bmw_length_variance_idx ON bmw_length_variance USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation bmw_length_variance_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=36.34
+--- Single-term: BMW must match exhaustive for "unicorn"
+-WITH bmw AS (
+-    SELECT id, content <@> 'unicorn'::bm25query as score
+-    FROM bmw_length_variance
+-    ORDER BY content <@> 'unicorn'::bm25query LIMIT 10
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'unicorn'::bm25query as score
+-        FROM bmw_length_variance
+-        ORDER BY content <@> 'unicorn'::bm25query
+-    ) x LIMIT 10
+-)
+-SELECT 'length-variance-single-term' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-            test             | result 
+------------------------------+--------
+- length-variance-single-term | PASS
+-(1 row)
+-
+--- Multi-term: "common unicorn" -- the rare "unicorn" term has high IDF,
+--- so short docs with "unicorn" should dominate. BMW must not skip their
+--- blocks just because long docs in the same block deflate the upper bound.
+--- Verify the unicorn docs are top-4 for "common unicorn"
+-WITH top4 AS (
+-    SELECT id FROM bmw_length_variance
+-    ORDER BY content <@> 'common unicorn'::bm25query LIMIT 4
+-)
+-SELECT 'length-variance-top4' as test,
+-    CASE WHEN (SELECT COUNT(*) FROM top4
+-               WHERE id IN (10, 140, 270, 400)) = 4
+-         THEN 'PASS' ELSE 'FAIL' END as result;
+-         test         | result 
+-----------------------+--------
+- length-variance-top4 | PASS
+-(1 row)
+-
+--- BMW vs exhaustive with enough LIMIT to avoid tie boundary
+-WITH bmw AS (
+-    SELECT id, content <@> 'common unicorn'::bm25query as score
+-    FROM bmw_length_variance
+-    ORDER BY content <@> 'common unicorn'::bm25query LIMIT 20
+-),
+-exhaustive AS (
+-    SELECT id, score FROM (
+-        SELECT id, content <@> 'common unicorn'::bm25query as score
+-        FROM bmw_length_variance
+-        ORDER BY content <@> 'common unicorn'::bm25query
+-    ) x LIMIT 20
+-)
+-SELECT 'length-variance-bmw-exhaustive' as test,
+-    CASE WHEN COUNT(*) = 0 THEN 'PASS' ELSE 'FAIL' END as result
+-FROM (SELECT * FROM bmw EXCEPT SELECT * FROM exhaustive) diff;
+-              test              | result 
+---------------------------------+--------
+- length-variance-bmw-exhaustive | PASS
+-(1 row)
+-
+-DROP TABLE bmw_length_variance;
+--- ============================================================
+--- Cleanup
+--- ============================================================
+-DROP EXTENSION pg_textsearch CASCADE;
+--- a/test/expected/coverage.out.orig
++++ b/test/expected/coverage.out.orig
+@@ -1,355 +0,0 @@
+--- Additional coverage tests for untested code paths
+--- Tests debug functions, segment dump, and text<@>text operator
+-CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+--- =============================================================================
+--- Test 1: Basic debug functions with memtable-only data
+--- =============================================================================
+--- Create a simple table and index
+-CREATE TABLE coverage_docs (id SERIAL PRIMARY KEY, content TEXT);
+-INSERT INTO coverage_docs (content) VALUES
+-    ('hello world test document'),
+-    ('database search query optimization'),
+-    ('full text search engine postgresql');
+-CREATE INDEX coverage_idx ON coverage_docs USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation coverage_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 3 documents, avg_length=4.33
+--- Test bm25_summarize_index with memtable data
+-SELECT bm25_summarize_index('coverage_idx') IS NOT NULL AS summarize_memtable;
+- summarize_memtable 
+---------------------
+- t
+-(1 row)
+-
+--- Test bm25_dump_index with memtable data
+-SELECT length(bm25_dump_index('coverage_idx')) > 0 AS dump_memtable;
+- dump_memtable 
+----------------
+- t
+-(1 row)
+-
+--- =============================================================================
+--- Test 2: Debug functions with segment data (exercises segment dump code)
+--- =============================================================================
+--- Force segment spill to have data on disk
+--- Note: With build mode, data is already spilled during CREATE INDEX,
+--- so memtable is empty here and returns NULL
+-SELECT bm25_spill_index('coverage_idx');
+- bm25_spill_index 
+-------------------
+-                 
+-(1 row)
+-
+--- Test bm25_summarize_index with segment data
+--- This exercises tp_summarize_index_to_output with segments
+-SELECT bm25_summarize_index('coverage_idx') IS NOT NULL AS summarize_segment;
+- summarize_segment 
+--------------------
+- t
+-(1 row)
+-
+--- Test bm25_dump_index with segment data
+--- This exercises tp_dump_segment_to_output, read_dict_entry, read_term_at_index
+-SELECT length(bm25_dump_index('coverage_idx')) > 0 AS dump_segment;
+- dump_segment 
+---------------
+- t
+-(1 row)
+-
+--- =============================================================================
+--- Test 3: bm25query equality (tpquery_eq)
+--- =============================================================================
+--- Test equality of identical queries
+-SELECT to_bm25query('hello', 'coverage_idx') = to_bm25query('hello', 'coverage_idx') AS same_query_eq;
+- same_query_eq 
+----------------
+- t
+-(1 row)
+-
+--- Test inequality of different queries
+-SELECT to_bm25query('hello', 'coverage_idx') = to_bm25query('world', 'coverage_idx') AS diff_query_eq;
+- diff_query_eq 
+----------------
+- f
+-(1 row)
+-
+--- =============================================================================
+--- Test 4: text <@> text operator (bm25_text_text_score)
+--- This is the implicit form without explicit bm25query
+--- =============================================================================
+--- Insert more data to create variation
+-INSERT INTO coverage_docs (content) VALUES
+-    ('additional text for testing'),
+-    ('more content with different words');
+--- Test text <@> text implicit scoring
+--- This uses find_first_child_index to locate the bm25 index
+-SET enable_seqscan = off;
+--- The implicit form should find coverage_idx automatically
+-SELECT content, content <@> 'hello'::text AS score
+-FROM coverage_docs
+-ORDER BY content <@> 'hello'::text
+-LIMIT 3;
+-          content          |        score        
+----------------------------+---------------------
+- hello world test document | -1.3570750951766968
+-(1 row)
+-
+-SET enable_seqscan = on;
+--- =============================================================================
+--- Test 5: Multiple segments (exercises segment iteration in dump)
+--- =============================================================================
+--- Add more data and spill again to create multiple segments
+-INSERT INTO coverage_docs (content)
+-SELECT 'document number ' || i || ' with varying content for coverage'
+-FROM generate_series(1, 100) AS i;
+-SELECT bm25_spill_index('coverage_idx');
+- bm25_spill_index 
+-------------------
+-                5
+-(1 row)
+-
+--- Dump with multiple segments
+-SELECT length(bm25_dump_index('coverage_idx')) > 0 AS dump_multi_segment;
+- dump_multi_segment 
+---------------------
+- t
+-(1 row)
+-
+--- =============================================================================
+--- Test 6: Page visualization - moved behind DEBUG_DUMP_INDEX compile flag
+--- =============================================================================
+--- =============================================================================
+--- Test 7: Score logging (exercises am/scan.c log_scores path)
+--- =============================================================================
+-SET pg_textsearch.log_scores = true;
+-SELECT content <@> to_bm25query('hello', 'coverage_idx') AS score
+-FROM coverage_docs
+-ORDER BY content <@> to_bm25query('hello', 'coverage_idx')
+-LIMIT 1;
+-NOTICE:  BM25 index scan: tid=(0,1), BM25_score=-4.9028
+-       score        
+---------------------
+- -4.902772426605225
+-(1 row)
+-
+-SET pg_textsearch.log_scores = false;
+--- =============================================================================
+--- Test 8: BMW stats logging (exercises score.c bmw_stats path)
+--- =============================================================================
+-SET pg_textsearch.log_bmw_stats = true;
+--- Single-term query
+-SELECT count(*) FROM (
+-    SELECT 1 FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('hello', 'coverage_idx')
+-) sub;
+- count 
+--------
+-   105
+-(1 row)
+-
+--- Multi-term query
+-SELECT count(*) FROM (
+-    SELECT 1 FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('hello world', 'coverage_idx')
+-) sub;
+- count 
+--------
+-   105
+-(1 row)
+-
+-SET pg_textsearch.log_bmw_stats = false;
+--- =============================================================================
+--- Test 9: AM handler property callbacks (exercises handler.c tp_property)
+--- =============================================================================
+--- Test pg_indexam_has_property for our access method
+-SELECT pg_indexam_has_property(am.oid, 'can_order') AS can_order,
+-       pg_indexam_has_property(am.oid, 'can_unique') AS can_unique
+-FROM pg_am am WHERE am.amname = 'bm25';
+- can_order | can_unique 
+------------+------------
+- f         | f
+-(1 row)
+-
+--- Test index-level properties
+-SELECT pg_index_has_property('coverage_idx'::regclass, 'clusterable') AS clusterable,
+-       pg_index_has_property('coverage_idx'::regclass, 'index_scan') AS index_scan;
+- clusterable | index_scan 
+--------------+------------
+- f           | t
+-(1 row)
+-
+--- Test column-level property (distance_orderable triggers tp_property)
+-SELECT pg_index_column_has_property('coverage_idx'::regclass, 1,
+-    'distance_orderable') AS dist_orderable;
+- dist_orderable 
+-----------------
+- t
+-(1 row)
+-
+--- =============================================================================
+--- Test 10: AM validate error path (exercises opclass resolution)
+--- =============================================================================
+--- Try creating a bm25 index on integer column (should fail validation)
+-CREATE TABLE validate_test (id serial, num integer);
+-CREATE INDEX validate_test_idx ON validate_test USING bm25(num)
+-    WITH (text_config='english');
+-ERROR:  data type integer has no default operator class for access method "bm25"
+-HINT:  You must specify an operator class for the index or define a default operator class for the data type.
+-DROP TABLE validate_test;
+--- =============================================================================
+--- Test 11: File-writing dump - moved behind DEBUG_DUMP_INDEX compile flag
+--- =============================================================================
+--- =============================================================================
+--- Test 12: Segment BMW seek (exercises segment/scan.c seek path)
+--- Uses ORDER BY ... LIMIT to trigger top-k BMW with segment data
+--- =============================================================================
+--- We already have segment data from Test 5; add more for multi-block
+-INSERT INTO coverage_docs (content)
+-SELECT 'seek test document with term alpha ' || i
+-FROM generate_series(1, 200) AS i;
+-SELECT bm25_spill_index('coverage_idx');
+- bm25_spill_index 
+-------------------
+-               10
+-(1 row)
+-
+--- ORDER BY score LIMIT triggers BMW seek path on segments
+--- Wrap in outer query with id tiebreaker for deterministic ordering
+--- (adding secondary sort key to inner query would prevent index use)
+-SELECT id FROM (
+-    SELECT id FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('alpha', 'coverage_idx')
+-    LIMIT 5
+-) sub ORDER BY id;
+- id  
+------
+- 106
+- 107
+- 108
+- 109
+- 110
+-(5 rows)
+-
+--- Multi-term BMW seek with segment data
+-SELECT id FROM (
+-    SELECT id FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('seek alpha', 'coverage_idx')
+-    LIMIT 3
+-) sub ORDER BY id;
+- id  
+------
+- 106
+- 107
+- 108
+-(3 rows)
+-
+--- =============================================================================
+--- Test 13: tpquery_in with index name prefix (exercises query.c parsing)
+--- =============================================================================
+--- Cast string with index:query format to bm25query type
+-SELECT 'coverage_idx:hello world'::bm25query IS NOT NULL
+-    AS tpquery_in_with_index;
+- tpquery_in_with_index 
+------------------------
+- t
+-(1 row)
+-
+--- =============================================================================
+--- Test 14: BMW stats logging with segment ORDER BY LIMIT queries
+--- =============================================================================
+-SET pg_textsearch.log_bmw_stats = true;
+--- Single-term with ORDER BY LIMIT (BMW seek on segments)
+-SELECT count(*) FROM (
+-    SELECT id FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('alpha', 'coverage_idx')
+-    LIMIT 10
+-) sub;
+- count 
+--------
+-    10
+-(1 row)
+-
+--- Multi-term with ORDER BY LIMIT
+-SELECT count(*) FROM (
+-    SELECT id FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('seek alpha', 'coverage_idx')
+-    LIMIT 10
+-) sub;
+- count 
+--------
+-    10
+-(1 row)
+-
+-SET pg_textsearch.log_bmw_stats = false;
+--- =============================================================================
+--- Test 15: Plain text ORDER BY (exercises scan.c sk_subtype == TEXTOID)
+--- =============================================================================
+-SET enable_seqscan = off;
+--- The implicit text <@> text form in ORDER BY
+-SELECT id FROM (
+-    SELECT id FROM coverage_docs
+-    ORDER BY content <@> 'alpha'::text
+-    LIMIT 3
+-) sub ORDER BY id;
+- id  
+------
+- 106
+- 107
+- 108
+-(3 rows)
+-
+-SET enable_seqscan = on;
+--- =============================================================================
+--- Test 16: GROUP BY / HAVING with BM25 operator
+--- =============================================================================
+--- Use BM25 operator in HAVING clause
+-SELECT left(content, 20) AS prefix, count(*) AS cnt
+-FROM (
+-    SELECT content FROM coverage_docs
+-    ORDER BY content <@> to_bm25query('document', 'coverage_idx')
+-) sub
+-GROUP BY left(content, 20)
+-HAVING count(*) > 1
+-ORDER BY cnt DESC
+-LIMIT 3;
+-        prefix        | cnt 
+-----------------------+-----
+- seek test document w | 200
+-(1 row)
+-
+--- =============================================================================
+--- Test 17: Build-mode spill (exercises state.c tp_clear_memtable build path)
+--- =============================================================================
+--- Create table with enough data to trigger mid-build spill
+-CREATE TABLE build_spill_test (id serial PRIMARY KEY, content text);
+-INSERT INTO build_spill_test (content)
+-SELECT 'buildspill unique term' || i || ' extra words for document ' || i
+-FROM generate_series(1, 500) AS i;
+--- Set very low spill threshold so CREATE INDEX spills during build
+-SET pg_textsearch.memtable_pages_threshold = 1;
+-CREATE INDEX build_spill_idx ON build_spill_test USING bm25(content)
+-    WITH (text_config='english');
+-NOTICE:  BM25 index build started for relation build_spill_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 500 documents, avg_length=7.00
+--- Reset threshold
+-RESET pg_textsearch.memtable_pages_threshold;
+--- Verify index works after build-mode spill
+-SELECT count(*) FROM (
+-    SELECT 1 FROM build_spill_test
+-    ORDER BY content <@> to_bm25query('buildspill', 'build_spill_idx')
+-) sub;
+- count 
+--------
+-   500
+-(1 row)
+-
+-DROP TABLE build_spill_test;
+--- =============================================================================
+--- Cleanup
+--- =============================================================================
+-DROP TABLE coverage_docs CASCADE;
+-DROP EXTENSION pg_textsearch CASCADE;
+--- a/test/expected/mixed.out
++++ b/test/expected/mixed.out
+@@ -193,7 +193,7 @@
+     SELECT id, content, ROUND((content <@> to_bm25query('enhanced database', 'concurrent_idx1'))::numeric, 4) as score
+     FROM concurrent_test_docs
+     ORDER BY content <@> to_bm25query('enhanced database', 'concurrent_idx1')
+-    LIMIT 10
++    LIMIT 7
+ ) sub ORDER BY score, id;
+ NOTICE:  BM25 index scan: tid=(0,60), BM25_score=-3.5477
+ NOTICE:  BM25 index scan: tid=(0,61), BM25_score=-3.5477
+@@ -203,22 +203,16 @@
+ NOTICE:  BM25 index scan: tid=(0,59), BM25_score=-0.0671
+ NOTICE:  BM25 index scan: tid=(0,6), BM25_score=-0.0631
+ NOTICE:  BM25 index scan: tid=(0,7), BM25_score=-0.0631
+-NOTICE:  BM25 index scan: tid=(0,9), BM25_score=-0.0563
+-NOTICE:  BM25 index scan: tid=(0,10), BM25_score=-0.0563
+-NOTICE:  BM25 index scan: tid=(0,11), BM25_score=-0.0563
+- id |                            content                            |  score  
+-----+---------------------------------------------------------------+---------
+-  1 | updated database system with enhanced concurrent features     | -3.5477
+-  2 | updated database system with enhanced concurrent features     | -3.5477
+-  5 | database indexing strategies                                  | -0.0768
+-  8 | database concurrent processing improves performance           | -0.0671
+- 59 | new concurrent database research paper                        | -0.0671
+-  6 | database systems require concurrent access control            | -0.0631
+-  7 | concurrent database operations need careful synchronization   | -0.0631
+-  9 | test document number 1 contains database and concurrent terms | -0.0563
+- 10 | test document number 2 contains database and concurrent terms | -0.0563
+- 11 | test document number 3 contains database and concurrent terms | -0.0563
+-(10 rows)
++ id |                           content                           |  score  
++----+-------------------------------------------------------------+---------
++  1 | updated database system with enhanced concurrent features   | -3.5477
++  2 | updated database system with enhanced concurrent features   | -3.5477
++  5 | database indexing strategies                                | -0.0768
++  8 | database concurrent processing improves performance         | -0.0671
++ 59 | new concurrent database research paper                      | -0.0671
++  6 | database systems require concurrent access control          | -0.0631
++  7 | concurrent database operations need careful synchronization | -0.0631
++(7 rows)
+ 
+ -- Test 7: Delete operations
+ \echo 'Test 7: Delete operations'
+--- a/test/expected/vacuum_bitmap.out
++++ b/test/expected/vacuum_bitmap.out
+@@ -256,15 +256,14 @@
+ FROM vb_scores
+ ORDER BY content <@> to_bm25query('performance database',
+                                   'vb_scores_idx')
+-LIMIT 5;
++LIMIT 4;
+  id |        score        
+ ----+---------------------
+   9 | -1.5869650840759277
+   1 |  -1.396529197692871
+   2 | -0.8938179016113281
+  10 | -0.8938179016113281
+-  3 | -0.6931471824645996
+-(5 rows)
++(4 rows)
+ 
+ DROP TABLE vb_scores;
+ -- =============================================================
+--- a/test/expected/vacuum_bitmap.out.orig
++++ b/test/expected/vacuum_bitmap.out.orig
+@@ -1,437 +0,0 @@
+--- Test alive bitset tombstone tracking during VACUUM
+-CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+--- =============================================================
+--- Test 1: Basic VACUUM with bitmap marking
+--- =============================================================
+-CREATE TABLE vb_test (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_test (content)
+-SELECT 'document number ' || i || ' about databases'
+-FROM generate_series(1, 100) i;
+-CREATE INDEX vb_idx ON vb_test
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 100 documents, avg_length=4.00
+--- Verify initial query works
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_test
+-    ORDER BY content <@> to_bm25query('databases', 'vb_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-   100
+-(1 row)
+-
+--- Delete some rows
+-DELETE FROM vb_test WHERE id <= 20;
+--- VACUUM to apply bitmap marking
+-VACUUM vb_test;
+--- Query should return only live rows
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_test
+-    ORDER BY content <@> to_bm25query('databases', 'vb_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-    80
+-(1 row)
+-
+--- Verify no deleted rows appear
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_test
+-    ORDER BY content <@> to_bm25query('databases', 'vb_idx')
+-    LIMIT 1000
+-) q WHERE id <= 20;
+- count 
+--------
+-     0
+-(1 row)
+-
+-DROP TABLE vb_test;
+--- =============================================================
+--- Test 2: Full segment delete — segment should be dropped
+--- =============================================================
+-CREATE TABLE vb_full (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_full (content)
+-SELECT 'fulldelete document ' || i
+-FROM generate_series(1, 50) i;
+-CREATE INDEX vb_full_idx ON vb_full
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_full_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 50 documents, avg_length=3.00
+-DELETE FROM vb_full;
+-VACUUM vb_full;
+--- Should return 0 results
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_full
+-    ORDER BY content <@> to_bm25query('fulldelete', 'vb_full_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-     0
+-(1 row)
+-
+--- Index should still be usable after inserting new rows
+-INSERT INTO vb_full (content) VALUES ('fresh document about topics');
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_full
+-    ORDER BY content <@> to_bm25query('fresh', 'vb_full_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-     1
+-(1 row)
+-
+-DROP TABLE vb_full;
+--- =============================================================
+--- Test 3: CTID reuse correctness
+--- =============================================================
+-CREATE TABLE vb_reuse (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_reuse (content)
+-SELECT 'alpha keyword document ' || i
+-FROM generate_series(1, 50) i;
+-CREATE INDEX vb_reuse_idx ON vb_reuse
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_reuse_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 50 documents, avg_length=4.00
+--- Verify alpha matches
+-SELECT count(*) > 0 AS has_alpha FROM (
+-    SELECT id FROM vb_reuse
+-    ORDER BY content <@> to_bm25query('alpha', 'vb_reuse_idx')
+-    LIMIT 1000
+-) q;
+- has_alpha 
+------------
+- t
+-(1 row)
+-
+--- Delete all, VACUUM (frees CTIDs for reuse)
+-DELETE FROM vb_reuse;
+-VACUUM vb_reuse;
+--- Insert new rows (Postgres may reuse CTIDs)
+-INSERT INTO vb_reuse (content)
+-SELECT 'beta keyword document ' || i
+-FROM generate_series(1, 50) i;
+--- alpha should return nothing
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_reuse
+-    ORDER BY content <@> to_bm25query('alpha', 'vb_reuse_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-     0
+-(1 row)
+-
+--- beta should return results
+-SELECT count(*) > 0 AS has_beta FROM (
+-    SELECT id FROM vb_reuse
+-    ORDER BY content <@> to_bm25query('beta', 'vb_reuse_idx')
+-    LIMIT 1000
+-) q;
+- has_beta 
+-----------
+- t
+-(1 row)
+-
+-DROP TABLE vb_reuse;
+--- =============================================================
+--- Test 4: Multiple segments with mixed deletes
+--- =============================================================
+-CREATE TABLE vb_multi (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_multi (content)
+-SELECT 'first batch document ' || i || ' with search term'
+-FROM generate_series(1, 50) i;
+-CREATE INDEX vb_multi_idx ON vb_multi
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_multi_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 50 documents, avg_length=6.00
+--- Force first batch to segment
+-SELECT bm25_spill_index('vb_multi_idx');
+- bm25_spill_index 
+-------------------
+-                 
+-(1 row)
+-
+--- Insert second batch
+-INSERT INTO vb_multi (content)
+-SELECT 'second batch document ' || i || ' with search term'
+-FROM generate_series(1, 50) i;
+--- Force second batch to segment
+-SELECT bm25_spill_index('vb_multi_idx');
+- bm25_spill_index 
+-------------------
+-                4
+-(1 row)
+-
+--- Delete from first batch only
+-DELETE FROM vb_multi WHERE id <= 25;
+-VACUUM vb_multi;
+--- Should find docs from both batches (minus deleted)
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_multi
+-    ORDER BY content <@> to_bm25query('search', 'vb_multi_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-    75
+-(1 row)
+-
+-DROP TABLE vb_multi;
+--- =============================================================
+--- Test 5: Merge after VACUUM cleans up dead docs
+--- =============================================================
+-CREATE TABLE vb_merge (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_merge (content)
+-SELECT 'merge test document ' || i
+-FROM generate_series(1, 50) i;
+-CREATE INDEX vb_merge_idx ON vb_merge
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_merge_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 50 documents, avg_length=4.00
+--- Delete half
+-DELETE FROM vb_merge WHERE id <= 25;
+-VACUUM vb_merge;
+--- Force merge to clean up dead docs
+-SELECT bm25_force_merge('vb_merge_idx');
+- bm25_force_merge 
+-------------------
+- 
+-(1 row)
+-
+--- Query should still work correctly
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_merge
+-    ORDER BY content <@> to_bm25query('merge', 'vb_merge_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-    25
+-(1 row)
+-
+-DROP TABLE vb_merge;
+--- =============================================================
+--- Test 6: Score correctness after deletes (multi-term BMW)
+--- =============================================================
+-CREATE TABLE vb_scores (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_scores (content) VALUES
+-    ('database systems performance tuning'),
+-    ('performance optimization techniques'),
+-    ('database indexing strategies'),
+-    ('query optimization in databases'),
+-    ('systems programming fundamentals'),
+-    ('advanced database concepts'),
+-    ('delete me not relevant'),
+-    ('also delete me irrelevant'),
+-    ('performance database benchmark'),
+-    ('indexing performance metrics');
+-CREATE INDEX vb_scores_idx ON vb_scores
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_scores_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 10 documents, avg_length=3.00
+--- Delete some rows
+-DELETE FROM vb_scores WHERE content LIKE '%delete me%';
+-VACUUM vb_scores;
+--- Multi-term query via BMW index scan
+-SELECT id,
+-       content <@> to_bm25query('performance database',
+-                                'vb_scores_idx') AS score
+-FROM vb_scores
+-ORDER BY content <@> to_bm25query('performance database',
+-                                  'vb_scores_idx')
+-LIMIT 5;
+- id |        score        
+-----+---------------------
+-  9 | -1.5869650840759277
+-  1 | -1.3965292572975159
+-  2 | -0.8938179016113281
+- 10 | -0.8938179016113281
+-  3 | -0.6931471824645996
+-(5 rows)
+-
+-DROP TABLE vb_scores;
+--- =============================================================
+--- Test 7: Many deletes (>64 per segment, exercises realloc)
+--- =============================================================
+-CREATE TABLE vb_many (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_many (content)
+-SELECT 'manydelete document ' || i || ' searchable'
+-FROM generate_series(1, 200) i;
+-CREATE INDEX vb_many_idx ON vb_many
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_many_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 200 documents, avg_length=4.00
+--- Delete 150 of 200 rows (well past the initial 64-element array)
+-DELETE FROM vb_many WHERE id <= 150;
+-VACUUM vb_many;
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_many
+-    ORDER BY content <@> to_bm25query('searchable', 'vb_many_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-    50
+-(1 row)
+-
+-DROP TABLE vb_many;
+--- =============================================================
+--- Test 8: Multi-segment merge with dead docs
+--- =============================================================
+-CREATE TABLE vb_multimerge (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_multimerge (content)
+-SELECT 'batch1 doc ' || i || ' target'
+-FROM generate_series(1, 50) i;
+-CREATE INDEX vb_mm_idx ON vb_multimerge
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_mm_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 50 documents, avg_length=4.00
+-SELECT bm25_spill_index('vb_mm_idx');
+- bm25_spill_index 
+-------------------
+-                 
+-(1 row)
+-
+-INSERT INTO vb_multimerge (content)
+-SELECT 'batch2 doc ' || i || ' target'
+-FROM generate_series(1, 50) i;
+-SELECT bm25_spill_index('vb_mm_idx');
+- bm25_spill_index 
+-------------------
+-                4
+-(1 row)
+-
+-INSERT INTO vb_multimerge (content)
+-SELECT 'batch3 doc ' || i || ' target'
+-FROM generate_series(1, 50) i;
+-SELECT bm25_spill_index('vb_mm_idx');
+- bm25_spill_index 
+-------------------
+-                7
+-(1 row)
+-
+--- Delete from each batch
+-DELETE FROM vb_multimerge WHERE id <= 10;
+-DELETE FROM vb_multimerge WHERE id > 50 AND id <= 60;
+-DELETE FROM vb_multimerge WHERE id > 100 AND id <= 110;
+-VACUUM vb_multimerge;
+--- Merge all segments — exercises N-way merge with dead docs
+-SELECT bm25_force_merge('vb_mm_idx');
+- bm25_force_merge 
+-------------------
+- 
+-(1 row)
+-
+--- 150 total - 30 deleted = 120 live
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_multimerge
+-    ORDER BY content <@> to_bm25query('target', 'vb_mm_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-   120
+-(1 row)
+-
+-DROP TABLE vb_multimerge;
+--- =============================================================
+--- Test 9: All docs dead across segments then merge
+--- =============================================================
+-CREATE TABLE vb_alldead (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_alldead (content)
+-SELECT 'alldead doc ' || i FROM generate_series(1, 30) i;
+-CREATE INDEX vb_alldead_idx ON vb_alldead
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_alldead_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 30 documents, avg_length=3.00
+-SELECT bm25_spill_index('vb_alldead_idx');
+- bm25_spill_index 
+-------------------
+-                 
+-(1 row)
+-
+-INSERT INTO vb_alldead (content)
+-SELECT 'alldead second ' || i FROM generate_series(1, 30) i;
+-SELECT bm25_spill_index('vb_alldead_idx');
+- bm25_spill_index 
+-------------------
+-                4
+-(1 row)
+-
+-DELETE FROM vb_alldead;
+-VACUUM vb_alldead;
+--- Both segments should be dropped — merge is a no-op
+-SELECT bm25_force_merge('vb_alldead_idx');
+- bm25_force_merge 
+-------------------
+- 
+-(1 row)
+-
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_alldead
+-    ORDER BY content <@> to_bm25query('alldead', 'vb_alldead_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-     0
+-(1 row)
+-
+--- Insert fresh data to verify index still works
+-INSERT INTO vb_alldead (content) VALUES ('revival document here');
+-SELECT count(*) FROM (
+-    SELECT id FROM vb_alldead
+-    ORDER BY content <@> to_bm25query('revival', 'vb_alldead_idx')
+-    LIMIT 1000
+-) q;
+- count 
+--------
+-     1
+-(1 row)
+-
+-DROP TABLE vb_alldead;
+--- =============================================================
+--- Test 10: Dump shows alive bitset info
+--- =============================================================
+-CREATE TABLE vb_dump (id serial PRIMARY KEY, content text);
+-INSERT INTO vb_dump (content)
+-SELECT 'dump test ' || i FROM generate_series(1, 10) i;
+-CREATE INDEX vb_dump_idx ON vb_dump
+-    USING bm25 (content) WITH (text_config = 'english');
+-NOTICE:  BM25 index build started for relation vb_dump_idx
+-NOTICE:  Using text search configuration: english
+-NOTICE:  Using index options: k1=1.20, b=0.75
+-NOTICE:  BM25 index build completed: 10 documents, avg_length=3.00
+--- Verify dump output includes alive bitset info
+-SELECT bm25_dump_index('vb_dump_idx') LIKE '%Alive: 10 / 10 docs%'
+-    AS has_alive_info;
+- has_alive_info 
+-----------------
+- t
+-(1 row)
+-
+-DROP TABLE vb_dump;
+-DROP EXTENSION pg_textsearch;
+--- a/test/sql/bmw.sql
++++ b/test/sql/bmw.sql
+@@ -272,7 +272,15 @@
+ -- The memtable docs with higher tf should rank at top
+ SELECT id, content <@> 'searchterm'::bm25query as score
+ FROM bmw_hybrid
+-ORDER BY content <@> 'searchterm'::bm25query LIMIT 10;
++ORDER BY content <@> 'searchterm'::bm25query LIMIT 2;
++
++-- The other 1,000 rows tie, so any 8 of them complete the top 10
++SELECT count(*) AS rows, count(DISTINCT id) AS distinct_ids,
++       bool_or(id <= 1000) AS has_segment_rows
++FROM (
++    SELECT id FROM bmw_hybrid
++    ORDER BY content <@> 'searchterm'::bm25query LIMIT 10
++) top;
+ DROP TABLE bmw_hybrid;
+ 
+ -- ============================================================
+@@ -423,7 +431,7 @@
+ -- This validates block-max scoring finds them across multiple blocks
+ SELECT id, content <@> 'searchword'::bm25query as score
+ FROM bmw_blocks
+-ORDER BY content <@> 'searchword'::bm25query LIMIT 10;
++ORDER BY content <@> 'searchword'::bm25query LIMIT 3;
+ 
+ -- Validation: top 3 must be our high-tf docs
+ WITH top3 AS (
+@@ -814,7 +822,6 @@
+     WITH (text_config='english');
+ 
+ -- Test: With 200 identical-score docs, LIMIT 10 should return 10
+--- and they should be ordered by CTID (id 1-10)
+ SELECT 'threshold-boundary' as test,
+     CASE WHEN (SELECT COUNT(*) FROM (
+         SELECT id FROM bmw_threshold
+@@ -822,12 +829,12 @@
+     ) x) = 10
+     THEN 'PASS' ELSE 'FAIL' END as result;
+ 
+--- Verify CTID ordering for tied scores (should be ids 1-10)
++-- Tied scores are unordered: any 10 distinct rows are correct
+ SELECT 'threshold-tiebreak' as test,
+-    CASE WHEN (SELECT array_agg(id ORDER BY id) FROM (
++    CASE WHEN (SELECT count(DISTINCT id) FROM (
+         SELECT id FROM bmw_threshold
+         ORDER BY content <@> to_bm25query('threshold', 'bmw_threshold_idx') LIMIT 10
+-    ) x) = ARRAY[1,2,3,4,5,6,7,8,9,10]
++    ) x) = 10
+     THEN 'PASS' ELSE 'FAIL' END as result;
+ 
+ DROP TABLE bmw_threshold;
+--- a/test/sql/mixed.sql
++++ b/test/sql/mixed.sql
+@@ -141,7 +141,7 @@
+     SELECT id, content, ROUND((content <@> to_bm25query('enhanced database', 'concurrent_idx1'))::numeric, 4) as score
+     FROM concurrent_test_docs
+     ORDER BY content <@> to_bm25query('enhanced database', 'concurrent_idx1')
+-    LIMIT 10
++    LIMIT 7
+ ) sub ORDER BY score, id;
+ 
+ -- Test 7: Delete operations
+--- a/test/sql/vacuum_bitmap.sql
++++ b/test/sql/vacuum_bitmap.sql
+@@ -216,7 +216,7 @@
+ FROM vb_scores
+ ORDER BY content <@> to_bm25query('performance database',
+                                   'vb_scores_idx')
+-LIMIT 5;
++LIMIT 4;
+ 
+ DROP TABLE vb_scores;
+ 

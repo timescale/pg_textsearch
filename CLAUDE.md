@@ -10,7 +10,7 @@ ranking. (Internal name: Tapir) It implements a memtable-based architecture
 similar to LSM trees, with in-memory structures that spill to disk segments
 for scalability.
 
-**Current Version**: 1.7.0-dev
+**Current Version**: 1.8.0-dev
 
 **Postgres Version Support**: 17, 18, and 19 (required CI checks).
 
@@ -89,6 +89,7 @@ details):
   - Format: `"index_name:{lexeme1:freq1,lexeme2:freq2,...}"`
 - `bm25query` - Represents queries for BM25 scoring with optional index context
   - Format: `"query terms"` or `"index_name:{query terms}"` (via to_bm25query)
+- `bm25rowquery` - Names an index and weighted field clauses for row scoring
 
 ## Development Commands
 
@@ -144,7 +145,8 @@ make format-single FILE=path/to/file.c  # format specific file
 | `pg_textsearch.max_segment_size` | Conservative size budget for newly merged multi-source segments (1-4095MB) | 4095MB |
 | `pg_textsearch.background_compaction_schedule` | Default cron schedule captured by indexes entering managed background mode | `*/5 * * * *` |
 | `pg_textsearch.compress_segments` | Enable compression for new segment blocks | true |
-| `pg_textsearch.filtered_seed` | Seed the BM25 internal top-K from estimated filter selectivity. The existing planner hook attaches private query-value hints to direct `Limit -> IndexScan` pairs with constant query and LIMIT/OFFSET values. Each scan reads its own hint and applies the current GUCs; missing hints use the default and backoff. | true |
+| `pg_textsearch.enable_boolean_pushdown` | Plan BM25 index evaluation of `text @@ tsquery` (checked at plan time). Off: `@@` is a heap filter, under a ranked BM25 scan only when the filter implies a ranking term (else zero-score matches would be lost); other `@@` queries use non-BM25 plans | true |
+| `pg_textsearch.filtered_seed` | Seed the BM25 internal top-K from estimated filter selectivity. The existing planner hook attaches private query-value hints to `Limit -> IndexScan` pairs, directly or through a presorted `Incremental Sort` tiebreak (seeded at k + k/2 + 1 to cover a tie group), with constant query and LIMIT/OFFSET values. Each scan reads its own hint and applies the current GUCs; missing hints use the default and backoff. | true |
 | `pg_textsearch.filtered_seed_margin` | Seed = `ceil(margin * LIMIT / selectivity)`. Higher captures the true top-k in one scoring pass more often, at the cost of scoring deeper. Range [1, 1000] | 3.0 |
 | `pg_textsearch.memtable_cache_enabled` | Serve query reads from the in-memory memtable cache instead of the on-disk chain (chain remains source of truth; standbys always use the chain) | true |
 | `pg_textsearch.log_cache_state` | Log in-memory cache apply outcomes (OK / BUDGET_EXCEEDED / cold_build / RETRY / ABORT / fall back to chain) | false |
@@ -176,6 +178,8 @@ make format-single FILE=path/to/file.c  # format specific file
 
 - `text <@> bm25query` - primary operator, works in index scans and standalone
 - `text <@> text` - implicit form, planner rewrites to `text <@> bm25query`
+- `bm25_query(index, bm25_field(name, text [, weight]), ...)` - weighted
+  multi-field ranked query; see [Multi-Field Indexes](#multi-field-indexes)
 - Returns negative BM25 scores for Postgres ASC ordering
 - bm25query with index name required for WHERE clause queries
 
@@ -236,7 +240,30 @@ segment's `total_docs`, `total_tokens`, and per-term `doc_freq` are
 not updated. This means BM25 IDF calculations use slightly stale
 corpus statistics until the next segment merge/compaction, which
 corrects them. For small numbers of deletes this is negligible; mass
-deletion can affect ranking quality until the next merge.
+deletion can affect ranking quality until the next merge. Per-field
+statistics on a multi-field index are stale in exactly the same way.
+
+Lazy VACUUM also assigns no transaction ID, so PostgreSQL commits it
+asynchronously and does not flush the WAL its index cleanup wrote. A
+crash immediately afterwards can rewind the index to its pre-VACUUM
+shape. That is safe — dead entries are filtered at the heap and a
+later VACUUM repeats the work — but a test must not assume VACUUM's
+index maintenance is durable without a following synchronous commit.
+
+## Multi-Field Indexes
+
+`bm25_field()` names a field by its index column name (exact match).
+Storage numbers fields from 0 in index order.
+Put the table's row (its name or alias) to the left of `<@>`; the planner
+lowers it to the first key (`src/planner/row_score.c`). Multiple clauses
+require an ordered index scan. Use `ORDER BY score` to return its score,
+as in the [README example](README.md#multi-field-ranking).
+
+See [Multi-Field Indexes](ARCHITECTURE.md#multi-field-indexes) and
+`test/sql/multi_field_ranking.sql` for the difference between ranking
+a row and scoring supplied text. `bm25_get_current_score()` is for the
+planner only. The exact `bm25_test_*` scorers are revoked from `PUBLIC`;
+use them only as a correctness oracle in tests.
 
 ## Benchmarking
 

@@ -15,6 +15,8 @@
 #include <storage/lwlock.h>
 #include <utils/dsa.h>
 
+#include "index/fields.h"
+#include "memtable/page.h"
 #include "memtable/posting.h"
 
 typedef struct TpStringHashEntry TpStringHashEntry;
@@ -32,6 +34,9 @@ typedef struct TpStringHashEntry TpStringHashEntry;
  */
 typedef struct TpStringKey
 {
+	TpFieldId field_id;
+	uint16	  _padding;
+
 	union
 	{
 		const char *str;
@@ -62,7 +67,11 @@ tp_string_table_attach(dsa_area *area, dshash_table_handle handle);
 
 /* Core hash table operations */
 extern TpStringHashEntry *tp_string_table_lookup(
-		dsa_area *area, dshash_table *ht, const char *str, size_t len);
+		dsa_area	 *area,
+		dshash_table *ht,
+		TpFieldId	  field_id,
+		const char	 *str,
+		size_t		  len);
 extern void tp_string_table_clear(dsa_area *area, dshash_table *ht);
 
 /* Ensure the string hash table is initialized (call under EXCLUSIVE) */
@@ -80,12 +89,7 @@ extern void tp_ensure_string_table_initialized(TpLocalIndexState *local_state);
  * table).  Used by the cache apply protocol to bring the cache
  * up to date with the chain. */
 extern void tp_cache_apply_document(
-		TpLocalIndexState *local_state,
-		ItemPointer		   ctid,
-		char			 **terms,
-		int32			  *frequencies,
-		int				   term_count,
-		int32			   doc_length);
+		TpLocalIndexState *local_state, const TpMemtableDocument *document);
 
 /* LWLock tranche for string table locking (part of the fixed block) */
 #define TP_STRING_HASH_TRANCHE_ID TP_TRANCHE_STRING

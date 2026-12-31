@@ -279,7 +279,8 @@ BEGIN
                         single_summary;
     END IF;
     IF regexp_count(deep_summary, 'L[0-7] Segment [0-9]+:') <> 1
-       OR deep_summary !~ 'L1 Segment 1:' THEN
+       OR deep_summary !~ E'L1 Segment 1: [^\n]*, docs=256\n'
+       OR bm25_needs_compaction('force_tier_deep_idx'::regclass) THEN
         RAISE EXCEPTION 'deep cascade did not settle at one L1 segment: %',
                         deep_summary;
     END IF;

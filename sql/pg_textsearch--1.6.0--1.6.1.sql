@@ -1,4 +1,4 @@
--- Upgrade from 1.6.0 to 1.7.0-dev
+-- Upgrade from 1.6.0 to 1.6.1
 
 -- Verify the library is loaded. The version-equality check lives in
 -- the main install file (pg_textsearch--<default_version>.sql); upgrade
@@ -14,3 +14,7 @@ BEGIN
             'Add pg_textsearch to shared_preload_libraries and restart.';
     END IF;
 END $$;
+
+CREATE FUNCTION @extschema@.bm25_get_current_score(internal) RETURNS float8
+    AS 'MODULE_PATHNAME', 'bm25_get_current_score'
+    LANGUAGE C VOLATILE STRICT PARALLEL SAFE;

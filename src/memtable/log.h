@@ -77,6 +77,7 @@
 extern BlockNumber tp_memtable_append(
 		Relation	rel,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *vector_bytes,
 		uint32		vector_len);
@@ -124,13 +125,15 @@ extern BlockNumber tp_memtable_append(
  * or other fallible work, so error cleanup cannot discard the live segment.
  */
 extern void tp_spill_finalize(
-		TpLocalIndexState *state,
-		Relation		   rel,
-		BlockNumber		   new_segment_root,
-		uint64			   docs_delta,
-		uint64			   len_delta,
-		uint32			   segment_capacity,
-		bool			  *published);
+		TpLocalIndexState  *state,
+		Relation			rel,
+		BlockNumber			new_segment_root,
+		uint64				docs_delta,
+		uint64				len_delta,
+		uint16				field_count,
+		const TpFieldStats *field_stats,
+		uint32				segment_capacity,
+		bool			   *published);
 
 /*
  * WAL-stamp every page in the memtable chain rooted at `head` as
@@ -167,3 +170,11 @@ extern void tp_add_document_terms(
 		uint32			   vector_len,
 		int				   term_count,
 		int32			   doc_length);
+
+struct TpAnalyzedField;
+extern void tp_add_document_fields(
+		TpLocalIndexState			 *local_state,
+		Relation					  rel,
+		ItemPointer					  ctid,
+		const struct TpAnalyzedField *fields,
+		uint16						  field_count);

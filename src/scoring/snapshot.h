@@ -15,10 +15,12 @@ typedef struct TpScoringSnapshot
 	TpSegmentGraphSnapshot *graph;
 	int32					total_docs;
 	float4					avg_doc_len;
+	float4					field_avg_doc_lens[INDEX_MAX_KEYS];
 	bool					recovery;
 } TpScoringSnapshot;
 
-extern void tp_scoring_snapshot_init(void);
+extern void				 tp_scoring_snapshot_init(void);
+extern struct PlanState *tp_scoring_planstate(void);
 /*
  * Optionally return a new snapshot's totals source for the caller to close.
  * Standalone callers tokenize without source locks and request only totals.

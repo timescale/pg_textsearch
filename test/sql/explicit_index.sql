@@ -248,4 +248,76 @@ DEALLOCATE explicit_partition;
 RESET plan_cache_mode;
 DROP TABLE multi_index_part;
 
+-- A same-key sibling stands in for the named index only when it is scored
+-- alike.  On a cost tie the generic plan scans the newest index.
+CREATE TABLE sib(id int, title text);
+INSERT INTO sib VALUES
+    (1, 'running shoes'), (2, 'run fast'), (3, 'runs daily'),
+    (4, 'walking only');
+CREATE INDEX sib_en ON sib USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX sib_simple ON sib USING bm25 (title)
+    WITH (text_config = 'simple');
+SET enable_seqscan = off;
+SET plan_cache_mode = force_generic_plan;
+PREPARE sib_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM sib ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+-- Before the fix, this returned only row 2, scored by sib_simple.
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+\set VERBOSITY default
+DROP INDEX sib_en;
+CREATE INDEX sib_en ON sib USING bm25 (title) WITH (text_config = 'english');
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_simple'));
+-- Before the fix, this returned rows 1-3, scored by sib_en.
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_simple'));
+\set VERBOSITY default
+-- An identical sibling serves the named index.
+DROP INDEX sib_simple;
+CREATE INDEX sib_en2 ON sib USING bm25 (title) WITH (text_config = 'english');
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+-- Before the fix, this returned sib_k1's scores; before 1.7.0, sib_en's.
+DROP INDEX sib_en2;
+CREATE INDEX sib_k1 ON sib USING bm25 (title)
+    WITH (text_config = 'english', k1 = 2.0);
+EXPLAIN (COSTS OFF) EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+\set VERBOSITY sqlstate
+EXECUTE sib_q(to_bm25query('run', 'sib_en'));
+\set VERBOSITY default
+DEALLOCATE sib_q;
+-- Before the fix, this returned pr_part's scores; before 1.7.0, pr_full's.
+CREATE TABLE pr(id int, title text);
+INSERT INTO pr SELECT id, title FROM sib;
+CREATE INDEX pr_full ON pr USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX pr_part ON pr USING bm25 (title)
+    WITH (text_config = 'english') WHERE id < 3;
+PREPARE pr_q(bm25query) AS
+    SELECT id, round((title <@> $1)::numeric, 4) AS s
+    FROM pr WHERE id < 3 ORDER BY title <@> $1, id LIMIT 10;
+EXPLAIN (COSTS OFF) EXECUTE pr_q(to_bm25query('run', 'pr_full'));
+\set VERBOSITY sqlstate
+EXECUTE pr_q(to_bm25query('run', 'pr_full'));
+\set VERBOSITY default
+DEALLOCATE pr_q;
+RESET plan_cache_mode;
+
+-- An implicit ORDER BY keeps its index when SELECT names another.
+-- Before the fix, this scanned sw_s and returned only row 2.
+CREATE TABLE sw(id int, title text);
+INSERT INTO sw SELECT id, title FROM sib;
+CREATE INDEX sw_a ON sw USING bm25 (title) WITH (text_config = 'english');
+CREATE INDEX sw_s ON sw USING bm25 (title) WITH (text_config = 'simple');
+SET client_min_messages = error;
+EXPLAIN (COSTS OFF)
+SELECT id, round((title <@> to_bm25query('run', 'sw_s'))::numeric, 4) AS s
+FROM sw ORDER BY title <@> 'run', id LIMIT 10;
+SELECT id, round((title <@> to_bm25query('run', 'sw_s'))::numeric, 4) AS s
+FROM sw ORDER BY title <@> 'run', id LIMIT 10;
+RESET client_min_messages;
+RESET enable_seqscan;
+DROP TABLE sw, pr, sib;
+
 DROP EXTENSION pg_textsearch CASCADE;

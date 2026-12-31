@@ -15,6 +15,7 @@
 
 #include "index/state.h"
 #include "memtable/cache_source.h"
+#include "scoring/bm25.h"
 #include "scoring/snapshot.h"
 
 typedef struct TpScoringIndex
@@ -36,6 +37,7 @@ typedef struct TpScoringStatement
 static ExecutorRun_hook_type	previous_run;
 static ExecutorFinish_hook_type previous_finish;
 static MemoryContext			current_query_context;
+static QueryDesc			   *current_query;
 static TpScoringStatement	   *statements;
 static uint64					next_serial;
 
@@ -65,8 +67,10 @@ tp_scoring_executor_run(
 )
 {
 	MemoryContext previous_context = current_query_context;
+	QueryDesc	 *previous_query   = current_query;
 
 	current_query_context = query->estate->es_query_cxt;
+	current_query		  = query;
 	PG_TRY();
 	{
 		if (previous_run)
@@ -93,6 +97,7 @@ tp_scoring_executor_run(
 	PG_FINALLY();
 	{
 		current_query_context = previous_context;
+		current_query		  = previous_query;
 	}
 	PG_END_TRY();
 }
@@ -101,8 +106,10 @@ static void
 tp_scoring_executor_finish(QueryDesc *query)
 {
 	MemoryContext previous_context = current_query_context;
+	QueryDesc	 *previous_query   = current_query;
 
 	current_query_context = query->estate->es_query_cxt;
+	current_query		  = query;
 	PG_TRY();
 	{
 		if (previous_finish)
@@ -113,8 +120,15 @@ tp_scoring_executor_finish(QueryDesc *query)
 	PG_FINALLY();
 	{
 		current_query_context = previous_context;
+		current_query		  = previous_query;
 	}
 	PG_END_TRY();
+}
+
+struct PlanState *
+tp_scoring_planstate(void)
+{
+	return current_query != NULL ? current_query->planstate : NULL;
 }
 
 void
@@ -143,7 +157,6 @@ tp_scoring_snapshot_get(
 	TpLocalIndexState  *state;
 	const char		   *no_terms = NULL;
 	int64				total_docs;
-	int64				total_len;
 
 	if (initial_source != NULL)
 		*initial_source = NULL;
@@ -188,19 +201,22 @@ tp_scoring_snapshot_get(
 			initial_source != NULL ? query_terms : &no_terms,
 			initial_source != NULL ? query_term_count : 0);
 	total_docs = entry->snapshot.graph->metapage.total_docs;
-	total_len  = entry->snapshot.graph->metapage.total_len;
 	if (source != NULL)
 	{
 		total_docs += source->total_docs;
-		total_len += source->total_len;
-		if (initial_source == NULL)
-			tp_source_close(source);
 	}
+	for (TpFieldId field = 0;
+		 field < entry->snapshot.graph->metapage.field_count;
+		 field++)
+		tp_collect_field_stats(
+				&entry->snapshot.graph->metapage,
+				source,
+				field,
+				&entry->snapshot.field_avg_doc_lens[field]);
+	if (source != NULL && initial_source == NULL)
+		tp_source_close(source);
 	entry->snapshot.total_docs	= Min(total_docs, PG_INT32_MAX);
-	entry->snapshot.avg_doc_len = total_docs > 0
-										? (float4)((double)total_len /
-												   entry->snapshot.total_docs)
-										: 0;
+	entry->snapshot.avg_doc_len = entry->snapshot.field_avg_doc_lens[0];
 	entry->next					= statement->indexes;
 	statement->indexes			= entry;
 	if (initial_source != NULL)

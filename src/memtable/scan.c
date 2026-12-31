@@ -13,6 +13,7 @@
 #include <utils/memutils.h>
 
 #include "access/boolean.h"
+#include "index/fields.h"
 #include "index/limit.h"
 #include "index/metapage.h"
 #include "index/state.h"
@@ -49,18 +50,6 @@ tp_memtable_search(
 	if (!so)
 		return false;
 
-	if (scan->numberOfKeys > 0)
-	{
-		if (so->boolean_query == NULL || so->boolean_query->size == 0)
-			return false;
-
-		MemoryContextReset(so->boolean_context);
-		oldcontext = MemoryContextSwitchTo(so->boolean_context);
-		filter	   = tp_boolean_filter_create(
-				so->boolean_query, &so->boolean_recheck);
-		MemoryContextSwitchTo(oldcontext);
-	}
-
 	/* Use limit from scan state, fallback to GUC parameter */
 	if (so->limit > 0)
 		max_results = so->limit;
@@ -95,6 +84,20 @@ tp_memtable_search(
 		query_frequencies[i] = (int32)v.frequency;
 	}
 
+	Assert(so->zero_tail == NULL);
+	if (scan->numberOfKeys > 0)
+	{
+		MemoryContextReset(so->boolean_context);
+		oldcontext = MemoryContextSwitchTo(so->boolean_context);
+		filter	   = tp_ranked_boolean_filter_create(
+				so->boolean_query,
+				(const char *const *)query_terms,
+				entry_count,
+				tp_index_field_count(scan->indexRelation),
+				&so->boolean_recheck);
+		MemoryContextSwitchTo(oldcontext);
+	}
+
 	/* Allocate result arrays in scan context */
 	oldcontext		 = MemoryContextSwitchTo(so->scan_context);
 	so->result_ctids = palloc(max_results * sizeof(ItemPointerData));
@@ -117,9 +120,12 @@ tp_memtable_search(
 			max_results,
 			so->result_ctids,
 			&so->result_scores,
-			filter);
+			filter,
+			&so->zero_tail);
 
-	MemoryContextReset(so->boolean_context);
+	/* The zero-score tail still needs the filter in boolean_context. */
+	if (so->zero_tail == NULL)
+		MemoryContextReset(so->boolean_context);
 
 	so->result_count	 = result_count;
 	so->current_pos		 = 0;
@@ -132,5 +138,5 @@ tp_memtable_search(
 	pfree(query_terms);
 	pfree(query_frequencies);
 
-	return result_count > 0;
+	return result_count > 0 || so->zero_tail != NULL;
 }

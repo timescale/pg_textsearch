@@ -16,6 +16,7 @@
 #include <storage/lmgr.h>
 #include <storage/lock.h>
 #include <storage/lwlock.h>
+#include <storage/proc.h>
 #include <utils/hsearch.h>
 #include <utils/timestamp.h>
 
@@ -26,6 +27,7 @@
 #include "index/state.h"
 #include "segment/alive_bitset.h"
 #include "segment/compaction.h"
+#include "segment/fieldnorm.h"
 #include "segment/format.h"
 #include "segment/graph_snapshot.h"
 #include "segment/io.h"
@@ -41,6 +43,7 @@ typedef struct TpSegmentEstimate
 	uint64 bytes;
 	uint64 docs;
 	uint64 terms;
+	uint16 field_count;
 	uint64 string_bytes;
 	uint64 postings;
 	uint64 skip_entries;
@@ -92,6 +95,9 @@ typedef struct TpCompactionOutput
 	uint64					 removed_docs;
 	uint64					 removed_tokens;
 	uint64					 added_tokens;
+	TpFieldStats			 selected_fields[INDEX_MAX_KEYS];
+	TpFieldStats			 output_fields[INDEX_MAX_KEYS];
+	TpFieldStats			 removed_fields[INDEX_MAX_KEYS];
 	TpDetachedTombstoneBatch tombstones;
 	bool					 publication_started;
 } TpCompactionOutput;
@@ -309,6 +315,13 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 	uint64 total_pages;
 
 	*representable = true;
+	if (estimate->field_count == 0 || estimate->field_count > INDEX_MAX_KEYS ||
+		!tp_document_count_fits(estimate->docs))
+	{
+		*representable	= false;
+		estimate->bytes = PG_UINT64_MAX;
+		return true;
+	}
 
 	if (!tp_u64_add(bytes, sizeof(uint32), &bytes) ||
 		!tp_u64_multiply(estimate->terms, sizeof(uint32), &contribution) ||
@@ -323,7 +336,17 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 		!tp_u64_multiply(
 				estimate->skip_entries, sizeof(TpSkipEntry), &contribution) ||
 		!tp_u64_add(bytes, contribution, &bytes) ||
-		!tp_u64_multiply(estimate->docs, sizeof(uint8), &contribution) ||
+		!tp_u64_multiply(
+				estimate->field_count,
+				sizeof(TpSegmentFieldStats) + sizeof(uint32),
+				&contribution) ||
+		!tp_u64_add(bytes, contribution, &bytes))
+		return false;
+
+	if (!tp_fieldnorm_matrix_bytes(
+				estimate->field_count,
+				(uint32)estimate->docs,
+				&contribution) ||
 		!tp_u64_add(bytes, contribution, &bytes) ||
 		!tp_u64_multiply(estimate->docs, sizeof(BlockNumber), &contribution) ||
 		!tp_u64_add(bytes, contribution, &bytes) ||
@@ -332,12 +355,8 @@ tp_estimate_physical_bytes(TpSegmentEstimate *estimate, bool *representable)
 		!tp_u64_add(bytes, contribution, &bytes))
 		return false;
 
-	if (!tp_document_count_fits(estimate->docs))
-		*representable = false;
-	else if (!tp_u64_add(
-					 bytes,
-					 tp_alive_bitset_size((uint32)estimate->docs),
-					 &bytes))
+	if (!tp_u64_add(
+				bytes, tp_alive_bitset_size((uint32)estimate->docs), &bytes))
 		return false;
 
 	if (!tp_u64_round_up_divide(bytes, SEGMENT_DATA_PER_PAGE, &data_pages))
@@ -381,6 +400,7 @@ tp_collect_source_estimate(
 
 	source->estimate.docs		  = header->num_docs;
 	source->estimate.terms		  = header->num_terms;
+	source->estimate.field_count  = header->field_count;
 	source->estimate.string_bytes = header->entries_offset -
 									header->strings_offset;
 	source->estimate.pages = header->num_pages;
@@ -514,6 +534,9 @@ tp_estimate_add(
 	bool representable;
 
 	memset(result, 0, sizeof(*result));
+	if (left->field_count != right->field_count)
+		return false;
+	result->field_count = left->field_count;
 	if (!tp_u64_add(left->docs, right->docs, &result->docs) ||
 		!tp_u64_add(left->terms, right->terms, &result->terms) ||
 		!tp_u64_add(
@@ -843,6 +866,37 @@ tp_initialize_compaction_output(
 	output->owned_output_capacity = plan->num_batches;
 	output->tombstones.head		  = InvalidBlockNumber;
 	output->tombstones.tail		  = InvalidBlockNumber;
+}
+
+/*
+ * Add one segment's per-field statistics into accum[].  Legacy segments
+ * read back as one dense field-zero statistic.
+ */
+static void
+tp_accumulate_segment_field_stats(TpSegmentReader *reader, TpFieldStats *accum)
+{
+	for (uint16 field_id = 0; field_id < reader->header->field_count;
+		 field_id++)
+	{
+		TpSegmentFieldStats stats;
+
+		tp_segment_read_field_stats(reader, field_id, &stats);
+
+		if (!tp_field_stats_add(
+					&accum[field_id],
+					stats.populated_docs,
+					stats.total_tokens))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("source segment statistics overflow")));
+	}
+}
+
+/* Clamped a - b, matching the scalar totals' underflow policy. */
+static inline uint64
+tp_sub_clamped(uint64 a, uint64 b)
+{
+	return a >= b ? a - b : 0;
 }
 
 static void
@@ -1363,13 +1417,45 @@ tp_validate_compaction_output(
  */
 static void
 tp_sum_source_statistics(
-		const TpCompactionPlan *plan, uint64 *docs_out, uint64 *tokens_out)
+		Relation				index,
+		const TpCompactionPlan *plan,
+		const TpIndexMetaPage	snapshot,
+		TpCompactionOutput	   *output,
+		uint64				   *docs_out,
+		uint64				   *tokens_out)
 {
 	uint64 docs	  = 0;
 	uint64 tokens = 0;
 
 	for (uint32 i = 0; i < plan->num_sources; i++)
 	{
+		TpSegmentReader *reader =
+				tp_segment_open(index, plan->sources[i].root);
+		if (reader == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("could not open segment at block %u",
+							plan->sources[i].root)));
+		PG_TRY();
+		{
+			if (reader->header->field_count != snapshot->field_count)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("pg_textsearch: cannot compact segments whose "
+								"field_count disagrees with the index"),
+						 errdetail(
+								 "segment at block %u has field_count %u, "
+								 "index metapage has field_count %u",
+								 plan->sources[i].root,
+								 reader->header->field_count,
+								 snapshot->field_count)));
+			tp_accumulate_segment_field_stats(reader, output->selected_fields);
+		}
+		PG_FINALLY();
+		{
+			tp_segment_close(reader);
+		}
+		PG_END_TRY();
 		if (!tp_u64_add(docs, plan->sources[i].estimate.docs, &docs) ||
 			!tp_u64_add(tokens, plan->sources[i].total_tokens, &tokens))
 			ereport(ERROR,
@@ -1424,6 +1510,16 @@ tp_record_merged_batch(
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("compaction output statistics overflow")));
+	for (uint16 field_id = 0; field_id < result->field_count; field_id++)
+	{
+		if (!tp_field_stats_add(
+					&output->output_fields[field_id],
+					result->field_stats[field_id].populated_docs,
+					result->field_stats[field_id].total_tokens))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("compaction output statistics overflow")));
+	}
 }
 
 /*
@@ -1433,11 +1529,12 @@ tp_record_merged_batch(
  */
 static void
 tp_merge_planned_batches(
-		Relation			index,
-		TpCompactionPlan   *plan,
-		TpCompactionOutput *output,
-		uint64			   *output_docs,
-		uint64			   *output_tokens)
+		Relation			  index,
+		TpCompactionPlan	 *plan,
+		const TpIndexMetaPage snapshot,
+		TpCompactionOutput	 *output,
+		uint64				 *output_docs,
+		uint64				 *output_tokens)
 {
 	for (uint32 reverse = plan->num_batches; reverse > 0; reverse--)
 	{
@@ -1456,6 +1553,7 @@ tp_merge_planned_batches(
 					batch->source_count,
 					output_level,
 					output->output_heads[output_level],
+					snapshot->field_count,
 					&result))
 			tp_record_merged_batch(
 					index,
@@ -1552,9 +1650,15 @@ tp_build_compaction_output(
 	tp_debug_compaction_build_active = true;
 	PG_TRY();
 	{
-		tp_sum_source_statistics(plan, &selected_docs, &selected_tokens);
+		tp_sum_source_statistics(
+				index,
+				plan,
+				snapshot,
+				output,
+				&selected_docs,
+				&selected_tokens);
 		tp_merge_planned_batches(
-				index, plan, output, &output_docs, &output_tokens);
+				index, plan, snapshot, output, &output_docs, &output_tokens);
 
 		if (output_docs > selected_docs || output_tokens > selected_tokens)
 			ereport(ERROR,
@@ -1564,6 +1668,15 @@ tp_build_compaction_output(
 
 		output->removed_docs   = selected_docs - output_docs;
 		output->removed_tokens = selected_tokens - output_tokens;
+		for (uint16 field_id = 0; field_id < snapshot->field_count; field_id++)
+		{
+			output->removed_fields[field_id].populated_docs = tp_sub_clamped(
+					output->selected_fields[field_id].populated_docs,
+					output->output_fields[field_id].populated_docs);
+			output->removed_fields[field_id].total_tokens = tp_sub_clamped(
+					output->selected_fields[field_id].total_tokens,
+					output->output_fields[field_id].total_tokens);
+		}
 		if (snapshot->total_docs < output->removed_docs ||
 			snapshot->total_len < output->removed_tokens)
 			ereport(ERROR,
@@ -1696,6 +1809,24 @@ tp_apply_publication_to_metapage(
 	{
 		meta->total_docs = current_docs - output->removed_docs;
 		meta->total_len	 = current_tokens - output->removed_tokens;
+	}
+	if ((meta->capabilities & TP_METAPAGE_LEGACY_DENSE_STATS) != 0 ||
+		stats_policy == TP_STATS_REBASE_CLAMP_LEGACY_VACUUM)
+	{
+		meta->field_stats[0].populated_docs = meta->total_docs;
+		meta->field_stats[0].total_tokens	= meta->total_len;
+	}
+	else
+	{
+		for (uint16 field_id = 0; field_id < meta->field_count; field_id++)
+		{
+			meta->field_stats[field_id].populated_docs = tp_sub_clamped(
+					meta->field_stats[field_id].populated_docs,
+					output->removed_fields[field_id].populated_docs);
+			meta->field_stats[field_id].total_tokens = tp_sub_clamped(
+					meta->field_stats[field_id].total_tokens,
+					output->removed_fields[field_id].total_tokens);
+		}
 	}
 }
 
@@ -1939,6 +2070,23 @@ tp_publish_compaction_output(
 	return published;
 }
 
+/*
+ * Displaced pages are reclaimed once their stamp precedes the reclaim
+ * horizon, so the stamp must not precede the xmin of any reader that
+ * captured the graph being replaced.  An ordinary compactor's own XID
+ * qualifies: a snapshot taken after it is assigned sees it as running.
+ * Lazy VACUUM's does not, because snapshots and horizons ignore the XIDs
+ * of PROC_IN_VACUUM backends (issue #640), and parallel mode cannot assign
+ * one.  Those publications attach a provisional stamp and sample the next
+ * XID once the publication record is inserted; any reader that captured
+ * the old graph took its snapshot before then.
+ */
+static bool
+tp_stamp_after_publication(void)
+{
+	return IsInParallelMode() || (MyProc->statusFlags & PROC_IN_VACUUM) != 0;
+}
+
 static void
 tp_complete_compaction_publication(
 		TpLocalIndexState	 *index_state,
@@ -1946,14 +2094,14 @@ tp_complete_compaction_publication(
 		const TpIndexMetaPage snapshot,
 		TpCompactionPlan	 *plan,
 		TpCompactionOutput	 *output,
-		FullTransactionId	  reclaim_fxid,
-		bool				  stamp_with_next_fxid,
 		TpStatsRebasePolicy	  stats_policy)
 {
 	FullTransactionId		merged_fxid;
 	TpCompactionPublication publication;
 	volatile bool			publication_locked = false;
+	bool					stamp_with_next_fxid;
 
+	stamp_with_next_fxid		= tp_stamp_after_publication();
 	output->publication_started = false;
 	PG_TRY();
 	{
@@ -1969,18 +2117,13 @@ tp_complete_compaction_publication(
 							RelationGetRelationName(index))));
 
 		/*
-		 * Ordinary compaction assigns and restamps here; a serial prepared
-		 * replacement arrives with a VACUUM-assigned XID.  Parallel VACUUM
-		 * cannot assign one, so it publishes with an invalid provisional
-		 * stamp and activates after the graph publication WAL record is
-		 * inserted.
+		 * Ordinary compaction assigns and restamps here.  VACUUM publishes
+		 * with an invalid provisional stamp and activates it after the
+		 * graph publication WAL record is inserted.
 		 */
 		if (stamp_with_next_fxid)
-		{
-			Assert(!FullTransactionIdIsValid(reclaim_fxid));
 			Assert(output->tombstones.owned_count > 0);
-		}
-		else if (!FullTransactionIdIsValid(reclaim_fxid))
+		else
 		{
 			merged_fxid = GetCurrentFullTransactionId();
 			tp_tombstone_restamp_batch(index, output->tombstones, merged_fxid);
@@ -2190,21 +2333,17 @@ tp_prepare_single_replacement_root(
 
 void
 tp_publish_prepared_segment_replacement(
-		TpLocalIndexState			   *index_state,
-		Relation						index,
-		uint32							level,
-		BlockNumber						source_root,
-		BlockNumber						replacement_root,
-		uint64							removed_docs,
-		uint64							removed_tokens,
-		uint64							added_tokens,
-		TpSegmentReplacementReclaimMode reclaim_mode)
+		TpLocalIndexState *index_state,
+		Relation		   index,
+		uint32			   level,
+		BlockNumber		   source_root,
+		BlockNumber		   replacement_root,
+		uint64			   removed_docs,
+		uint64			   removed_tokens,
+		uint64			   added_tokens)
 {
 	TpCompactionPlan   plan;
 	TpCompactionOutput output;
-	bool			   stamp_with_next_fxid = reclaim_mode ==
-								TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID;
-	FullTransactionId reclaim_fxid			= InvalidFullTransactionId;
 	TpIndexMetaPage volatile snapshot		= NULL;
 	BlockNumber *volatile source_pages		= NULL;
 	volatile bool		 completion_started = false;
@@ -2228,12 +2367,6 @@ tp_publish_prepared_segment_replacement(
 			output.owned_output_capacity = 1;
 			unclaimed_root				 = InvalidBlockNumber;
 		}
-
-		if (reclaim_mode != TP_SEGMENT_REPLACEMENT_RECLAIM_CURRENT_XID &&
-			reclaim_mode != TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("invalid prepared replacement reclaim mode")));
 
 		snapshot = tp_prepare_single_replacement_plan(
 				index_state, index, level, source_root, &plan);
@@ -2262,13 +2395,11 @@ tp_publish_prepared_segment_replacement(
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("prepared replacement source %u has no pages",
 							source_root)));
-		if (!stamp_with_next_fxid)
-			reclaim_fxid = GetCurrentFullTransactionId();
 		tp_tombstone_build_detached(
 				index,
 				(BlockNumber *)source_pages,
 				source_page_count,
-				reclaim_fxid,
+				InvalidFullTransactionId,
 				&output.tombstones);
 		pfree((BlockNumber *)source_pages);
 		source_pages = NULL;
@@ -2280,8 +2411,6 @@ tp_publish_prepared_segment_replacement(
 				(TpIndexMetaPage)snapshot,
 				&plan,
 				&output,
-				reclaim_fxid,
-				stamp_with_next_fxid,
 				TP_STATS_REBASE_CLAMP_LEGACY_VACUUM);
 	}
 	PG_CATCH();
@@ -2971,8 +3100,6 @@ tp_compact_once(
 			snapshot,
 			&plan,
 			&output,
-			InvalidFullTransactionId,
-			false,
 			TP_STATS_REBASE_STRICT);
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);
@@ -3053,8 +3180,6 @@ tp_force_compact(TpLocalIndexState *index_state, Relation index)
 			snapshot,
 			&plan,
 			&output,
-			InvalidFullTransactionId,
-			false,
 			TP_STATS_REBASE_STRICT);
 	pfree(snapshot);
 	tp_free_compaction_plan(&plan);

@@ -199,7 +199,10 @@ SET pg_textsearch.bulk_load_threshold = 0;
 SET pg_textsearch.max_segment_size = '1MB';
 SET pg_textsearch.segments_per_level = 2;
 
-CREATE TABLE merge_starve (id bigint PRIMARY KEY, content text);
+-- Every batch must yield exactly one spill. Autovacuum can spill part of
+-- a batch during insertion, leaving a mergeable pair at the head of L0.
+CREATE TABLE merge_starve (id bigint PRIMARY KEY, content text)
+  WITH (autovacuum_enabled = false);
 CREATE INDEX merge_starve_idx ON merge_starve USING bm25(content)
   WITH (text_config='simple', compaction='manual');
 
@@ -232,9 +235,8 @@ BEGIN
 END
 $$;
 
--- Widening the budget makes L1's run legally mergeable (4 x 0.8MB fits)
--- while L0's 2.1MB segments still cannot pair.  Lowering the threshold
--- triggers both levels at once.
+-- Widening the budget admits all four L1 sources but still cannot admit
+-- a pair of L0 sources. Lowering the threshold makes both levels eligible.
 SET pg_textsearch.max_segment_size = '4MB';
 SET pg_textsearch.segments_per_level = 4;
 INSERT INTO merge_starve
@@ -243,16 +245,19 @@ FROM generate_series(1, 2000) gs;
 SELECT bm25_spill_index('merge_starve_idx') > 0 AS starve_spilled;
 
 DO $$
-DECLARE
-    summary text := bm25_summarize_index('merge_starve_idx');
 BEGIN
+    IF bm25_level_counts('merge_starve_idx') <>
+       ARRAY[5, 4, 0, 0, 0, 0, 0, 0] THEN
+        RAISE EXCEPTION 'unexpected starvation test setup: %',
+                        bm25_summarize_index('merge_starve_idx');
+    END IF;
     IF NOT bm25_compact_step('merge_starve_idx') THEN
         RAISE EXCEPTION 'higher-level compaction did not run';
     END IF;
-    summary := bm25_summarize_index('merge_starve_idx');
-    IF regexp_count(summary, 'L1 Segment [0-9]+:') <> 1 THEN
+    IF bm25_level_counts('merge_starve_idx') <>
+       ARRAY[5, 1, 0, 0, 0, 0, 0, 0] THEN
         RAISE EXCEPTION 'uncombinable L0 starved a compactable L1: %',
-                        summary;
+                        bm25_summarize_index('merge_starve_idx');
     END IF;
 END
 $$;

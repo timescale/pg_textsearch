@@ -19,6 +19,8 @@
 #include "storage/itemptr.h"
 #include "utils/timestamp.h"
 
+typedef struct TpSegmentReader TpSegmentReader;
+
 /*
  * BufFile segment size (1 GB).  BufFile stores data across
  * multiple 1 GB physical files.  Composite offsets encode both
@@ -66,6 +68,14 @@ typedef struct TpSegmentPosting
 #pragma pack(pop)
 #endif
 
+/* Chunked analysis sums positions in int32. Segment postings and their
+ * block maxima hold at most 65,535, so larger counts saturate. */
+static inline uint16
+tp_posting_frequency(int32 frequency)
+{
+	return (uint16)Min(frequency, PG_UINT16_MAX);
+}
+
 /* Version-aware struct size helpers */
 static inline size_t
 tp_dict_entry_size(uint32 version)
@@ -96,13 +106,20 @@ extern uint32 tp_segment_roots_get_doc_freq(
 		Relation		   index,
 		const BlockNumber *roots,
 		uint32			   root_count,
+		TpFieldId		   field_id,
 		const char		  *term);
+/* Per-field statistics; a pre-V6 segment reports its whole-segment totals. */
+extern void tp_segment_read_field_stats(
+		TpSegmentReader		*reader,
+		TpFieldId			 field_id,
+		TpSegmentFieldStats *stats);
 
 /* Batch lookup doc_freq for multiple terms - opens each root once. */
 extern void tp_batch_get_segment_roots_doc_freq(
 		Relation		   index,
 		const BlockNumber *roots,
 		uint32			   root_count,
+		TpFieldId		   field_id,
 		char			 **terms,
 		int				   term_count,
 		uint32			  *doc_freqs);
@@ -123,3 +140,7 @@ extern void tp_batch_get_segment_roots_doc_freq(
  * ERROR-capable work between the final page modification and this call.
  */
 extern void tp_segment_log_dirty_buffer(Relation index, Buffer buffer);
+
+/* Run fn(arg) in a subtransaction; "OK" iff it raises sqlerrcode. */
+extern char *
+tp_test_expect_sqlstate(void (*fn)(void *), void *arg, int sqlerrcode);

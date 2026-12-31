@@ -565,4 +565,444 @@ RESET enable_seqscan;
 \pset format aligned
 DROP TABLE boolean_many_term_docs;
 
+-- Multicolumn Boolean scans.  A multi-field memtable record stores a
+-- fields header plus one vector per key, so a reader that assumes the
+-- legacy single-vector payload misreads a memtable-resident document.
+-- A scan must also resolve each @@ key against its own key ordinal
+-- rather than answering every key from ordinal zero.  Both properties
+-- must hold identically before and after a spill.
+CREATE TABLE boolean_multi_docs (
+    id integer PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL
+);
+
+SET default_text_search_config = 'pg_catalog.english';
+
+INSERT INTO boolean_multi_docs
+SELECT g, 'alpha title ' || g, 'beta body ' || g
+FROM generate_series(1, 20) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_multi_idx ON boolean_multi_docs USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'english')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+-- CREATE INDEX published a segment; this row stays memtable-resident.
+INSERT INTO boolean_multi_docs
+VALUES (21, 'alpha memtable title', 'gamma memtable body');
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE title @@ ''alpha''::tsquery'
+) = 'Index Scan' AS multi_memtable_uses_index;
+SELECT count(*) = 21 AS multi_memtable_key0_matches
+FROM boolean_multi_docs WHERE title @@ 'alpha'::tsquery;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS multi_memtable_key1_uses_index;
+SELECT count(*) = 1 AS multi_memtable_key1_memtable_only
+FROM boolean_multi_docs WHERE body @@ 'gamma'::tsquery;
+SELECT count(*) = 20 AS multi_memtable_key1_segment_only
+FROM boolean_multi_docs WHERE body @@ 'beta'::tsquery;
+
+SELECT bm25_spill_index('boolean_multi_idx') > 0 AS multi_spill_ran;
+
+SELECT count(*) = 21 AS multi_spilled_key0_matches
+FROM boolean_multi_docs WHERE title @@ 'alpha'::tsquery;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_docs'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS multi_spilled_key1_uses_index;
+SELECT count(*) = 1 AS multi_spilled_key1_memtable_only
+FROM boolean_multi_docs WHERE body @@ 'gamma'::tsquery;
+SELECT count(*) = 20 AS multi_spilled_key1_segment_only
+FROM boolean_multi_docs WHERE body @@ 'beta'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+DROP TABLE boolean_multi_docs;
+
+-- A key's own analyzer, not the index-level default, decides whether a
+-- Boolean scan can answer that key.  A mismatch must fall back to a
+-- sequential scan rather than be planned and then rejected.
+CREATE TABLE boolean_multi_cfg (
+    id integer PRIMARY KEY,
+    title text NOT NULL,
+    body text NOT NULL
+);
+
+INSERT INTO boolean_multi_cfg VALUES (1, 'alpha title', 'gamma body');
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_multi_cfg_idx ON boolean_multi_cfg USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'simple')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+SET enable_seqscan = off;
+\pset format unaligned
+SET default_text_search_config = 'pg_catalog.english';
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE title @@ ''alpha''::tsquery'
+) = 'Index Scan' AS cfg_key0_english_uses_index;
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Seq Scan' AS cfg_key1_english_falls_back;
+
+SET default_text_search_config = 'pg_catalog.simple';
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_multi_cfg'
+    ' WHERE body @@ ''gamma''::tsquery'
+) = 'Index Scan' AS cfg_key1_simple_uses_index;
+SELECT count(*) = 1 AS cfg_key1_simple_matches
+FROM boolean_multi_cfg WHERE body @@ 'gamma'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_multi_cfg;
+
+-- NULL and empty are different documents, but a multi-field index stores
+-- a NULL field as empty, so postings cannot tell them apart.  SQL says
+-- `NULL @@ tsquery` is NULL (no match) while `'' @@ !x` is true, so a
+-- query that can be satisfied without matching any term must ask the heap
+-- about rows whose field is empty instead of returning its NULL rows.
+CREATE TABLE boolean_null_docs (
+    id integer PRIMARY KEY,
+    title text,
+    body text
+);
+
+SET default_text_search_config = 'pg_catalog.english';
+
+INSERT INTO boolean_null_docs VALUES
+    (1, 'foo alpha', 'beta one'),
+    (2, '', 'beta two'),
+    (3, NULL, 'beta three');
+INSERT INTO boolean_null_docs
+SELECT g, 'filler' || g, 'beta pad' || g FROM generate_series(10, 40) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_null_idx ON boolean_null_docs USING bm25(
+    title text_bm25_ops (text_config = 'english'),
+    body text_bm25_ops (text_config = 'english')
+) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+-- Empty and NULL rows that stay memtable-resident.
+INSERT INTO boolean_null_docs VALUES
+    (4, '', 'beta mem'),
+    (5, NULL, 'beta mem');
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_docs'
+    ' WHERE title @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_negation_uses_index;
+-- 2 and 4 are empty and match; 3 and 5 are NULL and must not.
+SELECT string_agg(id::text, ',' ORDER BY id) = '2,4'
+    AS null_negation_memtable_ids
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery AND id < 10;
+SELECT count(*) = 33 AS null_negation_memtable_total
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery;
+-- `x | !y` can also be satisfied with no term present.
+SELECT string_agg(id::text, ',' ORDER BY id) = '1,2,4'
+    AS null_disjunction_memtable_ids
+FROM boolean_null_docs
+WHERE title @@ '''foo'' | !''bar'''::tsquery AND id < 10;
+-- A query that still requires a term match is unaffected.
+SELECT string_agg(id::text, ',' ORDER BY id) = '1'
+    AS null_positive_memtable_ids
+FROM boolean_null_docs WHERE title @@ 'foo'::tsquery AND id < 10;
+
+SELECT bm25_spill_index('boolean_null_idx') > 0 AS null_spill_ran;
+
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_docs'
+    ' WHERE title @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_negation_spilled_uses_index;
+SELECT string_agg(id::text, ',' ORDER BY id) = '2,4'
+    AS null_negation_spilled_ids
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery AND id < 10;
+SELECT count(*) = 33 AS null_negation_spilled_total
+FROM boolean_null_docs WHERE title @@ '!foo'::tsquery;
+\pset format aligned
+RESET enable_seqscan;
+DROP TABLE boolean_null_docs;
+
+-- A single-key index never stores a NULL row (build and INSERT skip it),
+-- so a negation's empty-document candidates all match.
+CREATE TABLE boolean_null_single (
+    id integer PRIMARY KEY,
+    body text
+);
+
+INSERT INTO boolean_null_single VALUES (1, 'foo alpha'), (2, ''), (3, NULL);
+INSERT INTO boolean_null_single
+SELECT g, 'filler' || g FROM generate_series(10, 40) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_null_single_idx ON boolean_null_single
+USING bm25(body) WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+
+SET enable_seqscan = off;
+\pset format unaligned
+SELECT pg_temp.first_plan_child(
+    'SELECT count(*) FROM boolean_null_single'
+    ' WHERE body @@ ''!foo''::tsquery'
+) = 'Index Scan' AS null_single_uses_index;
+SELECT string_agg(id::text, ',' ORDER BY id) = '2'
+    AS null_single_ids
+FROM boolean_null_single WHERE body @@ '!foo'::tsquery AND id < 10;
+\pset format aligned
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_null_single;
+
+-- Only rows whose field is empty need the heap, and only on a multi-field
+-- index.  An expression key that bumps a sequence counts the rechecks.
+SET default_text_search_config = 'pg_catalog.english';
+CREATE SEQUENCE boolean_recheck_calls;
+CREATE FUNCTION boolean_recheck_counted(t text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    PERFORM nextval('public.boolean_recheck_calls');
+    RETURN t;
+END $$;
+CREATE FUNCTION pg_temp.recheck_calls(query text, OUT rows bigint,
+                                      OUT calls bigint)
+LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM setval('public.boolean_recheck_calls', 1, false);
+    EXECUTE format('SELECT count(*) FROM (%s) q', query) INTO rows;
+    calls := nextval('public.boolean_recheck_calls') - 1;
+END $$;
+
+-- Per ten ids: a NULL, an empty and a stopword-only title.
+CREATE TABLE boolean_recheck_docs (id integer PRIMARY KEY, title text,
+                                   body text);
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(1, 100) g;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_recheck_single_idx ON boolean_recheck_docs
+USING bm25 ((boolean_recheck_counted(title)))
+WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+-- Memtable-resident rows of each kind.
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(101, 120) g;
+
+SET enable_seqscan = off;
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery');
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery'
+    ' ORDER BY boolean_recheck_counted(title) <@>'
+    '     to_bm25query(''word5'', ''boolean_recheck_single_idx''), id'
+    ' LIMIT 50');
+DROP INDEX boolean_recheck_single_idx;
+
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_recheck_multi_idx ON boolean_recheck_docs
+USING bm25 ((boolean_recheck_counted(title)), body)
+WITH (text_config = 'english', compaction = 'off');
+RESET client_min_messages;
+DELETE FROM boolean_recheck_docs WHERE id > 100;
+INSERT INTO boolean_recheck_docs
+SELECT g, CASE g % 10 WHEN 0 THEN NULL WHEN 1 THEN '' WHEN 2 THEN 'the and'
+          ELSE 'word' || g END, 'beta'
+FROM generate_series(101, 120) g;
+
+-- The 36 zero-term titles (12 NULL, 12 empty, 12 stopword-only) are
+-- rechecked; the heap drops the NULL ones.
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery');
+SELECT * FROM pg_temp.recheck_calls(
+    'SELECT id FROM boolean_recheck_docs'
+    ' WHERE boolean_recheck_counted(title) @@ ''!foo''::tsquery'
+    ' ORDER BY boolean_recheck_counted(title) <@>'
+    '     to_bm25query(''word5'', ''boolean_recheck_multi_idx''), id'
+    ' LIMIT 200');
+SELECT bool_and(title IS NOT NULL) AS no_null_titles
+FROM (SELECT title FROM boolean_recheck_docs
+      WHERE boolean_recheck_counted(title) @@ '!foo'::tsquery
+      ORDER BY boolean_recheck_counted(title) <@>
+          to_bm25query('word5', 'boolean_recheck_multi_idx'), id
+      LIMIT 200) q;
+-- A negation on the second key keeps its empty rows too.  The unordered
+-- scan evaluates it in the index; ranking by the first key filters on the
+-- heap.  Updated rows land in the memtable; the originals stay in their
+-- segment.
+UPDATE boolean_recheck_docs
+SET body = CASE id % 10 WHEN 3 THEN NULL WHEN 4 THEN '' ELSE 'the' END
+WHERE id % 10 IN (3, 4, 5);
+CREATE TEMP TABLE boolean_recheck_body AS
+SELECT (SELECT array_agg(id ORDER BY id) FROM boolean_recheck_docs
+        WHERE body @@ '!foo'::tsquery) AS unordered,
+       (SELECT array_agg(id ORDER BY id) FROM (
+            SELECT id FROM boolean_recheck_docs
+            WHERE body @@ '!foo'::tsquery
+            ORDER BY boolean_recheck_counted(title) <@>
+                to_bm25query('word5', 'boolean_recheck_multi_idx'), id
+            LIMIT 200) q) AS ranked;
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SELECT unordered = oracle AS unordered_matches,
+       ranked = oracle AS ranked_matches,
+       cardinality(oracle) AS matches
+FROM boolean_recheck_body,
+     (SELECT array_agg(id ORDER BY id) AS oracle FROM boolean_recheck_docs
+      WHERE body @@ '!foo'::tsquery) o;
+RESET enable_indexscan;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE boolean_recheck_docs;
+DROP FUNCTION boolean_recheck_counted(text);
+DROP SEQUENCE boolean_recheck_calls;
+
+-- An implicit ORDER BY keeps its index when SELECT names another.
+-- Before the fix, this scanned u_r, which cannot evaluate 'simple'.
+CREATE TABLE u(id int, a text);
+INSERT INTO u VALUES
+    (1, 'quick fox'), (2, 'quick dog'), (3, 'slow fox'), (4, 'quick cat'),
+    (5, 'quickly runs');
+CREATE INDEX u_o ON u USING bm25 (a) WITH (text_config = 'simple');
+CREATE INDEX u_r ON u USING bm25 (a) WITH (text_config = 'english');
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+SET client_min_messages = error;
+EXPLAIN (COSTS OFF)
+SELECT id, round((a <@> to_bm25query('quick', 'u_r'))::numeric, 4) AS s
+FROM u WHERE a @@ 'quick'::tsquery ORDER BY a <@> 'quick', id LIMIT 5;
+SELECT id, round((a <@> to_bm25query('quick', 'u_r'))::numeric, 4) AS s
+FROM u WHERE a @@ 'quick'::tsquery ORDER BY a <@> 'quick', id LIMIT 5;
+RESET client_min_messages;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE u;
+
+-- An explicit-index swap keeps the original index when the named one
+-- cannot evaluate the Boolean clause's key.
+-- Before the fix, this scanned u_b_req and failed.
+CREATE TABLE u_b(id int, a text, b text);
+INSERT INTO u_b VALUES
+    (1, 'quick fox', 'running shoes'), (2, 'quick dog', 'run fast'),
+    (3, 'slow fox', 'runs daily'), (4, 'quick cat', 'walking only');
+CREATE INDEX u_b_req ON u_b
+    USING bm25 (a, b text_bm25_ops(text_config = 'english'))
+    WITH (text_config = 'english');
+CREATE INDEX u_b_other ON u_b
+    USING bm25 (a, b text_bm25_ops(text_config = 'simple'))
+    WITH (text_config = 'english');
+SET default_text_search_config = 'simple';
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SELECT id, round((a <@> to_bm25query('quick', 'u_b_req'))::numeric, 4) AS s
+FROM u_b WHERE b @@ to_tsquery('simple', 'run');
+RESET enable_indexscan;
+RESET enable_bitmapscan;
+RESET enable_seqscan;
+RESET default_text_search_config;
+DROP TABLE u_b;
+
+-- Unordered Boolean scans are costed from the clause's estimated selectivity:
+-- a rare term plans the BM25 index, a term in half the rows a seq scan.  A
+-- tiny effective_cache_size makes every heap fetch a page read, as on a table
+-- much larger than cache; a fixed 10% estimate would then always seq scan.
+SET default_text_search_config = 'english';
+CREATE TABLE boolean_sel (id int, body text);
+INSERT INTO boolean_sel
+SELECT g, 'row ' || g
+       || CASE WHEN g % 1000 = 0 THEN ' zebra' ELSE '' END
+       || CASE WHEN g % 2 = 0 THEN ' common' ELSE '' END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_idx ON boolean_sel USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel;
+SET max_parallel_workers_per_gather = 0;
+SET effective_cache_size = '8kB';
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'zebra'::tsquery LIMIT 5;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel WHERE body @@ 'common'::tsquery;
+SELECT count(*) FROM boolean_sel WHERE body @@ 'zebra'::tsquery;
+-- Under a LIMIT, the index's startup cost decides.  It decodes one compact
+-- posting per candidate; charging a share of every index page instead let
+-- a seq scan's short LIMIT prefix win.  Long documents (kept under
+-- ANALYZE's 1 kB width limit) make that share large.
+CREATE TABLE boolean_sel_long (id int, body text);
+INSERT INTO boolean_sel_long
+SELECT g, (SELECT string_agg('f' || i, ' ') FROM generate_series(1, 150) i)
+          || CASE WHEN g % 25 = 0 THEN ' heron' ELSE ' reed' || g % 25 END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_long_idx ON boolean_sel_long USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel_long;
+EXPLAIN (COSTS OFF)
+SELECT id FROM boolean_sel_long WHERE body @@ 'heron'::tsquery LIMIT 1;
+DROP TABLE boolean_sel_long;
+-- The index answers a phrase with every document holding all its terms
+-- and leaves word positions to the heap recheck, so a phrase scan fetches
+-- the same candidates as the AND of its terms and costs the same.
+CREATE TABLE boolean_sel_phrase (id int, body text);
+INSERT INTO boolean_sel_phrase
+SELECT g, CASE WHEN g % 500 = 0 THEN 'common filler word' || g % 40
+               WHEN g % 2 = 0 THEN 'common middle filler word' || g % 40
+               ELSE 'other word' || g % 40 END
+FROM generate_series(1, 20000) g;
+SET client_min_messages = WARNING;
+CREATE INDEX boolean_sel_phrase_idx ON boolean_sel_phrase USING bm25 (body)
+    WITH (text_config = 'english');
+RESET client_min_messages;
+ANALYZE boolean_sel_phrase;
+CREATE FUNCTION pg_temp.boolean_index_cost(q text) RETURNS float8
+LANGUAGE plpgsql AS $$
+DECLARE
+    plan json;
+BEGIN
+    EXECUTE format('EXPLAIN (FORMAT JSON) SELECT id FROM boolean_sel_phrase '
+                   'WHERE body @@ %L::tsquery', q) INTO plan;
+    RETURN (plan -> 0 -> 'Plan' ->> 'Total Cost')::float8;
+END $$;
+SET enable_seqscan = off;
+SELECT pg_temp.boolean_index_cost('common <-> filler')
+     = pg_temp.boolean_index_cost('common & filler') AS phrase_costs_candidates;
+RESET enable_seqscan;
+SELECT count(*) AS phrase_matches
+FROM boolean_sel_phrase WHERE body @@ 'common <-> filler'::tsquery;
+DROP TABLE boolean_sel_phrase;
+RESET effective_cache_size;
+RESET max_parallel_workers_per_gather;
+RESET default_text_search_config;
+DROP TABLE boolean_sel;
+
 DROP EXTENSION pg_textsearch;

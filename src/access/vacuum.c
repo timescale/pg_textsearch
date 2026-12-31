@@ -37,6 +37,7 @@
 #include "debug/injection.h"
 #include "index/freepage.h"
 #include "index/metapage.h"
+#include "index/resolve.h"
 #include "index/state.h"
 #include "memtable/page.h"
 #include "segment/alive_bitset.h"
@@ -327,11 +328,13 @@ tp_vacuum_measure_current_segment_tokens(
 	{
 		TpSegmentPostingIterator iterator;
 		TpSegmentPosting		*posting;
+		TpTermKey				 key;
 		char					*term;
 
-		term = tp_segment_read_term_at_index(
-				reader, reader->header, string_offsets, i);
-		if (!tp_segment_posting_iterator_init(&iterator, reader, term))
+		term = tp_segment_read_term_key_at_index(
+				reader, i, &string_offsets[i], &key);
+		if (!tp_segment_posting_iterator_init_field(
+					&iterator, reader, key.field_id, term))
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("could not read current segment term")));
@@ -573,7 +576,7 @@ tp_vacuum_rebuild_segment(
 	{
 		TpIndexMetaPage mp = tp_get_metapage(index);
 
-		text_config_oid = mp->text_config_oid;
+		text_config_oid = tp_resolve_index_text_config(index, mp, 0, false);
 		pfree(mp);
 	}
 
@@ -603,7 +606,7 @@ tp_vacuum_rebuild_segment(
 				ExecPrepareQual(indexInfo->ii_Predicate, estate);
 
 	/* Create build context (no budget limit for VACUUM rebuild) */
-	build_ctx = tp_build_context_create(0);
+	build_ctx = tp_build_context_create(0, 1);
 
 	per_doc_ctx = AllocSetContextCreate(
 			CurrentMemoryContext,
@@ -613,6 +616,7 @@ tp_vacuum_rebuild_segment(
 	/* Iterate docmap, skip dead, fetch+tokenize live */
 	for (uint32 i = 0; i < reader->header->num_docs; i++)
 	{
+		TpAnalyzedField field;
 		ItemPointerData ctid;
 		HeapTupleData	tuple_data;
 		HeapTuple		tuple	 = &tuple_data;
@@ -689,13 +693,13 @@ tp_vacuum_rebuild_segment(
 		old_len += doc_length;
 		if (!is_dead)
 		{
-			tp_build_context_add_document(
-					build_ctx,
-					terms,
-					frequencies,
-					term_count,
-					doc_length,
-					&ctid);
+			memset(&field, 0, sizeof(field));
+			field.field_id	  = 0;
+			field.terms		  = terms;
+			field.frequencies = frequencies;
+			field.term_count  = (uint32)term_count;
+			field.token_count = (uint32)doc_length;
+			tp_build_context_add_document(build_ctx, &ctid, &field, 1);
 			docs_added++;
 			len_added += doc_length;
 		}
@@ -741,13 +745,8 @@ tp_vacuum_replace_segment(
 		BlockNumber		   new_root,
 		uint64			   docs_shrinkage,
 		uint64			   tokens_shrinkage,
-		uint64			   tokens_growth,
-		bool			   parallel_context)
+		uint64			   tokens_growth)
 {
-	TpSegmentReplacementReclaimMode reclaim_mode =
-			parallel_context ? TP_SEGMENT_REPLACEMENT_RECLAIM_NEXT_XID
-							 : TP_SEGMENT_REPLACEMENT_RECLAIM_CURRENT_XID;
-
 	tp_publish_prepared_segment_replacement(
 			index_state,
 			index,
@@ -756,8 +755,7 @@ tp_vacuum_replace_segment(
 			new_root,
 			docs_shrinkage,
 			tokens_shrinkage,
-			tokens_growth,
-			reclaim_mode);
+			tokens_growth);
 }
 
 /*
@@ -872,12 +870,11 @@ tp_bulkdelete_internal(
 	uint32					legacy_segment_count;
 	uint32					legacy_segments_remaining;
 	volatile bool			index_lock_held = false;
-	bool parallel_context = IsInParallelMode() || IsParallelWorker();
-	bool header_totals_match_metap;
-	bool rebuild_all_legacy		 = false;
-	bool current_tokens_overflow = false;
-	bool needs_empty_cleanup	 = false;
-	bool memtable_spilled		 = false;
+	bool					header_totals_match_metap;
+	bool					rebuild_all_legacy		= false;
+	bool					current_tokens_overflow = false;
+	bool					needs_empty_cleanup		= false;
+	bool					memtable_spilled		= false;
 
 	if (stats == NULL)
 		stats = (IndexBulkDeleteResult *)palloc0(
@@ -1159,8 +1156,7 @@ tp_bulkdelete_internal(
 							new_root,
 							docs_shrinkage,
 							tokens_shrinkage,
-							tokens_growth,
-							parallel_context);
+							tokens_growth);
 				}
 			}
 		}

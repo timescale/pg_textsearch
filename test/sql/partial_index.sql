@@ -265,6 +265,39 @@ ORDER BY content <@> to_bm25query('database', 'partial_cost_idx')
 LIMIT 20;
 
 DROP TABLE partial_cost CASCADE;
+-- Multi-field partial build
+-- ============================================================
+
+CREATE TABLE partial_multi_docs (
+    id SERIAL PRIMARY KEY,
+    title TEXT,
+    body TEXT,
+    category TEXT
+);
+
+INSERT INTO partial_multi_docs (title, body, category) VALUES
+    ('alpha', 'beta', 'tech'),
+    (NULL, 'second only', 'tech'),
+    (NULL, NULL, 'tech'),
+    ('ignored', 'ignored', 'lifestyle');
+
+CREATE INDEX partial_multi_idx ON partial_multi_docs
+    USING bm25 (
+        title text_bm25_ops (text_config='english'),
+        body  text_bm25_ops (text_config='simple')
+    ) WITH (text_config='english', compaction='off')
+    WHERE category = 'tech';
+
+\a
+\t
+
+SELECT bm25_dump_index('partial_multi_idx') ~ E'total_docs: 3\\y'
+       AS partial_multi_build_respects_predicate;
+
+SELECT * FROM bm25_test_metapage_fields('partial_multi_idx');
+
+\a
+\t
 
 -- ============================================================
 -- Cleanup
@@ -273,4 +306,5 @@ DROP TABLE partial_cost CASCADE;
 DROP TABLE partial_docs CASCADE;
 DROP TABLE multilang CASCADE;
 DROP TABLE expr_partial CASCADE;
+DROP TABLE partial_multi_docs CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

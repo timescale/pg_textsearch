@@ -201,7 +201,6 @@ SELECT count(*) FROM (SELECT 1 FROM mixed_docs2
 ORDER BY content <@> to_bm25query('date', 'mixed_idx2')) sub;
 
 -- Clean up
-DROP TABLE mixed_docs2;
 
 -- Small compressed blocks near the last data page must not read a full
 -- maximum-size block from disk. Long lexemes place postings near that boundary.
@@ -240,4 +239,50 @@ ORDER BY content <@> to_bm25query(repeat('h', 1950),
 DROP TABLE compression_boundary;
 RESET enable_seqscan;
 RESET default_text_search_config;
+\set VERBOSITY terse
+CREATE FUNCTION bm25_test_segment_format(index_name text, case_name text)
+RETURNS text
+AS '$libdir/pg_textsearch', 'bm25_test_segment_format'
+LANGUAGE C STRICT;
+\set VERBOSITY default
+
+\a
+\t
+
+SELECT bm25_test_segment_format('mixed_idx2', 'v6_compressed_roundtrip');
+
+\a
+\t
+
+DROP FUNCTION bm25_test_segment_format(text, text);
+
+-- Clean up
+DROP TABLE mixed_docs2;
+
+-- BMW scoring copies uncompressed posting blocks rather than holding their
+-- buffer locks while reading other pages of the segment.
+SET pg_textsearch.compress_segments = off;
+CREATE TABLE zc(id int, content text);
+INSERT INTO zc SELECT i, 'apple ' ||
+    (ARRAY['banana', 'cherry', 'date', 'elder'])[1 + i % 4] ||
+    CASE WHEN i % 3 = 0 THEN ' fig' ELSE '' END
+FROM generate_series(1, 12) i;
+CREATE INDEX zc_idx ON zc USING bm25 (content)
+    WITH (text_config = 'english');
+SET enable_seqscan = off;
+-- Before the fix, this failed an assertion on PG19.
+SELECT id,
+    round((content <@> to_bm25query('apple banana', 'zc_idx'))::numeric, 4) s
+FROM zc ORDER BY content <@> to_bm25query('apple banana', 'zc_idx'), id
+LIMIT 5;
+DELETE FROM zc WHERE id IN (1, 2, 5);
+VACUUM zc;
+SELECT bm25_summarize_index('zc_idx') ~ 'dead=3\)' AS has_dead_docs;
+-- Before the fix, this failed an assertion on PG19.
+SELECT id, round((content <@> to_bm25query('apple', 'zc_idx'))::numeric, 4) s
+FROM zc ORDER BY content <@> to_bm25query('apple', 'zc_idx'), id LIMIT 5;
+RESET enable_seqscan;
+RESET pg_textsearch.compress_segments;
+DROP TABLE zc;
+
 DROP EXTENSION pg_textsearch CASCADE;

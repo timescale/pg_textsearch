@@ -57,6 +57,11 @@ main() {
         $PSQL -d postgres -c "DROP DATABASE IF EXISTS $TEST_DB" 2>/dev/null || true
     }
     trap cleanup EXIT
+    # bash does not run the EXIT trap when it dies from an
+    # untrapped signal, so an interrupted run would leave
+    # $TEST_DB behind. Exit 128+N instead, which fires it once.
+    trap 'trap - INT TERM; exit 130' INT
+    trap 'trap - INT TERM; exit 143' TERM
 
     # Setup extensions and test table
     $PSQL -d $TEST_DB <<'EOF'

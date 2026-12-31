@@ -1,0 +1,7 @@
+--- a/test/expected/ranked_boolean.out
++++ b/test/expected/ranked_boolean.out
+@@ -137,3 +137,3 @@ generic_boolean_ordered_index_scan
+ ------------------------------------
+- f
++ t
+ (1 row)

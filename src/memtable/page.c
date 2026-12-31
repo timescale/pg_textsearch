@@ -101,6 +101,7 @@ TpMemtableRecord *
 tp_memtable_page_append(
 		Page		page,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *vector_bytes,
 		uint32		vector_len)
@@ -110,6 +111,9 @@ tp_memtable_page_append(
 	uint32				  record_size;
 
 	hdr = tp_memtable_page_header(page);
+
+	if ((flags & ~TP_MEMTABLE_RECORD_FLAG_FIELDS) != 0)
+		elog(ERROR, "tp_memtable_page_append: invalid record flags %u", flags);
 
 	if (!tp_memtable_page_can_fit(page, vector_len))
 		elog(ERROR,
@@ -123,7 +127,7 @@ tp_memtable_page_append(
 	rec = (TpMemtableRecord *)((char *)page + hdr->free_offset);
 
 	ItemPointerCopy(ctid, &rec->ctid);
-	rec->flags		= 0;
+	rec->flags		= flags;
 	rec->doc_length = doc_length;
 	rec->vector_len = vector_len;
 	if (vector_len > 0)
@@ -231,6 +235,7 @@ TpMemtableRecord *
 tp_memtable_page_append_fragment_head(
 		Page		page,
 		ItemPointer ctid,
+		uint16		flags,
 		int32		doc_length,
 		const char *prefix,
 		uint32		prefix_len,
@@ -242,6 +247,11 @@ tp_memtable_page_append_fragment_head(
 
 	hdr				= tp_memtable_page_header(page);
 	expected_prefix = tp_memtable_fragment_inline_capacity_max();
+
+	if ((flags & ~TP_MEMTABLE_RECORD_FLAG_FIELDS) != 0)
+		elog(ERROR,
+			 "tp_memtable_page_append_fragment_head: invalid record flags %u",
+			 flags);
 
 	if (prefix_len != expected_prefix)
 		elog(ERROR,
@@ -268,7 +278,7 @@ tp_memtable_page_append_fragment_head(
 	rec = (TpMemtableRecord *)((char *)page + hdr->free_offset);
 
 	ItemPointerCopy(ctid, &rec->ctid);
-	rec->flags		= TP_MEMTABLE_RECORD_FLAG_FRAGMENT;
+	rec->flags		= flags | TP_MEMTABLE_RECORD_FLAG_FRAGMENT;
 	rec->doc_length = doc_length;
 	rec->vector_len = total_vector_len;
 	if (prefix_len > 0)
@@ -493,7 +503,7 @@ bm25_test_memtable_page(PG_FUNCTION_ARGS)
 		tp_memtable_page_init(p);
 		if (!tp_memtable_page_can_fit(p, vec_len))
 			TEST_FAIL("fresh page cannot fit a 7-byte record");
-		rec = tp_memtable_page_append(p, &ctid, 12345, vec, vec_len);
+		rec = tp_memtable_page_append(p, &ctid, 0, 12345, vec, vec_len);
 		if (rec == NULL)
 			TEST_FAIL("append returned NULL");
 		if (tp_memtable_page_n_records(p) != 1)
@@ -545,7 +555,7 @@ bm25_test_memtable_page(PG_FUNCTION_ARGS)
 						"can_fit returned false at i=%d, vec_len=%u",
 						i,
 						vec_len);
-			tp_memtable_page_append(p, &ctid, 100 + i, vec, vec_len);
+			tp_memtable_page_append(p, &ctid, 0, 100 + i, vec, vec_len);
 		}
 
 		if (tp_memtable_page_n_records(p) != N)
@@ -645,7 +655,7 @@ bm25_test_memtable_page(PG_FUNCTION_ARGS)
 		{
 			ItemPointerData ctid = test_make_ctid(
 					(BlockNumber)appended, (OffsetNumber)(appended + 1));
-			tp_memtable_page_append(p, &ctid, appended, vec, vec_len);
+			tp_memtable_page_append(p, &ctid, 0, appended, vec, vec_len);
 			appended++;
 		}
 

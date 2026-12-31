@@ -22,6 +22,50 @@ SELECT pg_textsearch_test_query_hint_roundtrip($q$
     ORDER BY body <@> to_bm25query('common', 'hint_copy_idx') LIMIT 20
 $q$, 20) AS explicit_query_roundtrip;
 
+-- Typed (V3) constants carry the same hint. The STABLE constructor itself
+-- is a runtime expression, so supply its result as a literal.
+SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
+    SELECT id FROM hint_copy_docs WHERE id < 100
+    ORDER BY hint_copy_docs <@> %L::bm25rowquery LIMIT 20
+$q$, bm25_query('hint_copy_idx', bm25_field('body', 'common'))),
+    20) AS v3_query_roundtrip;
+
+-- Without a constant hint, backoff must still satisfy the filtered LIMIT.
+SET pg_textsearch.default_limit = 5;
+SELECT count(*) AS n FROM (
+    SELECT id FROM hint_copy_docs WHERE id > 900
+    ORDER BY hint_copy_docs <@> bm25_query(
+        'hint_copy_idx', bm25_field('body', 'common'))
+    LIMIT 20
+) hits \gset
+\echo Runtime hits: :n
+RESET pg_textsearch.default_limit;
+
+-- A value truncated inside its fixed or typed header is corrupt and must
+-- be rejected before the missing bytes are read (a guard page follows it),
+-- both when printed and when compared.
+DO $$
+DECLARE
+    query bm25rowquery := bm25_query(
+        'hint_copy_idx', bm25_field('body', 'common'));
+BEGIN
+    FOR size IN 4..19 LOOP
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size);
+            RAISE EXCEPTION 'accepted a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+        BEGIN
+            PERFORM pg_textsearch_test_query_truncate(query, size,
+                'bm25rowquery_eq(bm25rowquery, bm25rowquery)'::regprocedure);
+            RAISE EXCEPTION 'compared a query truncated to % bytes', size;
+        EXCEPTION WHEN data_corrupted THEN
+            NULL;
+        END;
+    END LOOP;
+END $$;
+
 -- Exercise a large query value, where redundant datum copies cost more.
 SELECT pg_textsearch_test_query_hint_roundtrip(format($q$
     SELECT id FROM hint_copy_docs WHERE id < 100

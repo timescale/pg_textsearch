@@ -1,0 +1,37 @@
+name: Benchmark comparison report
+
+on:
+  workflow_run:
+    workflows: [Benchmarks]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: benchmark-comparison-comment
+  cancel-in-progress: false
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'timescale/pg_textsearch'
+      && github.event.workflow_run.event == 'workflow_dispatch'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: write
+    steps:
+    - name: Check out trusted default-branch reporter only
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      with:
+        ref: main
+        persist-credentials: false
+    - name: Authenticate data and upsert the benchmark comment
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PYTHONDONTWRITEBYTECODE: '1'
+      run: python3 benchmarks/runner/report_comparison.py

@@ -26,7 +26,9 @@ SPILL_MAIN_SIZE_STANDBY=0
 # shellcheck source=replication_lib.sh
 source "${SCRIPT_DIR}/replication_lib.sh"
 
-trap repl_cleanup EXIT INT TERM
+trap repl_cleanup EXIT
+# Separate signal traps: see replication_lib.sh
+repl_trap_signals
 
 dead_page_count() {
     node_sql_quiet "$1" \

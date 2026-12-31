@@ -2,17 +2,22 @@
 
 #include <access/genam.h>
 #include <access/generic_xlog.h>
+#include <catalog/namespace.h>
 #include <executor/spi.h>
 #include <fmgr.h>
 #include <miscadmin.h>
 #include <nodes/primnodes.h>
 #include <nodes/readfuncs.h>
 #include <storage/bufmgr.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <utils/builtins.h>
 #include <utils/injection_point.h>
+#include <utils/lsyscache.h>
 #include <utils/plancache.h>
 #include <varatt.h>
 
+#include "constants.h"
 #include "debug/injection.h"
 #include "index/metapage.h"
 #include "segment/format.h"
@@ -23,12 +28,15 @@ PG_MODULE_MAGIC;
 
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_panic);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_worker_panic);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_dsm_failure);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_segment_limit);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_reclaim_horizon_hold);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_legacy_segment);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_v5_segment_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_vacuum_total_len);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_set_tombstone_link);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_corrupt_segment);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_set_text_config);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_move_level);
 
 Datum
@@ -96,6 +104,50 @@ pg_textsearch_test_move_level(PG_FUNCTION_ARGS)
 }
 
 Datum
+pg_textsearch_test_set_text_config(PG_FUNCTION_ARGS)
+{
+	Oid				  index_oid	 = PG_GETARG_OID(0);
+	Oid				  config_oid = PG_GETARG_OID(1);
+	bool			  legacy	 = PG_GETARG_BOOL(2);
+	Relation		  index;
+	Buffer			  buffer;
+	GenericXLogState *state;
+	Page			  page;
+	TpIndexMetaPage	  metap;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser to set test text configuration")));
+
+	index  = index_open(index_oid, AccessExclusiveLock);
+	buffer = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	metap = (TpIndexMetaPage)PageGetContents(BufferGetPage(buffer));
+	if (metap->magic != TP_METAPAGE_MAGIC ||
+		metap->version != TP_METAPAGE_VERSION)
+		elog(ERROR, "expected a current BM25 metapage");
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buffer, GENERIC_XLOG_FULL_IMAGE);
+	metap = (TpIndexMetaPage)PageGetContents(page);
+	metap->text_config_oid = config_oid;
+	for (int i = 0; i < metap->field_count; i++)
+		metap->fields[i].text_config_oid = config_oid;
+	if (legacy)
+	{
+		if (metap->field_count != 1)
+			elog(ERROR, "expected a single-key legacy index");
+		memset(metap->configs, 0, sizeof(metap->configs));
+	}
+	GenericXLogFinish(state);
+
+	UnlockReleaseBuffer(buffer);
+	index_close(index, AccessExclusiveLock);
+	PG_RETURN_VOID();
+}
+
+Datum
 pg_textsearch_test_set_tombstone_link(PG_FUNCTION_ARGS)
 {
 	Oid				  index_oid = PG_GETARG_OID(0);
@@ -150,6 +202,67 @@ pg_textsearch_test_set_tombstone_link(PG_FUNCTION_ARGS)
 	PG_RETURN_VOID();
 }
 
+/*
+ * Corrupt the first level-0 segment: either add one to its header's page
+ * count, so its page index ends early, or clear the magic of its first
+ * page index page.
+ */
+Datum
+pg_textsearch_test_corrupt_segment(PG_FUNCTION_ARGS)
+{
+	Oid				  index_oid	 = PG_GETARG_OID(0);
+	bool			  page_count = PG_GETARG_BOOL(1);
+	Relation		  index;
+	Buffer			  buf;
+	Page			  page;
+	TpIndexMetaPage	  metap;
+	TpSegmentHeader	 *header;
+	BlockNumber		  root;
+	BlockNumber		  page_index;
+	GenericXLogState *state;
+
+	if (!superuser())
+		elog(ERROR, "must be superuser to corrupt a segment");
+
+	index = index_open(index_oid, AccessExclusiveLock);
+	buf	  = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	metap = (TpIndexMetaPage)PageGetContents(BufferGetPage(buf));
+	if (metap->magic != TP_METAPAGE_MAGIC ||
+		metap->version != TP_METAPAGE_VERSION)
+		elog(ERROR, "expected a current BM25 metapage");
+	root = metap->level_heads[0];
+	UnlockReleaseBuffer(buf);
+	if (root == InvalidBlockNumber)
+		elog(ERROR, "expected a level-0 segment");
+
+	buf = ReadBuffer(index, root);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	header = (TpSegmentHeader *)PageGetContents(BufferGetPage(buf));
+	if (header->magic != TP_SEGMENT_MAGIC ||
+		header->version != TP_SEGMENT_FORMAT_VERSION)
+		elog(ERROR, "expected a current segment header");
+	page_index = header->page_index;
+
+	if (!page_count)
+	{
+		UnlockReleaseBuffer(buf);
+		buf = ReadBuffer(index, page_index);
+		LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	}
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+	if (page_count)
+		((TpSegmentHeader *)PageGetContents(page))->num_pages++;
+	else
+		((TpPageIndexSpecial *)PageGetSpecialPointer(page))->magic = 0;
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+	index_close(index, AccessExclusiveLock);
+	PG_RETURN_VOID();
+}
+
 Datum
 pg_textsearch_test_attach_panic(PG_FUNCTION_ARGS)
 {
@@ -182,6 +295,24 @@ pg_textsearch_test_attach_worker_panic(PG_FUNCTION_ARGS)
 			point,
 			"pg_textsearch",
 			"tp_injection_panic",
+			&condition,
+			sizeof(condition));
+
+	PG_RETURN_VOID();
+}
+
+Datum
+pg_textsearch_test_attach_dsm_failure(PG_FUNCTION_ARGS)
+{
+	TpInjectionDsmFailure condition = {
+			.pid		   = MyProcPid,
+			.lose_resowner = PG_GETARG_BOOL(1),
+	};
+
+	InjectionPointAttach(
+			text_to_cstring(PG_GETARG_TEXT_PP(0)),
+			"pg_textsearch",
+			"tp_injection_dsm_failure",
 			&condition,
 			sizeof(condition));
 
@@ -239,7 +370,9 @@ test_plan_query(PlannedStmt *stmt)
 	scan = (IndexScan *)stmt->planTree->lefttree;
 	if (list_length(scan->indexorderby) != 1)
 		elog(ERROR, "expected one index ordering expression");
-	op	  = castNode(OpExpr, linitial(scan->indexorderby));
+	op = castNode(OpExpr, linitial(scan->indexorderby));
+	if (list_length(op->args) != 2 || !IsA(lsecond(op->args), Const))
+		elog(ERROR, "expected a query constant");
 	value = castNode(Const, lsecond(op->args));
 	if (value->constisnull || value->constbyval || value->constlen != -1)
 		elog(ERROR, "expected a variable-length query constant");
@@ -273,10 +406,10 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 		elog(ERROR, "expected one cached statement");
 	stmt  = linitial_node(PlannedStmt, cached->stmt_list);
 	query = test_plan_query(stmt);
-	base  = offsetof(TpQuery, data) + query->query_text_len + 1;
 	if (!(query->flags & TPQUERY_FLAG_SEED_HINT) ||
-		VARSIZE(query) != base + sizeof(hint))
+		VARSIZE(query) < offsetof(TpQuery, data) + sizeof(hint))
 		elog(ERROR, "expected a complete seed hint");
+	base = VARSIZE(query) - sizeof(hint);
 	memcpy(&hint, (char *)query + base, sizeof(hint));
 	memset(&canonical, 0, sizeof(canonical));
 	canonical.magic		  = TPQUERY_SEED_HINT_MAGIC;
@@ -296,6 +429,75 @@ pg_textsearch_test_query_hint_roundtrip(PG_FUNCTION_ARGS)
 	SPI_freeplan(prepared);
 	SPI_finish();
 	PG_RETURN_BOOL(valid);
+}
+
+PG_FUNCTION_INFO_V1(pg_textsearch_test_query_truncate);
+
+/*
+ * Give a BM25 query truncated to `size` bytes to its output function or,
+ * with a third argument, to that function together with the intact value.
+ * The copy ends where a PROT_NONE page begins, so a read past the datum
+ * faults instead of silently seeing neighbouring memory.  Keeping int32
+ * alignment leaves at most three readable slack bytes.
+ */
+Datum
+pg_textsearch_test_query_truncate(PG_FUNCTION_ARGS)
+{
+	Oid				type = get_fn_expr_argtype(fcinfo->flinfo, 0);
+	int32			size = PG_GETARG_INT32(1);
+	Size			page = (Size)sysconf(_SC_PAGESIZE);
+	struct varlena *query;
+	char		   *map;
+	struct varlena *copy;
+	const char	   *out = NULL;
+	Oid				output;
+	bool			is_varlena;
+
+	if (type != TypenameGetTypid("bm25query") &&
+		type != TypenameGetTypid("bm25rowquery"))
+		elog(ERROR, "expected a bm25query or bm25rowquery argument");
+	query = PG_DETOAST_DATUM(PG_GETARG_DATUM(0));
+	if (size < VARHDRSZ || size >= (int32)VARSIZE(query) ||
+		TYPEALIGN(sizeof(int32), size) > page)
+		elog(ERROR, "invalid test query truncation size");
+	map =
+			mmap(NULL,
+				 2 * page,
+				 PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS,
+				 -1,
+				 0);
+	if (map == MAP_FAILED)
+		elog(ERROR, "could not map test pages: %m");
+	if (mprotect(map + page, page, PROT_NONE) != 0)
+	{
+		munmap(map, 2 * page);
+		elog(ERROR, "could not protect test guard page: %m");
+	}
+	copy = (struct varlena *)(map + page - TYPEALIGN(sizeof(int32), size));
+	memcpy(copy, query, size);
+	SET_VARSIZE(copy, size);
+	PG_TRY();
+	{
+		if (PG_NARGS() > 2)
+			out = DatumGetBool(OidFunctionCall2(
+						  PG_GETARG_OID(2),
+						  PointerGetDatum(copy),
+						  PointerGetDatum(query)))
+						? "true"
+						: "false";
+		else
+		{
+			getTypeOutputInfo(type, &output, &is_varlena);
+			out = OidOutputFunctionCall(output, PointerGetDatum(copy));
+		}
+	}
+	PG_FINALLY();
+	{
+		munmap(map, 2 * page);
+	}
+	PG_END_TRY();
+	PG_RETURN_TEXT_P(cstring_to_text(out));
 }
 
 Datum

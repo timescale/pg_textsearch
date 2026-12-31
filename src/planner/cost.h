@@ -23,3 +23,9 @@ void tp_costestimate(
 		Selectivity *indexSelectivity,
 		double		*indexCorrelation,
 		double		*indexPages);
+
+/*
+ * Whether every Boolean clause of path can be evaluated by indexoid
+ */
+bool tp_boolean_index_config_matches(IndexPath *path, Oid indexoid);
+bool tp_boolean_filter_implies_ranking_term(IndexPath *path);

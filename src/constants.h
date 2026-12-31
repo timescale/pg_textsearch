@@ -30,9 +30,9 @@
  * Each page type has its own version for independent evolution.
  */
 /*
- * v9 appends index capability flags.  v8 adds the deferred-free
- * tombstone head.  v7 is the on-disk memtable redesign (issue #374)
- * and appends
+ * v10 appends per-field descriptors and statistics.  v9 appends index
+ * capability flags.  v8 adds the deferred-free tombstone head.  v7 is
+ * the on-disk memtable redesign (issue #374) and appends
  * memtable_head_blkno and memtable_tail_blkno at the end of
  * TpIndexMetaPageData and retires the docid recovery pages.
  *
@@ -63,7 +63,10 @@
  * pre-v0.5.0 indexes carry an older segment format the current
  * binary cannot read; those continue to require REINDEX.
  */
-#define TP_METAPAGE_VERSION	   9
+#define TP_OPTIONS_PROCNUM	   10
+#define TP_FIELD_ID_INVALID	   UINT16_MAX
+#define TP_METAPAGE_VERSION	   10
+#define TP_METAPAGE_VERSION_V9 9
 #define TP_METAPAGE_VERSION_V8 8 /* read-compatible: no capability flags */
 #define TP_METAPAGE_VERSION_V7                                            \
 	7							 /* read-compatible: on-disk memtable, no \
@@ -76,6 +79,7 @@
 #define TP_METAPAGE_BLKNO 0
 
 #define TP_METAPAGE_ALL_DOCUMENTS_INDEXED (1U << 0)
+#define TP_METAPAGE_LEGACY_DENSE_STATS	  (1U << 1)
 
 /* Segment hierarchy configuration */
 #define TP_MAX_LEVELS				  8 /* Supports 8^8 = 16M segments */
@@ -157,6 +161,8 @@
 #define TP_INDEX_SCAN_COST_FACTOR	 0.1
 #define TP_DEFAULT_INDEX_SELECTIVITY 0.1
 #define TP_DEFAULT_INDEX_PAGES		 1000.0
+/* Upper bound on a compressed posting's size, for Boolean scan costing */
+#define TP_POSTING_COST_BYTES 8.0
 
 /*
  * Fixed LWLock tranche IDs.
@@ -242,6 +248,7 @@ extern int	  tp_max_segment_size_mb;
 extern bool	  tp_filtered_seed;
 extern double tp_filtered_seed_margin;
 extern bool	  tp_compress_segments;
+extern bool	  tp_enable_boolean_pushdown;
 extern bool	  tp_memtable_cache_enabled;
 extern bool	  tp_log_cache_state;
 extern int	  tp_memory_limit_kb;
