@@ -67,9 +67,10 @@ typedef struct TpParallelBuildShared
 	int32			  nworkers_launched; /* Actual workers launched */
 
 	/* Per-worker heap block ranges for disjoint TID scan */
-	BlockNumber		 worker_start_block[TP_MAX_PARALLEL_WORKERS];
-	BlockNumber		 worker_end_block[TP_MAX_PARALLEL_WORKERS];
-	pg_atomic_uint32 scan_ready; /* 1 when block ranges set */
+	BlockNumber		  worker_start_block[TP_MAX_PARALLEL_WORKERS];
+	BlockNumber		  worker_end_block[TP_MAX_PARALLEL_WORKERS];
+	ConditionVariable scan_cv;	  /* Leader signals block ranges ready */
+	pg_atomic_uint32  scan_ready; /* 1 when block ranges set */
 
 	/* Temp files for worker segments */
 	SharedFileSet fileset;
