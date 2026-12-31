@@ -2476,7 +2476,6 @@ END $$;
 RESET statement_timeout;
 -- Repeated projections through non-flattened subqueries must not multiply
 -- plan-level source resolution work.
-SET statement_timeout = '1s';
 DO $$
 DECLARE
     q text := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
@@ -2499,23 +2498,27 @@ BEGIN
     IF v IS DISTINCT FROM true THEN
         RAISE EXCEPTION 'deep subquery score changed';
     END IF;
-
-    q := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
+END $$;
+-- A much deeper nest stops at the walk budget well before the timeout,
+-- which only guards against an unbounded walk.
+SET statement_timeout = '60s';
+DO $$
+DECLARE
+    q text := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
+BEGIN
     FOR i IN 1..18 LOOP
         q := format('SELECT x || x || x AS title FROM (%s OFFSET 0) s(x)', q);
     END LOOP;
-    BEGIN
-        EXECUTE 'EXPLAIN (COSTS OFF) SELECT title <@> '
-                'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
-                'FROM (' || q || ') s ORDER BY 1';
-    EXCEPTION
-        WHEN feature_not_supported OR query_canceled THEN NULL;
-    END;
+    EXECUTE 'EXPLAIN (COSTS OFF) SELECT title <@> '
+            'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+            'FROM (' || q || ') s ORDER BY 1';
+    RAISE EXCEPTION 'deep subquery walk was not bounded';
+EXCEPTION
+    WHEN feature_not_supported THEN NULL;
 END $$;
 RESET statement_timeout;
 -- Repeated NOT MATERIALIZED references exercise both expression and
 -- UNION ALL provenance without changing the winning score.
-SET statement_timeout = '1s';
 DO $$
 DECLARE
     defs text := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
@@ -2551,21 +2554,24 @@ BEGIN
     IF v IS DISTINCT FROM true THEN
         RAISE EXCEPTION 'deep UNION ALL CTE score changed';
     END IF;
-
-    defs := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
-            'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
-            'AS s FROM mf_rank_fallback WHERE id = 1)';
+END $$;
+SET statement_timeout = '60s';
+DO $$
+DECLARE
+    defs text := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
+                 'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+                 'AS s FROM mf_rank_fallback WHERE id = 1)';
+BEGIN
     FOR i IN 1..20 LOOP
         defs := defs || format(', c%s AS NOT MATERIALIZED '
                 '(SELECT a.s + b.s AS s FROM c%s a, c%s b)',
                 i, i - 1, i - 1);
     END LOOP;
-    BEGIN
-        EXECUTE format('EXPLAIN (COSTS OFF) WITH %s '
-                       'SELECT s FROM c20 ORDER BY s', defs);
-    EXCEPTION
-        WHEN feature_not_supported OR query_canceled THEN NULL;
-    END;
+    EXECUTE format('EXPLAIN (COSTS OFF) WITH %s '
+                   'SELECT s FROM c20 ORDER BY s', defs);
+    RAISE EXCEPTION 'deep CTE walk was not bounded';
+EXCEPTION
+    WHEN feature_not_supported THEN NULL;
 END $$;
 RESET statement_timeout;
 -- Invalidating the function OID cache must not make an unrelated statement
