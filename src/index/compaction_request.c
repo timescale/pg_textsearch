@@ -270,7 +270,8 @@ tp_index_options(Relation index_rel)
 {
 	if ((index_rel->rd_rel->relkind != RELKIND_INDEX &&
 		 index_rel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX) ||
-		index_rel->rd_indam == NULL || index_rel->rd_indam->ambuild != tp_build)
+		index_rel->rd_indam == NULL ||
+		index_rel->rd_indam->ambuild != tp_build)
 		return NULL;
 	return (TpOptions *)index_rel->rd_options;
 }
