@@ -20,8 +20,10 @@
 
 /*
  * Each exact operand can retain a candidate iterator, and each distinct exact
- * term can retain an evaluator cursor.  This keeps the combined upper bound at
- * 128, below PostgreSQL's 200 simultaneously held LWLocks.
+ * term can retain an evaluator cursor.  Prefix operands share this budget, as
+ * each opens a bounded set of copying iterators or a document bitmap.  This
+ * keeps the combined upper bound at 128, below PostgreSQL's 200 simultaneously
+ * held LWLocks.
  *
  * ponytail: force-copy segment iterators if larger Boolean queries matter.
  */

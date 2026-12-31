@@ -243,11 +243,11 @@ tp_boolean_extract_terms(TSQuery query)
 	if (state.exact_operand_count > TP_BOOLEAN_MAX_EXACT_OPERANDS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-				 errmsg("BM25 Boolean queries support at most %d exact term "
-						"operands",
+				 errmsg("BM25 Boolean queries support at most %d exact or "
+						"prefix term operands",
 						TP_BOOLEAN_MAX_EXACT_OPERANDS),
 				 errdetail(
-						 "Query contains %d exact term operands.",
+						 "Query contains %d exact or prefix term operands.",
 						 state.exact_operand_count)));
 
 	state.terms = palloc0(Max(query->size, 1) * sizeof(TpBooleanTerm));
@@ -293,6 +293,10 @@ tp_boolean_extract_terms(TSQuery query)
 	return state;
 }
 
+/*
+ * Operands that open segment iterators: exact terms, and prefixes, which can
+ * expand to many.  Weighted operands open none, as they are left to the heap.
+ */
 int
 tp_boolean_query_exact_operand_count(TSQuery query)
 {
@@ -301,8 +305,8 @@ tp_boolean_query_exact_operand_count(TSQuery query)
 
 	for (int i = 0; i < query->size; i++)
 	{
-		if (items[i].type == QI_VAL && !items[i].qoperand.prefix &&
-			items[i].qoperand.weight == 0)
+		if (items[i].type == QI_VAL &&
+			(items[i].qoperand.prefix || items[i].qoperand.weight == 0))
 			count++;
 	}
 
@@ -666,6 +670,9 @@ tp_boolean_create_candidate_stream(
 {
 	TpBooleanCandidateStream *stream;
 
+	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
+
 	if (item->type == QI_VAL)
 	{
 		QueryOperand *operand = &item->qoperand;
@@ -768,6 +775,7 @@ tp_boolean_candidate_stream_next(
 		TpBooleanCandidateStream *left	= stream->state.union_stream.left;
 		TpBooleanCandidateStream *right = stream->state.union_stream.right;
 
+		check_stack_depth();
 		if (!stream->state.union_stream.left_loaded)
 		{
 			stream->state.union_stream.left_valid =
@@ -861,6 +869,7 @@ tp_boolean_free_candidate_stream(TpBooleanCandidateStream *stream)
 	if (stream == NULL)
 		return;
 
+	check_stack_depth();
 	if (stream->kind == TP_BOOLEAN_CANDIDATE_TERM &&
 		stream->state.term.initialized)
 		tp_segment_posting_iterator_free(&stream->state.term.iterator);
