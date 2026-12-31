@@ -698,10 +698,10 @@ tp_endscan(IndexScanDesc scan)
 static bool
 tp_execute_scoring_query(IndexScanDesc scan)
 {
-	TpScanOpaque	   so		   = (TpScanOpaque)scan->opaque;
-	bool			   success	   = false;
-	TpLocalIndexState *index_state = NULL;
-	TpVector		  *query_vector;
+	TpScanOpaque	   so			= (TpScanOpaque)scan->opaque;
+	bool			   success		= false;
+	TpLocalIndexState *index_state	= NULL;
+	TpVector		  *query_vector = NULL;
 
 	if (!so || !so->query_text)
 		return false;
@@ -753,6 +753,41 @@ tp_execute_scoring_query(IndexScanDesc scan)
 						"search")));
 	}
 
+	/*
+	 * Tokenize before taking the index lock: tokenizing reads catalogs.
+	 */
+	if (!so->is_multifield_query)
+	{
+		/* Use the original query vector or create one from text */
+		query_vector = so->query_vector;
+
+		if (!query_vector && so->query_text)
+		{
+			/*
+			 * We have a text query - tokenize it with the scanned index's own
+			 * configuration; its name need not resolve back to this index.
+			 */
+			query_vector = tp_index_text_to_vector(
+					scan->indexRelation,
+					tp_get_qualified_index_name(scan->indexRelation),
+					cstring_to_text(so->query_text));
+
+			/* Free existing query vector if present */
+			if (so->query_vector)
+				pfree(so->query_vector);
+
+			/* Store the converted vector for this query execution */
+			so->query_vector = query_vector;
+		}
+
+		if (!query_vector)
+		{
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg("no query vector available in scan state")));
+		}
+	}
+
 	/* Keep the memtable and segment-root snapshot in one index state. */
 	tp_acquire_index_lock(index_state, LW_SHARED);
 
@@ -781,41 +816,6 @@ tp_execute_scoring_query(IndexScanDesc scan)
 		success				 = so->result_count > 0;
 		tp_release_index_lock(index_state);
 		return success;
-	}
-
-	/* Use the original query vector or create one from text */
-	query_vector = so->query_vector;
-
-	if (!query_vector && so->query_text)
-	{
-		/*
-		 * We have a text query - convert it to a vector using the index.
-		 */
-		char *index_name = tp_get_qualified_index_name(scan->indexRelation);
-
-		text *index_name_text  = cstring_to_text(index_name);
-		text *query_text_datum = cstring_to_text(so->query_text);
-
-		Datum query_vec_datum = DirectFunctionCall2(
-				to_tpvector,
-				PointerGetDatum(query_text_datum),
-				PointerGetDatum(index_name_text));
-
-		query_vector = (TpVector *)DatumGetPointer(query_vec_datum);
-
-		/* Free existing query vector if present */
-		if (so->query_vector)
-			pfree(so->query_vector);
-
-		/* Store the converted vector for this query execution */
-		so->query_vector = query_vector;
-	}
-
-	if (!query_vector)
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_INTERNAL_ERROR),
-				 errmsg("no query vector available in scan state")));
 	}
 
 	/* Find documents matching the query using posting lists */
