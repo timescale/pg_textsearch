@@ -82,6 +82,7 @@ typedef struct TpPostingMergeSource
 typedef struct TpMergeDocMapping
 {
 	uint32 **old_to_new; /* old_to_new[src_idx][old_doc_id] = new */
+	uint32	*num_docs;	 /* old_to_new[src_idx] length */
 	int		 num_sources;
 } TpMergeDocMapping;
 

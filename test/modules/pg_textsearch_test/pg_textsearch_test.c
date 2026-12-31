@@ -9,6 +9,7 @@
 #include <nodes/primnodes.h>
 #include <nodes/readfuncs.h>
 #include <storage/bufmgr.h>
+#include <storage/freespace.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <utils/builtins.h>
@@ -20,6 +21,7 @@
 #include "constants.h"
 #include "debug/injection.h"
 #include "index/metapage.h"
+#include "memtable/page.h"
 #include "segment/format.h"
 #include "segment/tombstone.h"
 #include "types/query.h"
@@ -38,6 +40,10 @@ PG_FUNCTION_INFO_V1(pg_textsearch_test_set_tombstone_link);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_corrupt_segment);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_set_text_config);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_move_level);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_segment_data_page);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_retired_header);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_swap_page_prefix);
+PG_FUNCTION_INFO_V1(pg_textsearch_test_page_free_space);
 
 Datum
 pg_textsearch_test_move_level(PG_FUNCTION_ARGS)
@@ -261,6 +267,117 @@ pg_textsearch_test_corrupt_segment(PG_FUNCTION_ARGS)
 	UnlockReleaseBuffer(buf);
 	index_close(index, AccessExclusiveLock);
 	PG_RETURN_VOID();
+}
+
+/* Second page of the level-0 segment: the first page after its header. */
+Datum
+pg_textsearch_test_segment_data_page(PG_FUNCTION_ARGS)
+{
+	Relation		 index;
+	Buffer			 buf;
+	TpIndexMetaPage	 metap;
+	TpSegmentHeader *header;
+	BlockNumber		 root;
+	BlockNumber		 page_index;
+	BlockNumber		 result;
+
+	if (!superuser())
+		elog(ERROR, "must be superuser to inspect segment pages");
+
+	index = index_open(PG_GETARG_OID(0), AccessShareLock);
+	buf	  = ReadBuffer(index, TP_METAPAGE_BLKNO);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	metap = (TpIndexMetaPage)PageGetContents(BufferGetPage(buf));
+	if (metap->magic != TP_METAPAGE_MAGIC ||
+		metap->version != TP_METAPAGE_VERSION)
+		elog(ERROR, "expected a current BM25 metapage");
+	root = metap->level_heads[0];
+	UnlockReleaseBuffer(buf);
+	if (root == InvalidBlockNumber)
+		elog(ERROR, "expected a level-0 segment");
+
+	buf = ReadBuffer(index, root);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	header = (TpSegmentHeader *)PageGetContents(BufferGetPage(buf));
+	if (header->magic != TP_SEGMENT_MAGIC ||
+		header->version != TP_SEGMENT_FORMAT_VERSION || header->num_pages < 2)
+		elog(ERROR, "expected a current multi-page segment");
+	page_index = header->page_index;
+	UnlockReleaseBuffer(buf);
+
+	buf = ReadBuffer(index, page_index);
+	LockBuffer(buf, BUFFER_LOCK_SHARE);
+	result = ((BlockNumber *)((char *)BufferGetPage(buf) +
+							  SizeOfPageHeaderData))[1];
+	UnlockReleaseBuffer(buf);
+	index_close(index, AccessShareLock);
+	PG_RETURN_INT64((int64)result);
+}
+
+/* Contents prefix of a retired memtable page with an old horizon. */
+Datum
+pg_textsearch_test_retired_header(PG_FUNCTION_ARGS)
+{
+	bytea				 *result = palloc0(VARHDRSZ +
+											sizeof(TpMemtablePageHeader));
+	TpMemtablePageHeader *hdr	 = (TpMemtablePageHeader *)VARDATA(result);
+
+	SET_VARSIZE(result, VARHDRSZ + sizeof(TpMemtablePageHeader));
+	hdr->magic		= TP_MEMTABLE_PAGE_MAGIC;
+	hdr->version	= TP_MEMTABLE_PAGE_VERSION;
+	hdr->flags		= TP_MEMTABLE_PAGE_FLAG_DEAD;
+	hdr->next_block = InvalidBlockNumber;
+	hdr->dead_fxid	= FullTransactionIdFromEpochAndXid(
+			 0, FirstNormalTransactionId);
+	PG_RETURN_BYTEA_P(result);
+}
+
+/* Replace the start of a page's contents and return the previous bytes. */
+Datum
+pg_textsearch_test_swap_page_prefix(PG_FUNCTION_ARGS)
+{
+	BlockNumber		  blkno	 = (BlockNumber)PG_GETARG_INT64(1);
+	bytea			 *prefix = PG_GETARG_BYTEA_PP(2);
+	Size			  len	 = VARSIZE_ANY_EXHDR(prefix);
+	bytea			 *old;
+	Relation		  index;
+	Buffer			  buf;
+	GenericXLogState *state;
+	Page			  page;
+
+	if (!superuser())
+		elog(ERROR, "must be superuser to modify index pages");
+	if (len == 0 || len > BLCKSZ - MAXALIGN(SizeOfPageHeaderData))
+		elog(ERROR, "invalid page prefix length");
+
+	index = index_open(PG_GETARG_OID(0), AccessExclusiveLock);
+	if (blkno == TP_METAPAGE_BLKNO ||
+		blkno >= RelationGetNumberOfBlocks(index))
+		elog(ERROR, "invalid index block %u", blkno);
+	buf = ReadBuffer(index, blkno);
+	LockBuffer(buf, BUFFER_LOCK_EXCLUSIVE);
+	old = palloc(VARHDRSZ + len);
+	SET_VARSIZE(old, VARHDRSZ + len);
+	memcpy(VARDATA(old), PageGetContents(BufferGetPage(buf)), len);
+
+	state = GenericXLogStart(index);
+	page  = GenericXLogRegisterBuffer(state, buf, GENERIC_XLOG_FULL_IMAGE);
+	memcpy(PageGetContents(page), VARDATA_ANY(prefix), len);
+	GenericXLogFinish(state);
+	UnlockReleaseBuffer(buf);
+	index_close(index, AccessExclusiveLock);
+	PG_RETURN_BYTEA_P(old);
+}
+
+Datum
+pg_textsearch_test_page_free_space(PG_FUNCTION_ARGS)
+{
+	Relation index = index_open(PG_GETARG_OID(0), AccessShareLock);
+	Size	 avail;
+
+	avail = GetRecordedFreeSpace(index, (BlockNumber)PG_GETARG_INT64(1));
+	index_close(index, AccessShareLock);
+	PG_RETURN_INT32((int32)avail);
 }
 
 Datum

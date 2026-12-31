@@ -83,3 +83,25 @@ CREATE FUNCTION pg_textsearch_test_attach_vacuum_total_len(
 RETURNS void
 AS 'MODULE_PATHNAME', 'pg_textsearch_test_attach_vacuum_total_len'
 LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_segment_data_page(idx regclass)
+RETURNS bigint
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_segment_data_page'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_retired_header()
+RETURNS bytea
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_retired_header'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_swap_page_prefix(
+    idx regclass, blkno bigint, prefix bytea)
+RETURNS bytea
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_swap_page_prefix'
+LANGUAGE C STRICT PARALLEL UNSAFE;
+
+CREATE FUNCTION pg_textsearch_test_page_free_space(
+    idx regclass, blkno bigint)
+RETURNS integer
+AS 'MODULE_PATHNAME', 'pg_textsearch_test_page_free_space'
+LANGUAGE C STRICT PARALLEL UNSAFE;
