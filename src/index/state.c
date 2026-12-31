@@ -1387,6 +1387,8 @@ tp_bulk_load_spill_check(void)
 {
 	HASH_SEQ_STATUS		  status;
 	LocalStateCacheEntry *entry;
+	List				 *candidates = NIL;
+	ListCell			 *lc;
 
 	/* Standby is read-only; spill is primary-only. */
 	if (RecoveryInProgress())
@@ -1398,19 +1400,25 @@ tp_bulk_load_spill_check(void)
 	if (tp_bulk_load_threshold <= 0)
 		return;
 
-	/* Iterate through all cached local states */
+	/*
+	 * Pick candidates from backend-local data only.  Another session may
+	 * have dropped an index since this transaction last locked it (for
+	 * example after ROLLBACK TO SAVEPOINT), freeing its shared state.
+	 */
 	hash_seq_init(&status, local_state_cache);
 	while ((entry = (LocalStateCacheEntry *)hash_seq_search(&status)) != NULL)
 	{
-		TpLocalIndexState *local_state = entry->local_state;
+		if (entry->local_state != NULL &&
+			entry->local_state->terms_added_this_xact >=
+					tp_bulk_load_threshold)
+			candidates = lappend_oid(candidates, entry->index_oid);
+	}
+
+	foreach (lc, candidates)
+	{
+		Oid				   index_oid = lfirst_oid(lc);
+		TpLocalIndexState *local_state;
 		Relation		   index_rel;
-
-		if (!local_state || !local_state->shared)
-			continue;
-
-		/* Check bulk load threshold */
-		if (local_state->terms_added_this_xact < tp_bulk_load_threshold)
-			continue;
 
 		/*
 		 * Open the relation before the spill helper takes either the
@@ -1418,14 +1426,21 @@ tp_bulk_load_spill_check(void)
 		 * held on entry because per-operation locking releases after each
 		 * insert.
 		 */
-		index_rel = try_index_open(
-				local_state->shared->index_oid, RowExclusiveLock);
+		index_rel = try_index_open(index_oid, RowExclusiveLock);
 		if (index_rel == NULL)
 			continue;
 
-		tp_spill_memtable_if_needed(index_rel, local_state, 0);
+		/* With the lock held, use the wrapper only if it is still current. */
+		entry = hash_search(local_state_cache, &index_oid, HASH_FIND, NULL);
+		local_state = entry != NULL ? entry->local_state : NULL;
+		if (local_state != NULL && local_state->shared != NULL &&
+			local_state->shared_dp ==
+					tp_registry_lookup_dsa(
+							tp_registry_key(MyDatabaseId, index_oid)))
+			tp_spill_memtable_if_needed(index_rel, local_state, 0);
 		index_close(index_rel, RowExclusiveLock);
 	}
+	list_free(candidates);
 }
 
 /*
