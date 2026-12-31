@@ -328,6 +328,74 @@ LIMIT 0;
 -------+-------
 (0 rows)
 
+-- A large LIMIT or OFFSET must not size the first ranked batch directly.
+SET pg_textsearch.log_scores = false;
+CREATE FUNCTION pg_temp.large_limit_check(with_offset boolean)
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    c refcursor;
+    first_id integer;
+    scan_bytes bigint;
+    actual integer[];
+    expected integer[];
+BEGIN
+    IF with_offset THEN
+        OPEN c FOR
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1 OFFSET 1000000;
+    ELSE
+        OPEN c FOR
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1000000;
+    END IF;
+    FETCH c INTO first_id;
+    SELECT coalesce(sum(total_bytes), 0) INTO scan_bytes
+    FROM pg_backend_memory_contexts
+    WHERE name LIKE 'Tapir%';
+    CLOSE c;
+
+    IF scan_bytes >= 16 * 1024 * 1024 THEN
+        RETURN false;
+    END IF;
+
+    IF with_offset THEN
+        SELECT ARRAY(
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1 OFFSET 100000000
+        ) INTO actual;
+        RETURN actual = ARRAY[]::integer[];
+    END IF;
+
+    SELECT ARRAY(
+        SELECT id FROM limit_test
+        ORDER BY content <@> to_bm25query('database', 'limit_test_idx')
+        LIMIT 100000000
+    ) INTO actual;
+    SELECT ARRAY(
+        SELECT id FROM limit_test
+        ORDER BY content <@> to_bm25query('database', 'limit_test_idx')
+    ) INTO expected;
+    RETURN actual = expected;
+END;
+$$;
+SELECT pg_temp.large_limit_check(false) AS large_limit_batch_bounded;
+ large_limit_batch_bounded 
+---------------------------
+ t
+(1 row)
+
+SELECT pg_temp.large_limit_check(true) AS large_offset_batch_bounded;
+ large_offset_batch_bounded 
+----------------------------
+ t
+(1 row)
+
 -- Cleanup
 DROP TABLE limit_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

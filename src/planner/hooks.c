@@ -6863,9 +6863,11 @@ tp_attach_seed_hint(
 		return;
 	if (!tp_ranked_indexquals_are_exact(scan))
 		return;
-	/* A large Boolean LIMIT can grow through the usual executor backoff. */
-	if (scan->indexqual != NIL)
-		k = Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
+	/*
+	 * Cap the first batch; a larger LIMIT grows through the usual executor
+	 * backoff instead of allocating its whole batch up front.
+	 */
+	k	= Min(k, TP_MAX_INITIAL_QUERY_LIMIT);
 	rte = rt_fetch(scan->scan.scanrelid, rtable);
 	if (rte == NULL || !OidIsValid(rte->relid))
 		return;
