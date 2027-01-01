@@ -3,6 +3,29 @@
 
 CREATE EXTENSION IF NOT EXISTS pg_textsearch;
 
+-- VACUUM marks a deleted row dead only once no snapshot can still see it.
+-- Each DELETE below is followed by a wait, so its VACUUM sees the rows dead.
+-- A backend such as an autovacuum worker running ANALYZE, whose xmin or
+-- running XID is not newer than the deleting transaction, holds it back.
+CREATE FUNCTION vacuum_ext_wait_for_horizon(deleter xid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleter) OR
+                   age(backend_xid) >= age(deleter)));
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+
 -- =============================================================================
 -- Test 1: Vacuum with segments present
 -- =============================================================================
@@ -19,7 +42,11 @@ FROM generate_series(1, 200) AS i;
 SELECT bm25_spill_index('vacuum_seg_idx');
 
 -- Delete half the documents
+BEGIN;
 DELETE FROM vacuum_seg_test WHERE id <= 100;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 
 -- VACUUM with segments on disk
 VACUUM vacuum_seg_test;
@@ -73,7 +100,11 @@ VACUUM vacuum_empty_test;
 
 -- Insert one doc, delete it, vacuum
 INSERT INTO vacuum_empty_test (content) VALUES ('single document');
+BEGIN;
 DELETE FROM vacuum_empty_test;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM vacuum_empty_test;
 
 DROP TABLE vacuum_empty_test;
@@ -92,7 +123,11 @@ SELECT 'bulk delete test term' || (i % 10) || ' document ' || i
 FROM generate_series(1, 50) AS i;
 
 -- Delete most of them
+BEGIN;
 DELETE FROM vacuum_bulk_test WHERE id > 5;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 
 -- Vacuum to clean up memtable entries
 VACUUM vacuum_bulk_test;
@@ -325,7 +360,11 @@ SELECT 'beta common term doc ' || i FROM generate_series(51, 100) AS i;
 SELECT bm25_spill_index('l0_total_len_idx');
 
 -- Wipe every row that went into segment 2, then VACUUM to drop it.
+BEGIN;
 DELETE FROM l0_total_len_test WHERE id > 50;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM l0_total_len_test;
 
 -- total_len must reflect only the surviving segment's tokens.  The
@@ -387,7 +426,11 @@ SELECT bm25_summarize_index('merge_long_idx') ~ E'L1 Segment'
 -- header was 60 × 96 = 5760 (quantized), leaving 240 phantom tokens
 -- that would bias avg_doc_len for any surviving docs and persist
 -- across the next tp_sync_metapage_stats.
+BEGIN;
 DELETE FROM merge_long_docs;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM merge_long_docs;
 
 WITH summary AS (
@@ -437,7 +480,11 @@ SELECT 'two beta common term doc ' || i FROM generate_series(31, 60) AS i;
 SELECT bm25_spill_index('merge_drop_idx');
 
 -- Delete half the rows and VACUUM to flip dead bits in the two L0s.
+BEGIN;
 DELETE FROM merge_drop_dead WHERE id % 2 = 0;
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM merge_drop_dead;
 
 -- Third spill triggers compaction (segments_per_level=3); merge
@@ -536,7 +583,11 @@ SELECT field_id || ':' || populated_docs || ':' || total_tokens
 FROM bm25_test_metapage_fields('vacuum_multi_idx')
 ORDER BY field_id;
 
+BEGIN;
 DELETE FROM vacuum_multi WHERE id IN (2, 5, 6);
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
+COMMIT;
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM vacuum_multi;
 
 -- Segment A survives with a bitset flip (no header shrinkage), segment B
@@ -582,28 +633,6 @@ SET pg_textsearch.segments_per_level = 64;
 \a
 \t
 
--- VACUUM marks a deleted row dead only once no snapshot can still see it.
--- A backend such as an autovacuum worker running ANALYZE, whose xmin or
--- running XID is not newer than the deleting transaction, holds it back.
-CREATE FUNCTION vacuum_dense_wait_for_horizon(deleter xid) RETURNS void
-LANGUAGE plpgsql AS $$
-DECLARE
-    deadline timestamptz := clock_timestamp() + interval '60 seconds';
-BEGIN
-    LOOP
-        PERFORM pg_stat_clear_snapshot();
-        EXIT WHEN NOT EXISTS (
-            SELECT FROM pg_stat_activity
-            WHERE pid <> pg_backend_pid()
-              AND (age(backend_xmin) >= age(deleter) OR
-                   age(backend_xid) >= age(deleter)));
-        IF clock_timestamp() > deadline THEN
-            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
-        END IF;
-        PERFORM pg_sleep(0.05);
-    END LOOP;
-END $$;
-
 CREATE TABLE vacuum_dense (id integer PRIMARY KEY, content text);
 CREATE INDEX vacuum_dense_idx ON vacuum_dense USING bm25 (
     content text_bm25_ops (text_config = 'english')
@@ -625,9 +654,9 @@ ORDER BY field_id;
 
 BEGIN;
 DELETE FROM vacuum_dense WHERE id IN (3, 4);
-SELECT pg_current_xact_id()::xid AS vacuum_dense_deleter \gset
+SELECT pg_current_xact_id()::xid AS vacuum_ext_deleter \gset
 COMMIT;
-SELECT vacuum_dense_wait_for_horizon(:'vacuum_dense_deleter');
+SELECT vacuum_ext_wait_for_horizon(:'vacuum_ext_deleter');
 VACUUM vacuum_dense;
 
 -- The second segment is gone, so the dense field-zero counters must follow
@@ -645,7 +674,7 @@ SELECT bm25_summarize_index('vacuum_dense_idx') ~ E'total_docs: 2\n'
 
 RESET pg_textsearch.segments_per_level;
 DROP TABLE vacuum_dense;
-DROP FUNCTION vacuum_dense_wait_for_horizon(xid);
 
 -- Clean up
+DROP FUNCTION vacuum_ext_wait_for_horizon(xid);
 DROP EXTENSION pg_textsearch CASCADE;
