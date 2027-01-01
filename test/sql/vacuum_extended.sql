@@ -582,6 +582,28 @@ SET pg_textsearch.segments_per_level = 64;
 \a
 \t
 
+-- VACUUM marks a deleted row dead only once no snapshot can still see it.
+-- A backend such as an autovacuum worker running ANALYZE, whose xmin or
+-- running XID is not newer than the deleting transaction, holds it back.
+CREATE FUNCTION vacuum_dense_wait_for_horizon(deleter xid) RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE
+    deadline timestamptz := clock_timestamp() + interval '60 seconds';
+BEGIN
+    LOOP
+        PERFORM pg_stat_clear_snapshot();
+        EXIT WHEN NOT EXISTS (
+            SELECT FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+              AND (age(backend_xmin) >= age(deleter) OR
+                   age(backend_xid) >= age(deleter)));
+        IF clock_timestamp() > deadline THEN
+            RAISE EXCEPTION 'a backend held the cleanup horizon for 60 s';
+        END IF;
+        PERFORM pg_sleep(0.05);
+    END LOOP;
+END $$;
+
 CREATE TABLE vacuum_dense (id integer PRIMARY KEY, content text);
 CREATE INDEX vacuum_dense_idx ON vacuum_dense USING bm25 (
     content text_bm25_ops (text_config = 'english')
@@ -601,7 +623,11 @@ SELECT field_id || ':' || populated_docs || ':' || total_tokens
 FROM bm25_test_metapage_fields('vacuum_dense_idx')
 ORDER BY field_id;
 
+BEGIN;
 DELETE FROM vacuum_dense WHERE id IN (3, 4);
+SELECT pg_current_xact_id()::xid AS vacuum_dense_deleter \gset
+COMMIT;
+SELECT vacuum_dense_wait_for_horizon(:'vacuum_dense_deleter');
 VACUUM vacuum_dense;
 
 -- The second segment is gone, so the dense field-zero counters must follow
@@ -619,6 +645,7 @@ SELECT bm25_summarize_index('vacuum_dense_idx') ~ E'total_docs: 2\n'
 
 RESET pg_textsearch.segments_per_level;
 DROP TABLE vacuum_dense;
+DROP FUNCTION vacuum_dense_wait_for_horizon(xid);
 
 -- Clean up
 DROP EXTENSION pg_textsearch CASCADE;
