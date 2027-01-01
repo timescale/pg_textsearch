@@ -156,7 +156,8 @@ DROP TABLE merge_nested_full CASCADE;
 -- The completion point raises a distinct error if the in-read check is absent.
 SET pg_textsearch.memtable_pages_threshold = 0;
 SET pg_textsearch.bulk_load_threshold = 0;
-CREATE TABLE merge_cancel (id integer PRIMARY KEY, content text);
+CREATE TABLE merge_cancel (id integer PRIMARY KEY, content text)
+  WITH (autovacuum_enabled = off);
 CREATE INDEX merge_cancel_idx ON merge_cancel USING bm25(content)
   WITH (text_config='simple', compaction='manual');
 
@@ -169,6 +170,7 @@ SELECT n, 'cancel merge document'
 FROM generate_series(20001, 40000) n;
 SELECT bm25_spill_index('merge_cancel_idx') > 0 AS second_source;
 
+SELECT bm25_level_counts('merge_cancel_idx') AS merge_cancel_levels \gset
 SELECT pg_textsearch_test_attach_cancel('pg-textsearch-segment-read');
 SELECT injection_points_attach(
            'pg-textsearch-segment-read-complete', 'error');
@@ -185,8 +187,7 @@ END
 $$;
 SELECT injection_points_detach('pg-textsearch-segment-read');
 SELECT injection_points_detach('pg-textsearch-segment-read-complete');
-SELECT bm25_level_counts('merge_cancel_idx') =
-           ARRAY[2, 0, 0, 0, 0, 0, 0, 0]
+SELECT bm25_level_counts('merge_cancel_idx') = :'merge_cancel_levels'
        AS canceled_merge_preserved_sources;
 
 DROP TABLE merge_cancel CASCADE;
