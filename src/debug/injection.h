@@ -76,11 +76,13 @@
 #if PG_VERSION_NUM >= 180000
 #define TP_INJECTION_POINT(name)		INJECTION_POINT(name, NULL)
 #define TP_INJECTION_POINT_CACHED(name) INJECTION_POINT_CACHED(name, NULL)
+#define TP_INJECTION_POINT_LOAD(name)	INJECTION_POINT_LOAD(name)
 #else
+/* PG17 has no separate load/cached forms; run the point directly. */
 #define TP_INJECTION_POINT(name)		INJECTION_POINT(name)
-#define TP_INJECTION_POINT_CACHED(name) INJECTION_POINT_CACHED(name)
+#define TP_INJECTION_POINT_CACHED(name) INJECTION_POINT(name)
+#define TP_INJECTION_POINT_LOAD(name)	((void)0)
 #endif
-#define TP_INJECTION_POINT_LOAD(name) INJECTION_POINT_LOAD(name)
 
 typedef struct TpInjectionCondition
 {
