@@ -910,6 +910,16 @@ tp_spill_memtable(PG_FUNCTION_ARGS)
 	/* Open the index */
 	index_rel = index_open(index_oid, RowExclusiveLock);
 
+	if (index_rel->rd_index == NULL || !index_rel->rd_index->indisready ||
+		!index_rel->rd_index->indisvalid || !index_rel->rd_index->indislive)
+	{
+		index_close(index_rel, RowExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("index \"%s\" is not ready for explicit spill",
+						index_name)));
+	}
+
 	/* Get index state */
 	index_state = tp_get_local_index_state(RelationGetRelid(index_rel));
 	if (!index_state)

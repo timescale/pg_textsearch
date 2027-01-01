@@ -157,6 +157,15 @@ SQL
 CLIENT_PID=$!
 wait_for_sleep build-cancel-cic
 
+if PGAPPNAME=build-cancel-spill \
+    sql >"${TEST_DIR}/spill.out" 2>&1 \
+    -c "SELECT bm25_spill_index('cic_docs_idx');"; then
+    fail "explicit spill was accepted while the concurrent build was running"
+fi
+grep -Fq 'index "cic_docs_idx" is not ready for explicit spill' \
+    "${TEST_DIR}/spill.out" ||
+    fail "explicit spill did not report the concurrent build"
+
 PGAPPNAME=build-cancel-compact sql >"${TEST_DIR}/compact.out" 2>&1 <<'SQL' &
 SELECT bm25_compact('cic_docs_idx'::regclass);
 SQL
