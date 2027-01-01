@@ -1,7 +1,9 @@
 -- The planner-only scorer overloads take an internal argument, which SQL
 -- can still supply as NULL through an XMLTABLE column.  Their optional
 -- trailing arguments must be checked before use.  Without XML support
--- the XMLTABLE call itself is rejected (scorer_arguments_1.out).
+-- the XMLTABLE call itself is rejected (scorer_arguments_1.out).  Newer
+-- XML-enabled releases reject internal XMLTABLE columns during parse
+-- analysis instead (scorer_arguments_2.out).
 CREATE EXTENSION IF NOT EXISTS pg_textsearch;
 CREATE TABLE scorer_args (id int, body text);
 INSERT INTO scorer_args VALUES (1, 'hello world'), (2, 'other words');
