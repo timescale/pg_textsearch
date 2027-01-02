@@ -122,6 +122,7 @@ REGRESS += multi_field
 REGRESS += row_score
 REGRESS += multi_field_dml
 REGRESS += multi_field_ranking
+REGRESS += scorer_arguments
 REGRESS += multi_field_gold
 REGRESS += opclass_options_upgrade
 # Relies on check_stack_depth(), which the sanitizer builds disable.
