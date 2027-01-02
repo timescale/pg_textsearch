@@ -125,6 +125,10 @@ REGRESS += multi_field_dml
 REGRESS += multi_field_ranking
 REGRESS += multi_field_gold
 REGRESS += opclass_options_upgrade
+# Relies on check_stack_depth(), which the sanitizer builds disable.
+ifndef SKIP_STACK_DEPTH_TESTS
+REGRESS += boolean_depth
+endif
 REGRESS_OPTS = --inputdir=test --outputdir=test
 
 PG_CONFIG ?= pg_config

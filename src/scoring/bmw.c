@@ -2864,11 +2864,11 @@ score_filtered_bmw(
 				ereport(ERROR,
 						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 						 errmsg("BM25 Boolean queries support at most %d "
-								"exact term operands",
+								"exact or prefix term operands",
 								TP_BOOLEAN_MAX_EXACT_OPERANDS),
 						 errdetail(
 								 "The filters of this query contain %d "
-								 "exact term operands.",
+								 "exact or prefix term operands.",
 								 filter_operands)));
 		}
 	}

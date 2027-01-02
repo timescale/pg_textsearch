@@ -1,0 +1,13 @@
+--- a/test/expected/multi_field_ranking.out
++++ b/test/expected/multi_field_ranking.out
+@@ -1690,8 +1690,8 @@
+ SELECT *
+ FROM bm25_test_score_fields_bmw('mf_filter_empty_idx','0:1:alpha',1,
+     repeat('1:alpha;',65534) || '1:alpha');
+-ERROR:  BM25 Boolean queries support at most 64 exact term operands
+-DETAIL:  The filters of this query contain 65 exact term operands.
++ERROR:  BM25 Boolean queries support at most 64 exact or prefix term operands
++DETAIL:  The filters of this query contain 65 exact or prefix term operands.
+ SELECT * FROM bm25_test_score_fields('mf_filter_empty_idx',
+     repeat('0:1:alpha;',65535) || '0:1:alpha',1);
+ ERROR:  bm25 scoring query supports at most 65535 clauses

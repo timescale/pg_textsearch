@@ -239,7 +239,12 @@ tp_boolean_extract_terms(TSQuery query)
 	memset(&state, 0, sizeof(state));
 	state.query = query;
 	/* Reject oversized lists before allocation and the O(N^2) dedup scan. */
-	state.exact_operand_count = tp_boolean_query_exact_operand_count(query);
+	for (int i = 0; i < query->size; i++)
+	{
+		if (items[i].type == QI_VAL && !items[i].qoperand.prefix &&
+			items[i].qoperand.weight == 0)
+			state.exact_operand_count++;
+	}
 	if (state.exact_operand_count > TP_BOOLEAN_MAX_EXACT_OPERANDS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
@@ -293,6 +298,10 @@ tp_boolean_extract_terms(TSQuery query)
 	return state;
 }
 
+/*
+ * Operands that open segment iterators: exact terms, and prefixes, which can
+ * expand to many.  Weighted operands open none, as they are left to the heap.
+ */
 int
 tp_boolean_query_exact_operand_count(TSQuery query)
 {
@@ -301,8 +310,8 @@ tp_boolean_query_exact_operand_count(TSQuery query)
 
 	for (int i = 0; i < query->size; i++)
 	{
-		if (items[i].type == QI_VAL && !items[i].qoperand.prefix &&
-			items[i].qoperand.weight == 0)
+		if (items[i].type == QI_VAL &&
+			(items[i].qoperand.prefix || items[i].qoperand.weight == 0))
 			count++;
 	}
 
@@ -658,13 +667,17 @@ tp_boolean_create_prefix_stream(
 }
 
 static TpBooleanCandidateStream *
-tp_boolean_create_candidate_stream(
+tp_boolean_create_candidate_stream_bounded(
 		TpBooleanEvalState *state,
 		TpSegmentReader	   *reader,
 		QueryItem		   *item,
-		bool				unordered_prefixes)
+		bool				unordered_prefixes,
+		int				   *prefix_budget)
 {
 	TpBooleanCandidateStream *stream;
+
+	check_stack_depth();
+	CHECK_FOR_INTERRUPTS();
 
 	if (item->type == QI_VAL)
 	{
@@ -672,12 +685,17 @@ tp_boolean_create_candidate_stream(
 		const char	 *lexeme  = GETOPERAND(state->query) + operand->distance;
 
 		if (operand->prefix)
+		{
+			if (*prefix_budget == 0)
+				return tp_boolean_create_all_stream(reader);
+			(*prefix_budget)--;
 			return tp_boolean_create_prefix_stream(
 					reader,
 					state->field_id,
 					lexeme,
 					operand->length,
 					unordered_prefixes);
+		}
 
 		if (operand->weight != 0)
 			return tp_boolean_create_all_stream(reader);
@@ -705,13 +723,20 @@ tp_boolean_create_candidate_stream(
 		return tp_boolean_create_all_stream(reader);
 
 	{
-		TpBooleanCandidateStream *right = tp_boolean_create_candidate_stream(
-				state, reader, item + 1, unordered_prefixes);
-		TpBooleanCandidateStream *left = tp_boolean_create_candidate_stream(
-				state,
-				reader,
-				item + item->qoperator.left,
-				unordered_prefixes);
+		TpBooleanCandidateStream *right =
+				tp_boolean_create_candidate_stream_bounded(
+						state,
+						reader,
+						item + 1,
+						unordered_prefixes,
+						prefix_budget);
+		TpBooleanCandidateStream *left =
+				tp_boolean_create_candidate_stream_bounded(
+						state,
+						reader,
+						item + item->qoperator.left,
+						unordered_prefixes,
+						prefix_budget);
 
 		if (item->qoperator.oper == OP_AND ||
 			item->qoperator.oper == OP_PHRASE)
@@ -737,6 +762,20 @@ tp_boolean_create_candidate_stream(
 
 		return tp_boolean_create_union_stream(reader, left, right);
 	}
+}
+
+static TpBooleanCandidateStream *
+tp_boolean_create_candidate_stream(
+		TpBooleanEvalState *state,
+		TpSegmentReader	   *reader,
+		QueryItem		   *item,
+		bool				unordered_prefixes)
+{
+	int prefix_budget = TP_BOOLEAN_MAX_EXACT_OPERANDS -
+						state->exact_operand_count;
+
+	return tp_boolean_create_candidate_stream_bounded(
+			state, reader, item, unordered_prefixes, &prefix_budget);
 }
 
 static bool
@@ -768,6 +807,7 @@ tp_boolean_candidate_stream_next(
 		TpBooleanCandidateStream *left	= stream->state.union_stream.left;
 		TpBooleanCandidateStream *right = stream->state.union_stream.right;
 
+		check_stack_depth();
 		if (!stream->state.union_stream.left_loaded)
 		{
 			stream->state.union_stream.left_valid =
@@ -861,6 +901,7 @@ tp_boolean_free_candidate_stream(TpBooleanCandidateStream *stream)
 	if (stream == NULL)
 		return;
 
+	check_stack_depth();
 	if (stream->kind == TP_BOOLEAN_CANDIDATE_TERM &&
 		stream->state.term.initialized)
 		tp_segment_posting_iterator_free(&stream->state.term.iterator);

@@ -121,7 +121,8 @@ case "$OLD_VERSION" in
     patches=(ranked-boolean-generic-plan unordered-ties)
     ;;
   1.7.0)
-    patches=(unordered-ties unordered-ties-1.7.0 query-term-limit-1.7.0)
+    patches=(unordered-ties unordered-ties-1.7.0 query-term-limit-1.7.0
+             operand-limit-1.7.0)
     ;;
   *)
     echo "Unsupported historical suite: $OLD_VERSION" >&2
