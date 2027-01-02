@@ -53,4 +53,28 @@ COMMIT;
 -- Table should be gone now
 SELECT * FROM t_ocd; -- expect error
 
+-- A cursor's standalone scorer must refresh after an in-place index rebuild.
+\pset format unaligned
+BEGIN;
+CREATE TEMP TABLE t_truncate (body text);
+INSERT INTO t_truncate VALUES ('alpha');
+CREATE INDEX t_truncate_idx ON t_truncate USING bm25(body)
+    WITH (text_config = 'simple');
+DECLARE t_truncate_scores CURSOR FOR
+SELECT n,
+       round(bm25_text_bm25query_score(
+                 'alpha', to_bm25query('alpha', 't_truncate_idx'))::numeric,
+             4) AS score
+FROM generate_series(1, 2) n;
+FETCH 1 FROM t_truncate_scores;
+TRUNCATE t_truncate;
+INSERT INTO t_truncate
+SELECT CASE WHEN n = 1 THEN 'alpha' ELSE 'beta' END
+FROM generate_series(1, 10) n;
+FETCH 1 FROM t_truncate_scores;
+CLOSE t_truncate_scores;
+COMMIT;
+DROP TABLE t_truncate;
+\pset format aligned
+
 DROP EXTENSION pg_textsearch CASCADE;

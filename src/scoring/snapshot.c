@@ -22,6 +22,7 @@ typedef struct TpScoringIndex
 {
 	Oid					   index_oid;
 	RelFileLocator		   locator;
+	uint64				   rebuild_generation;
 	TpScoringSnapshot	   snapshot;
 	struct TpScoringIndex *next;
 } TpScoringIndex;
@@ -156,10 +157,16 @@ tp_scoring_snapshot_get(
 	TpDataSource	   *source;
 	TpLocalIndexState  *state;
 	const char		   *no_terms = NULL;
+	uint64				rebuild_generation;
 	int64				total_docs;
 
 	if (initial_source != NULL)
 		*initial_source = NULL;
+	state = tp_get_local_index_state(RelationGetRelid(index));
+	if (state == NULL)
+		elog(ERROR, "could not get BM25 index state");
+	rebuild_generation = pg_atomic_read_u64(
+			&state->shared->rebuild_generation);
 	for (statement = statements; statement; statement = statement->next)
 		if (statement->context == context)
 			break;
@@ -175,22 +182,23 @@ tp_scoring_snapshot_get(
 	}
 	for (entry = statement->indexes; entry; entry = entry->next)
 		if (entry->index_oid == RelationGetRelid(index) &&
-			RelFileLocatorEquals(entry->locator, index->rd_locator))
+			RelFileLocatorEquals(entry->locator, index->rd_locator) &&
+			entry->rebuild_generation == rebuild_generation)
 			return &entry->snapshot;
 
 	/* Exclude concurrent physical rewrites between standalone calls. */
 	LockRelationOid(RelationGetRelid(index), AccessShareLock);
-	state = tp_get_local_index_state(RelationGetRelid(index));
-	if (state == NULL)
-		elog(ERROR, "could not get BM25 index state");
+	rebuild_generation = pg_atomic_read_u64(
+			&state->shared->rebuild_generation);
 
-	old						 = MemoryContextSwitchTo(context);
-	entry					 = palloc0(sizeof(*entry));
-	entry->index_oid		 = RelationGetRelid(index);
-	entry->locator			 = index->rd_locator;
-	entry->snapshot.serial	 = ++next_serial;
-	entry->snapshot.recovery = RecoveryInProgress();
-	entry->snapshot.graph	 = tp_segment_graph_snapshot_create(index);
+	old						  = MemoryContextSwitchTo(context);
+	entry					  = palloc0(sizeof(*entry));
+	entry->index_oid		  = RelationGetRelid(index);
+	entry->locator			  = index->rd_locator;
+	entry->rebuild_generation = rebuild_generation;
+	entry->snapshot.serial	  = ++next_serial;
+	entry->snapshot.recovery  = RecoveryInProgress();
+	entry->snapshot.graph	  = tp_segment_graph_snapshot_create(index);
 	MemoryContextSwitchTo(old);
 
 	source = tp_memtable_source_create_for_snapshot(

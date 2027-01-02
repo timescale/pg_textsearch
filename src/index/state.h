@@ -216,6 +216,14 @@ typedef struct TpSharedIndexState
 	 * generation tracking is sufficient.
 	 */
 	pg_atomic_uint64 spill_generation;
+
+	/*
+	 * Completed index-build generation.  Unlike spill_generation, this
+	 * changes only when ambuild or ambuildempty replaces index storage, so
+	 * executor-scoped scoring snapshots can survive ordinary spills while
+	 * rejecting block numbers captured before an in-place rebuild.
+	 */
+	pg_atomic_uint64 rebuild_generation;
 } TpSharedIndexState;
 
 /*
