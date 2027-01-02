@@ -1356,8 +1356,8 @@ RESET effective_cache_size;
 RESET max_parallel_workers_per_gather;
 RESET default_text_search_config;
 DROP TABLE boolean_sel;
--- Many prefix operands are bounded.  Runtime queries reach index
--- execution, so the limit applies there too.
+-- Runtime prefix operands beyond the iterator budget use heap rechecks.
+-- Compare the BM25 index scan with PostgreSQL's sequential scan.
 SET default_text_search_config = 'english';
 CREATE TABLE boolean_bounds (id integer, body text);
 INSERT INTO boolean_bounds
@@ -1368,13 +1368,24 @@ NOTICE:  BM25 index build started for relation boolean_bounds_idx
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 50 documents, avg_length=1.00
+SET enable_indexscan = off;
+SELECT array_agg(id ORDER BY id)::text AS ids
+FROM boolean_bounds
+WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
+               FROM generate_series(1, 65)) \gset seqscan_
+RESET enable_indexscan;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-SELECT count(*) FROM boolean_bounds
+SELECT array_agg(id ORDER BY id)::text = :'seqscan_ids'
+    AS runtime_prefix_matches_seqscan
+FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 65));
-ERROR:  BM25 Boolean queries support at most 64 exact or prefix term operands
-DETAIL:  Query contains 65 exact or prefix term operands.
+ runtime_prefix_matches_seqscan 
+--------------------------------
+ t
+(1 row)
+
 SELECT count(*) FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 64));
@@ -1383,6 +1394,13 @@ WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
     50
 (1 row)
 
+SELECT count(*) FROM boolean_bounds
+WHERE body @@ (
+    SELECT string_agg(format('word%s', i), ' | ')::tsquery
+    FROM generate_series(1, 65) AS i
+);
+ERROR:  BM25 Boolean queries support at most 64 exact term operands
+DETAIL:  Query contains 65 exact term operands.
 RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET default_text_search_config;

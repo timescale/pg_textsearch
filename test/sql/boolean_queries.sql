@@ -1005,22 +1005,35 @@ RESET max_parallel_workers_per_gather;
 RESET default_text_search_config;
 DROP TABLE boolean_sel;
 
--- Many prefix operands are bounded.  Runtime queries reach index
--- execution, so the limit applies there too.
+-- Runtime prefix operands beyond the iterator budget use heap rechecks.
+-- Compare the BM25 index scan with PostgreSQL's sequential scan.
 SET default_text_search_config = 'english';
 CREATE TABLE boolean_bounds (id integer, body text);
 INSERT INTO boolean_bounds
 SELECT i, 'word' || i FROM generate_series(1, 50) i;
 CREATE INDEX boolean_bounds_idx ON boolean_bounds
 USING bm25 (body) WITH (text_config = 'english');
+SET enable_indexscan = off;
+SELECT array_agg(id ORDER BY id)::text AS ids
+FROM boolean_bounds
+WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
+               FROM generate_series(1, 65)) \gset seqscan_
+RESET enable_indexscan;
 SET enable_seqscan = off;
 SET enable_bitmapscan = off;
-SELECT count(*) FROM boolean_bounds
+SELECT array_agg(id ORDER BY id)::text = :'seqscan_ids'
+    AS runtime_prefix_matches_seqscan
+FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 65));
 SELECT count(*) FROM boolean_bounds
 WHERE body @@ (SELECT string_agg('word:*', ' | ')::tsquery
                FROM generate_series(1, 64));
+SELECT count(*) FROM boolean_bounds
+WHERE body @@ (
+    SELECT string_agg(format('word%s', i), ' | ')::tsquery
+    FROM generate_series(1, 65) AS i
+);
 RESET enable_bitmapscan;
 RESET enable_seqscan;
 RESET default_text_search_config;
