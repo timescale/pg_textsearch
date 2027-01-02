@@ -332,8 +332,6 @@ tp_score_documents(
 				 (unsigned long)stats.docs_in_results);
 		}
 
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 
@@ -408,8 +406,6 @@ tp_score_documents(
 				 (unsigned long)stats.docs_in_results);
 		}
 
-		if (memtable_src != NULL)
-			tp_source_close(memtable_src);
 		return result_count;
 	}
 }
