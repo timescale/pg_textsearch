@@ -588,4 +588,43 @@ SELECT abs(((ARRAY[body]) <@>
 FROM tenant_docs WHERE tenant = 2 AND id = 1;
 
 DROP TABLE tenant_docs;
+-- A plain aggregate over a partitioned parent is one group, so a score in
+-- its arguments, its ORDER BY or HAVING adds no ungrouped column.  Empty
+-- input still returns the aggregate's single row.
+CREATE TABLE agg_parent (id int, body text) PARTITION BY RANGE (id);
+CREATE TABLE agg_p1 PARTITION OF agg_parent FOR VALUES FROM (0) TO (100);
+CREATE TABLE agg_p2 PARTITION OF agg_parent FOR VALUES FROM (100) TO (200);
+INSERT INTO agg_parent VALUES (1, 'hello world'), (150, 'hello there');
+CREATE INDEX agg_p1_idx ON agg_p1 USING bm25 (body)
+    WITH (text_config = 'english');
+SELECT string_agg(id::text, ','
+                  ORDER BY body <@> to_bm25query('hello', 'agg_p1_idx'))
+FROM agg_parent WHERE id < 0;
+SELECT count(*) FROM agg_parent WHERE id < 0
+HAVING min(body <@> to_bm25query('hello', 'agg_p1_idx')) IS NULL;
+SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
+FROM agg_parent WHERE id < 100;
+SET plan_cache_mode = force_generic_plan;
+PREPARE agg_leaf_score(int) AS
+SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
+FROM agg_parent WHERE id < $1;
+EXECUTE agg_leaf_score(100);
+DEALLOCATE agg_leaf_score;
+RESET plan_cache_mode;
+DROP TABLE agg_parent;
+
+-- A plain aggregate over an inheritance parent scores its input rows.
+CREATE TABLE agg_inh_parent (id int, body text);
+CREATE TABLE agg_inh_child () INHERITS (agg_inh_parent);
+INSERT INTO agg_inh_parent VALUES (1, 'hello world');
+INSERT INTO agg_inh_child VALUES (2, 'hello there');
+CREATE INDEX agg_inh_parent_idx ON agg_inh_parent USING bm25 (body)
+    WITH (text_config = 'english');
+CREATE INDEX agg_inh_child_idx ON agg_inh_child USING bm25 (body)
+    WITH (text_config = 'english');
+SELECT round(min(body <@>
+                 to_bm25query('hello', 'agg_inh_parent_idx'))::numeric, 4)
+FROM agg_inh_parent;
+DROP TABLE agg_inh_parent CASCADE;
+
 DROP EXTENSION pg_textsearch CASCADE;

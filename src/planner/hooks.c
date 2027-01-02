@@ -2205,6 +2205,7 @@ typedef struct PartitionScoreContext
 	bool  collecting_set;
 	bool  group_key;
 	bool  row_level;
+	bool  in_aggref;	  /* evaluated on an aggregate's input rows */
 	bool  rows_preserved; /* the sorted query keeps scanned rows */
 	/* the followed input is a VALUES entry or function, not a scan */
 	bool  reject_field_input;
@@ -3378,8 +3379,12 @@ tp_carry_partition_tableoid(PlannerInfo *root, RelOptInfo *rel)
 	if (rte->rtekind != RTE_RELATION || !rte->inh ||
 		(rte->relkind == RELKIND_PARTITIONED_TABLE
 				 ? !query_preserves_score_rows(root->parse) &&
-						   score_field_ungrouped(
-								   &context, NULL, TableOidAttributeNumber)
+						   ((root->parse->groupClause == NIL &&
+							 root->parse->groupingSets == NIL &&
+							 (root->parse->hasAggs ||
+							  root->parse->havingQual != NULL)) ||
+							score_field_ungrouped(
+									&context, NULL, TableOidAttributeNumber))
 				 : !has_subclass(rte->relid)))
 		return;
 
@@ -4499,6 +4504,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		/* lcons() extends a list in place, which later siblings would see. */
 		subcontext.query_stack = lcons(query, list_copy(context->query_stack));
 		subcontext.row_level   = false;
+		subcontext.in_aggref   = false;
 		subcontext.group_key   = false;
 		subcontext.scalar	   = false;
 		subcontext.window_scores		= NIL;
@@ -4519,6 +4525,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 
 		scalar.scalar = true;
 		scalar.row_level |= IsA(node, Aggref);
+		scalar.in_aggref |= IsA(node, Aggref);
 		return bind_partition_score_mutator(node, &scalar);
 	}
 	/*
@@ -4545,6 +4552,7 @@ bind_partition_score_mutator(Node *node, void *arg)
 		/* WHERE and JOIN quals are never projections of the sort key. */
 		rowcontext.scalar	 = true;
 		rowcontext.row_level = true;
+		rowcontext.in_aggref |= IsA(node, Aggref);
 		return bind_partition_score_mutator(node, &rowcontext);
 	}
 
@@ -4786,8 +4794,12 @@ bind_partition_score_mutator(Node *node, void *arg)
 		get_rel_relkind(query->index_oid) == RELKIND_INDEX &&
 		get_rel_relispartition(get_index_table_oid(query->index_oid)))
 	{
-		/* Validate a named leaf only after partition pruning has run. */
-		if (context->query != NULL)
+		/*
+		 * Validate a named leaf only after partition pruning has run.  An
+		 * aggregate's input has no per-row tableoid after grouping, so bind
+		 * its scores to the row's own tableoid here instead.
+		 */
+		if (context->query != NULL && !context->in_aggref)
 			return node;
 
 		table_oid = score_expression_table(
