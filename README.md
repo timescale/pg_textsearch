@@ -614,6 +614,21 @@ pg_durable must be installed in the same database as the BM25 index.
 Use `manual` compaction for indexes outside `pg_durable.database`.
 This restriction is expected to be lifted in a future version of pg_durable.
 
+Background workflows call pg_textsearch and pg_durable objects by
+schema-qualified name while running as the index owner. Install both
+extensions in schemas owned by a superuser or by the index owner, and do not
+grant `CREATE` on those schemas to other roles. Each background index owner
+needs `USAGE`, but not `CREATE`, on both schemas. On PostgreSQL 15 and later,
+`public` belongs to the database owner, so use a dedicated schema when other
+roles own background indexes. pg_textsearch cannot be moved to another schema
+after installation, so choose the schema up front:
+
+```sql
+CREATE SCHEMA bm25;
+CREATE EXTENSION pg_textsearch SCHEMA bm25;
+GRANT USAGE ON SCHEMA bm25 TO index_owner;
+```
+
 ```sql
 CREATE INDEX documents_bm25 ON documents USING bm25(content)
 WITH (
