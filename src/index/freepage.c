@@ -79,10 +79,11 @@ tp_record_free_index_page(Relation index, BlockNumber blk)
 	 * though a merge/vacuum may free many pages.  Same page-hole
 	 * convention as tp_tombstone_page_init.
 	 */
-	ph			   = (PageHeader)page;
-	ph->pd_lower   = BLCKSZ;
-	ph->pd_upper   = BLCKSZ;
-	ph->pd_special = BLCKSZ;
+	ph				 = (PageHeader)page;
+	ph->pd_lower	 = BLCKSZ;
+	ph->pd_upper	 = BLCKSZ;
+	ph->pd_special	 = BLCKSZ;
+	ph->pd_prune_xid = InvalidTransactionId;
 
 	GenericXLogFinish(state);
 	UnlockReleaseBuffer(buf);
