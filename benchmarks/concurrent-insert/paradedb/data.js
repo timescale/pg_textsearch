@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798787982468,
+  "lastUpdate": 1798874271923,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (ParadeDB)": [
@@ -16868,6 +16868,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "ParadeDB INSERT latency (c=8)",
             "value": 0.553,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ad56ffda9184c11de9691011b24c9884897e6ade",
+          "message": "Wait for ended holders of compaction locks instead of deferring (#682)\n\nPostgreSQL releases a committed transaction's locks one partition at a\ntime. A backend woken by the release of a committer's relation lock can\nstill find it holding a pg_textsearch compaction lock (per-index\nadmission, AM dependency, or lineage). Pre-commit lifecycle\nreconciliation took those locks conditionally and treated the miss as\ncontention. A REINDEX queued behind another managed REINDEX could\ntherefore defer reconciliation and leave the index without a current\nbackground-compaction workflow.\n\nThis is the intermittent `managed-compaction` CI failure `both REINDEX\nworkflows remain current: expected '1:1', got '0:0'`.\n\n**Fix:** when a conditional compaction lock fails, check the conflicting\nholders with `GetLockConflicts()`. If every holder has already ended its\ntransaction, the lock is about to be released, so retry briefly (bounded\nat about 1 s). A live holder still fails fast, preserving the no-wait\nguarantee.\n\n**Validation:**\n- Looped `test_cross_statement_reindex_lock_order` on one CPU core\n(PG18, pg_durable 0.2.8): 9/100 failures before the fix, 0/300 after.\n- Full `make test-durable` passes on PG18.\n- `make installcheck`: 98/98 on PG17 and PG18.\n\n---------\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-31T18:45:25Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/ad56ffda9184c11de9691011b24c9884897e6ade"
+        },
+        "date": 1798874181114,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ParadeDB INSERT TPS (c=1)",
+            "value": 2902.419487,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=1)",
+            "value": 0.345,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=2)",
+            "value": 5495.507367,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=2)",
+            "value": 0.364,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=4)",
+            "value": 8529.056757,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=4)",
+            "value": 0.469,
+            "unit": "ms"
+          },
+          {
+            "name": "ParadeDB INSERT TPS (c=8)",
+            "value": 12498.869445,
+            "unit": "tps"
+          },
+          {
+            "name": "ParadeDB INSERT latency (c=8)",
+            "value": 0.64,
             "unit": "ms"
           }
         ]
