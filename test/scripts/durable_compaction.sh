@@ -11,7 +11,7 @@ DATA_DIR="${REPO_ROOT}/test/tmp_durable_compaction"
 KEEP_DIR="${REPO_ROOT}/test/tmp_durable_compaction_logs"
 SOCKET_DIR="${REPO_ROOT}"
 LOGFILE="${DATA_DIR}/postgres.log"
-TEST_PORT=55447
+TEST_PORT="${TEST_PORT:-55447}"
 TEST_DB=durable_compaction_test
 REMOTE_DB=durable_compaction_remote
 ROLLBACK_DB=durable_compaction_rollback
@@ -2028,6 +2028,205 @@ SQL
     sql_super -c "
         DROP TABLE public.lifecycle_intermediate_table_root,
                    public.lifecycle_intermediate_direct_root;" >/dev/null
+}
+
+test_skipped_partition_detach_reconciliation() {
+    local index_oid job_before jobs_before lineage_before
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_skipped_detach_target (body text);
+CREATE INDEX lifecycle_skipped_detach_target_idx
+    ON public.lifecycle_skipped_detach_target USING bm25(body)
+    WITH (text_config = 'english',
+          compaction = 'background',
+          compaction_schedule = '0 0 1 1 *');
+SQL
+    index_oid="$(sql_super -c "SELECT
+        'public.lifecycle_skipped_detach_target_idx'::regclass::oid;")"
+    lineage_before="$(
+        index_lineage public.lifecycle_skipped_detach_target_idx
+    )"
+    job_before="$(current_generation_job_id "${index_oid}")"
+    jobs_before="$(managed_job_count)"
+
+    sql_as durable_writer -c "
+        ALTER TABLE IF EXISTS public.lifecycle_missing_detach_parent
+          DETACH PARTITION public.lifecycle_skipped_detach_target;" \
+        >/dev/null 2>&1
+
+    assert_eq "skipped detach preserves target lineage" \
+        "${lineage_before}" \
+        "$(index_lineage public.lifecycle_skipped_detach_target_idx)"
+    assert_eq "skipped detach preserves target workflow" \
+        "${job_before}" "$(current_generation_job_id "${index_oid}")"
+    assert_eq "skipped detach starts no workflow" \
+        "${jobs_before}" "$(managed_job_count)"
+
+    sql_as durable_owner -c \
+        "DROP TABLE public.lifecycle_skipped_detach_target;" >/dev/null
+}
+
+test_cross_owner_partition_detach_reconciliation() {
+    local child_index_oid job_before lineage_before lineage_after
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_cross_owner_detach_root
+    (id integer, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.lifecycle_cross_owner_detach_child
+    PARTITION OF public.lifecycle_cross_owner_detach_root
+    FOR VALUES FROM (0) TO (100);
+CREATE INDEX lifecycle_cross_owner_detach_idx
+    ON public.lifecycle_cross_owner_detach_root USING bm25(body)
+    WITH (text_config = 'english',
+          compaction = 'background',
+          compaction_schedule = '0 0 1 1 *');
+SQL
+    sql_super -c "
+        ALTER TABLE public.lifecycle_cross_owner_detach_child
+          OWNER TO durable_owner_two;" >/dev/null
+    child_index_oid="$(sql_super -c "SELECT indexrelid
+      FROM pg_catalog.pg_index
+      WHERE indrelid =
+            'public.lifecycle_cross_owner_detach_child'::regclass;")"
+    lineage_before="$(sql_super -c "SELECT pg_catalog.substr(
+        option, pg_catalog.length('compaction_lineage=') + 1)
+      FROM pg_catalog.pg_class AS relation
+      CROSS JOIN LATERAL
+        pg_catalog.unnest(relation.reloptions) AS option
+      WHERE relation.oid = ${child_index_oid}
+        AND option OPERATOR(pg_catalog.~~) 'compaction_lineage=%';")"
+    job_before="$(current_generation_job_id "${child_index_oid}")"
+
+    sql_as durable_owner -c "
+        ALTER TABLE public.lifecycle_cross_owner_detach_root
+          DETACH PARTITION public.lifecycle_cross_owner_detach_child;" \
+        >/dev/null 2>&1
+
+    lineage_after="$(sql_super -c "SELECT pg_catalog.substr(
+        option, pg_catalog.length('compaction_lineage=') + 1)
+      FROM pg_catalog.pg_class AS relation
+      CROSS JOIN LATERAL
+        pg_catalog.unnest(relation.reloptions) AS option
+      WHERE relation.oid = ${child_index_oid}
+        AND option OPERATOR(pg_catalog.~~) 'compaction_lineage=%';")"
+    assert_ne "cross-owner detach assigns a fresh lineage" \
+        "${lineage_before}" "${lineage_after}"
+    assert_ne "cross-owner detach replaces the detached workflow" \
+        "${job_before}" "$(current_generation_job_id "${child_index_oid}")"
+
+    sql_super -c "
+        DROP TABLE public.lifecycle_cross_owner_detach_root,
+                   public.lifecycle_cross_owner_detach_child;" >/dev/null
+}
+
+test_partition_detach_lock_order() {
+    local blocker_pid detach_output detach_pid detach_status=0
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_detach_lock_root
+    (id integer, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.lifecycle_detach_lock_child
+    PARTITION OF public.lifecycle_detach_lock_root
+    FOR VALUES FROM (0) TO (100);
+CREATE TABLE public.lifecycle_detach_lock_default
+    PARTITION OF public.lifecycle_detach_lock_root DEFAULT;
+SQL
+
+    PGAPPNAME=lifecycle-detach-lock-blocker sql_as durable_owner -c "
+        BEGIN;
+        LOCK TABLE public.lifecycle_detach_lock_default
+          IN ACCESS SHARE MODE;
+        SELECT pg_catalog.pg_sleep(120);" \
+        >"${DATA_DIR}/partition-detach-lock-blocker.out" 2>&1 &
+    blocker_pid=$!
+    for _ in $(seq 1 100); do
+        if [ "$(sql_super -c "SELECT count(*)
+              FROM pg_catalog.pg_stat_activity AS activity
+              JOIN pg_catalog.pg_locks AS relation_lock
+                ON relation_lock.pid = activity.pid
+              WHERE activity.application_name =
+                    'lifecycle-detach-lock-blocker'
+                AND relation_lock.relation =
+                    'public.lifecycle_detach_lock_default'::regclass
+                AND relation_lock.mode = 'AccessShareLock'
+                AND relation_lock.granted;")" = "1" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    assert_eq "detach lock blocker holds the default partition" "1" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-blocker'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_default'::regclass
+            AND relation_lock.mode = 'AccessShareLock'
+            AND relation_lock.granted;")"
+
+    detach_output="${DATA_DIR}/partition-detach-lock-order.out"
+    PGAPPNAME=lifecycle-detach-lock-order \
+        PGOPTIONS="-c statement_timeout=30s" \
+        sql_as durable_owner -c "
+        ALTER TABLE public.lifecycle_detach_lock_root
+          DETACH PARTITION public.lifecycle_detach_lock_child;" \
+        >"${detach_output}" 2>&1 &
+    detach_pid=$!
+    for _ in $(seq 1 100); do
+        if [ "$(sql_super -c "SELECT count(*)
+              FROM pg_catalog.pg_stat_activity AS activity
+              JOIN pg_catalog.pg_locks AS relation_lock
+                ON relation_lock.pid = activity.pid
+              WHERE activity.application_name =
+                    'lifecycle-detach-lock-order'
+                AND activity.wait_event_type = 'Lock'
+                AND relation_lock.relation =
+                    'public.lifecycle_detach_lock_default'::regclass
+                AND relation_lock.mode = 'AccessExclusiveLock'
+                AND NOT relation_lock.granted;")" = "1" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    assert_eq "detach waits for the default partition" "1" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-order'
+            AND activity.wait_event_type = 'Lock'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_default'::regclass
+            AND relation_lock.mode = 'AccessExclusiveLock'
+            AND NOT relation_lock.granted;")"
+    assert_eq "detach does not lock the named partition before core" "0" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-order'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_child'::regclass
+            AND relation_lock.granted;")"
+
+    sql_super -c "SELECT pg_catalog.pg_terminate_backend(pid)
+      FROM pg_catalog.pg_stat_activity
+      WHERE application_name =
+            'lifecycle-detach-lock-blocker';" >/dev/null
+    wait "${blocker_pid}" 2>/dev/null || true
+    wait "${detach_pid}" || detach_status=$?
+    if [ "${detach_status}" -ne 0 ]; then
+        error "partition detach lock-order check failed:
+$(cat "${detach_output}")"
+    fi
+
+    sql_as durable_owner -c "
+        DROP TABLE public.lifecycle_detach_lock_root,
+                   public.lifecycle_detach_lock_child;" >/dev/null
 }
 
 test_partition_detach_lineage() {
@@ -12123,6 +12322,9 @@ run_test test_failed_bulk_reindex_reconciliation
 run_test test_partitioned_create_activation
 run_test test_direct_index_partition_attach
 run_test test_reused_intermediate_partition_options
+run_test test_skipped_partition_detach_reconciliation
+run_test test_cross_owner_partition_detach_reconciliation
+run_test test_partition_detach_lock_order
 run_test test_partition_detach_lineage
 run_test test_partitioned_existing_leaf_reconciliation
 run_test test_create_tracking_reentry
