@@ -172,6 +172,10 @@ install-test-injection test-injection-sql test-injection-shell:
 	@echo "PostgreSQL injection points are disabled; skipping $@"
 endif
 
+# Keep this worker-dependent regression last so earlier parallel tests have
+# released their workers before it runs.
+REGRESS += compaction_parallel
+
 # SQL regression tests
 test installcheck test-local: test-cleanup-status
 
