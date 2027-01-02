@@ -13,6 +13,7 @@
 #include "utils/resowner.h"
 
 static uint32 injected_segment_count_limit	   = PG_UINT16_MAX;
+static bool	  injected_cancel_requested		   = false;
 static bool	  injected_reclaim_horizon_held	   = false;
 static bool	  injected_legacy_segment		   = false;
 static uint64 injected_legacy_total_tokens	   = 0;
@@ -30,6 +31,7 @@ static uint64 injected_vacuum_total_tokens	   = 0;
 
 #ifdef USE_INJECTION_POINTS
 extern PGDLLEXPORT void tp_injection_panic(TP_INJECTION_CALLBACK_ARGS);
+extern PGDLLEXPORT void tp_injection_cancel(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void tp_injection_dsm_failure(TP_INJECTION_CALLBACK_ARGS);
 extern PGDLLEXPORT void
 		tp_injection_segment_count_limit(TP_INJECTION_CALLBACK_ARGS);
@@ -49,6 +51,15 @@ tp_injected_segment_count_limit(void)
 	injected_segment_count_limit = PG_UINT16_MAX;
 	TP_INJECTION_POINT(TP_INJECTION_SEGMENT_COUNT_LIMIT);
 	return injected_segment_count_limit;
+}
+
+bool
+tp_injected_segment_read_cancel_requested(void)
+{
+	bool requested = injected_cancel_requested;
+
+	injected_cancel_requested = false;
+	return requested;
 }
 
 /*
@@ -138,6 +149,21 @@ tp_injection_panic(TP_INJECTION_CALLBACK_ARGS)
 			 name);
 	else
 		elog(PANIC, "panic triggered for injection point %s", name);
+}
+
+void
+tp_injection_cancel(TP_INJECTION_CALLBACK_ARGS)
+{
+	const TpInjectionCondition *condition = private_data;
+
+#if PG_VERSION_NUM >= 180000
+	(void)arg;
+#endif
+	(void)name;
+	if (!tp_injection_pid_matches(condition->pid))
+		return;
+
+	injected_cancel_requested = true;
 }
 
 void

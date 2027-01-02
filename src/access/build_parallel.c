@@ -162,6 +162,7 @@ tp_init_parallel_shared(
 
 	/* TID range scan coordination */
 	shared->nworkers_launched = 0;
+	ConditionVariableInit(&shared->scan_cv);
 	pg_atomic_init_u32(&shared->scan_ready, 0);
 
 	/* Phase coordination */
@@ -231,12 +232,11 @@ tp_parallel_build_worker_main(dsm_segment *seg, shm_toc *toc)
 	snprintf(file_name, sizeof(file_name), "tp_worker_%d", worker_id);
 	buffile = BufFileCreateFileSet(&shared->fileset.fs, file_name);
 
-	/*
-	 * Wait for leader to set up per-worker block ranges.
-	 * This is a brief spin (microseconds) after launch.
-	 */
+	/* Wait interruptibly for the leader to publish per-worker ranges. */
+	ConditionVariablePrepareToSleep(&shared->scan_cv);
 	while (pg_atomic_read_u32(&shared->scan_ready) == 0)
-		pg_usleep(100);
+		ConditionVariableSleep(&shared->scan_cv, PG_WAIT_EXTENSION);
+	ConditionVariableCancelSleep();
 	pg_read_barrier();
 
 	/*
@@ -615,16 +615,10 @@ tp_build_parallel(
 						 "reduce "
 						 "max_parallel_maintenance_workers.")));
 
-	ereport(NOTICE,
-			(errmsg("parallel index build: launched %d of %d "
-					"requested workers",
-					launched,
-					nworkers)));
-
 	/*
 	 * Compute per-worker block ranges for disjoint TID scans.
 	 * Must be done after launch so we know `launched`. Workers
-	 * spin on scan_ready until ranges are set.
+	 * wait on scan_cv until ranges are set.
 	 */
 	{
 		BlockNumber nblocks			  = RelationGetNumberOfBlocks(heap);
@@ -644,7 +638,14 @@ tp_build_parallel(
 		shared->nworkers_launched = launched;
 		pg_write_barrier();
 		pg_atomic_write_u32(&shared->scan_ready, 1);
+		ConditionVariableBroadcast(&shared->scan_cv);
 	}
+
+	ereport(NOTICE,
+			(errmsg("parallel index build: launched %d of %d "
+					"requested workers",
+					launched,
+					nworkers)));
 
 	/*
 	 * Phase 1 wait: wait for all workers to finish BufFile phase.

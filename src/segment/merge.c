@@ -680,7 +680,8 @@ build_merged_docmap(
 	BlockNumber			*out_pages;
 	OffsetNumber		*out_offsets;
 	uint8				*out_fieldnorms;
-	uint32				 new_doc_id = 0;
+	uint32				 new_doc_id		= 0;
+	uint64				 interrupt_work = 0;
 	int					 i;
 
 	/* Initialize mapping arrays */
@@ -767,6 +768,7 @@ build_merged_docmap(
 				header->fieldnorm_offset,
 				ms->fieldnorms,
 				tp_docmap_matrix_size(field_count, ms->num_docs));
+		CHECK_FOR_INTERRUPTS();
 	}
 
 	/* Step 2: Allocate output arrays (palloc(0) is valid in PG) */
@@ -796,6 +798,8 @@ build_merged_docmap(
 			{
 				uint16 f;
 
+				if ((++interrupt_work & 0xfff) == 0)
+					CHECK_FOR_INTERRUPTS();
 				if (!tp_segment_is_alive(sources[i].reader, j))
 				{
 					mapping->old_to_new[i][j] = TP_MERGE_DOC_DEAD;
@@ -831,12 +835,16 @@ build_merged_docmap(
 				BlockNumber			 pg;
 				OffsetNumber		 off;
 
+				if ((++interrupt_work & 0xfff) == 0)
+					CHECK_FOR_INTERRUPTS();
 				/* Skip past dead docs */
 				while (ms->cursor < ms->num_docs &&
 					   !tp_segment_is_alive(sources[i].reader, ms->cursor))
 				{
 					mapping->old_to_new[i][ms->cursor] = TP_MERGE_DOC_DEAD;
 					ms->cursor++;
+					if ((++interrupt_work & 0xfff) == 0)
+						CHECK_FOR_INTERRUPTS();
 				}
 
 				if (ms->cursor >= ms->num_docs)
