@@ -1215,6 +1215,9 @@ tp_vacuumcleanup(IndexVacuumInfo *info, IndexBulkDeleteResult *stats)
 	volatile bool			maintenance_locked = false;
 	volatile bool			index_lock_held	   = false;
 
+	if (info->analyze_only)
+		return stats;
+
 	/* Initialize stats if not provided */
 	if (stats == NULL)
 		stats = tp_bulkdelete_internal(

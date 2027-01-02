@@ -45,6 +45,15 @@ CREATE TEMP TABLE reclaim_sizes AS
 SELECT pg_relation_size('memtable_reclaim_idx'::regclass, 'main')::bigint
        AS sz_after_spill;
 
+-- Plain ANALYZE must not run physical index maintenance.
+ANALYZE memtable_reclaim_t;
+
+SELECT
+    (SELECT count(*)::int
+     FROM bm25_memtable_dead_pages('memtable_reclaim_idx'))
+    = (SELECT dead_count FROM reclaim_dead)
+    AS analyze_preserves_dead_pages;
+
 -- Horizon: spill xact is committed (autocommit per statement).
 VACUUM ANALYZE memtable_reclaim_t;
 
