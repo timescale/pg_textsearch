@@ -203,6 +203,26 @@ t
 \t
 -- Clean up
 DROP TABLE docs_domain;
+-- A constant array scored against a per-row query gives every row the
+-- score of the equivalent flattened text.
+CREATE TABLE text_array_queries (id int, q bm25query);
+INSERT INTO text_array_queries
+SELECT i, to_bm25query(CASE WHEN i % 2 = 0 THEN 'database' ELSE 'search' END,
+                       'docs_array_bm25_idx')
+FROM generate_series(1, 4) i;
+SELECT id,
+       bm25_textarray_bm25query_score(ARRAY['database search', 'engine'], q)
+     = bm25_text_bm25query_score('database search engine', q) AS same_score
+FROM text_array_queries ORDER BY id;
+ id | same_score 
+----+------------
+  1 | t
+  2 | t
+  3 | t
+  4 | t
+(4 rows)
+
+DROP TABLE text_array_queries;
 DROP DOMAIN text_array_domain;
 DROP TABLE docs_array CASCADE;
 DROP TABLE docs_scalar CASCADE;
