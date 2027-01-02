@@ -1059,6 +1059,7 @@ tp_score_single_term_bmw(
 	if (stats)
 		stats->docs_in_results = result_count;
 
+	tp_topk_free(&heap);
 	return result_count;
 }
 
@@ -2414,6 +2415,7 @@ tp_score_multi_term_bmw(
 	if (stats)
 		stats->docs_in_results = result_count;
 
+	tp_topk_free(&heap);
 	return result_count;
 }
 

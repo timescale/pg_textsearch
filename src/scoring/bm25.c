@@ -194,7 +194,7 @@ tp_score_documents(
 		int				   query_term_count,
 		int				   max_results,
 		ItemPointer		   result_ctids,
-		float4			 **result_scores,
+		float4			  *result_scores,
 		TpBMWFilter		  *filter)
 {
 	float4					avg_doc_len;
@@ -278,7 +278,6 @@ tp_score_documents(
 		const char *term = query_terms[0];
 		uint32		doc_freq;
 		float4		idf;
-		float4	   *scores;
 		TpBMWStats	stats;
 
 		/* Get unified doc_freq across memtable and segments */
@@ -296,9 +295,6 @@ tp_score_documents(
 		if (query_frequencies != NULL)
 			idf *= query_frequencies[0];
 
-		/* Allocate scores array */
-		scores = (float4 *)palloc(max_results * sizeof(float4));
-
 		/* Run BMW scoring */
 		result_count = tp_score_single_term_bmw(
 				local_state,
@@ -312,7 +308,7 @@ tp_score_documents(
 				avg_doc_len,
 				max_results,
 				result_ctids,
-				scores,
+				result_scores,
 				&stats,
 				filter);
 
@@ -336,7 +332,6 @@ tp_score_documents(
 				 (unsigned long)stats.docs_in_results);
 		}
 
-		*result_scores = scores;
 		if (memtable_src != NULL)
 			tp_source_close(memtable_src);
 		return result_count;
@@ -349,7 +344,6 @@ tp_score_documents(
 	{
 		uint32	  *doc_freqs;
 		float4	  *idfs;
-		float4	  *scores;
 		TpBMWStats stats;
 
 		/* Batch lookup doc_freqs for all terms (opens each segment once) */
@@ -373,9 +367,6 @@ tp_score_documents(
 		}
 		pfree(doc_freqs);
 
-		/* Allocate scores array */
-		scores = (float4 *)palloc(max_results * sizeof(float4));
-
 		/* Run multi-term BMW scoring */
 		result_count = tp_score_multi_term_bmw(
 				local_state,
@@ -391,7 +382,7 @@ tp_score_documents(
 				avg_doc_len,
 				max_results,
 				result_ctids,
-				scores,
+				result_scores,
 				&stats,
 				filter);
 
@@ -417,7 +408,6 @@ tp_score_documents(
 				 (unsigned long)stats.docs_in_results);
 		}
 
-		*result_scores = scores;
 		if (memtable_src != NULL)
 			tp_source_close(memtable_src);
 		return result_count;
