@@ -184,7 +184,10 @@ RESET ROLE;
 
 ------------------------------------------------------------------
 -- Stored-definition functions are not evaluated by the privilege check.
+-- Reconnect so the check reads a fresh relcache entry rather than
+-- definitions cached while this session built the indexes.
 ------------------------------------------------------------------
+\c
 SET ROLE bm25_probereader;
 SELECT ('alpha'::text <@>
         (SELECT 'victim.probe_bm25:alpha'::bm25query)) < 0 AS probe_allowed;
