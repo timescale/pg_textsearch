@@ -7655,7 +7655,7 @@ SQL
         >/dev/null
 }
 
-test_terminal_grant_reentry_is_rejected() {
+test_terminal_grant_skips_reentry() {
     local alter_output
 
     sql_as durable_owner <<'SQL' >/dev/null 2>&1
@@ -7695,20 +7695,14 @@ SQL
           bm25_background_target_is_current(oid, oid, oid, oid, oid)
           FROM durable_owner;" >/dev/null
 
-    if alter_output="$(PGAPPNAME=lifecycle-grant-reentry \
+    if ! alter_output="$(PGAPPNAME=lifecycle-grant-reentry \
         sql_as durable_owner -c "
           ALTER INDEX public.lifecycle_grant_reentry_outer_idx
             SET (compaction = 'background');" 2>&1)"; then
-        error "managed DDL reentered terminal reconciliation:
+        error "terminal helper grant ran DDL callbacks:
 ${alter_output}"
     fi
-    if ! grep -Fq \
-        "cannot execute DDL during background compaction reconciliation" \
-        <<<"${alter_output}"; then
-        error "terminal reentry failed for the wrong reason:
-${alter_output}"
-    fi
-    assert_eq "terminal reentry rolls back nested managed DDL" "" \
+    assert_eq "terminal helper grant runs no nested managed DDL" "" \
         "$(sql_super -c "SELECT pg_catalog.to_regclass(
           'public.lifecycle_grant_reentry_nested_idx');")"
 
@@ -12000,6 +11994,65 @@ test_sticky_dependency() {
                               WHERE extname = 'pg_textsearch';")"
 }
 
+test_helper_grant_skips_ddl_callbacks() {
+    local create_output index_oid
+
+    sql_super -c "CREATE ROLE durable_grant_owner LOGIN;
+                   GRANT CONNECT ON DATABASE ${TEST_DB}
+                     TO durable_grant_owner;" >/dev/null
+    sql_super <<'SQL' >/dev/null
+GRANT USAGE, CREATE ON SCHEMA public TO durable_grant_owner;
+SELECT df.grant_usage('durable_grant_owner');
+CREATE TABLE public.lifecycle_grant_callback_log (tag text);
+CREATE FUNCTION public.lifecycle_grant_callback()
+RETURNS event_trigger
+LANGUAGE plpgsql
+AS $body$
+BEGIN
+    INSERT INTO public.lifecycle_grant_callback_log VALUES (tg_tag);
+END
+$body$;
+CREATE EVENT TRIGGER lifecycle_grant_callback
+  ON ddl_command_start
+  WHEN TAG IN ('GRANT')
+  EXECUTE FUNCTION public.lifecycle_grant_callback();
+SQL
+    assert_eq "fresh owner starts without helper access" "f:f" \
+        "$(helper_privileges_for_role durable_grant_owner)"
+
+    if ! create_output="$(sql_as durable_grant_owner -c "
+        CREATE TABLE public.lifecycle_grant_callback_docs (body text);
+        CREATE INDEX lifecycle_grant_callback_idx
+          ON public.lifecycle_grant_callback_docs USING bm25(body)
+          WITH (text_config = 'english',
+                compaction = 'background',
+                compaction_schedule = '0 0 1 1 *');" 2>&1)"; then
+        error "background activation failed: ${create_output}"
+    fi
+    index_oid="$(sql_super -c \
+        "SELECT 'public.lifecycle_grant_callback_idx'::regclass::oid;")"
+    assert_eq "activation grants helper access to the owner" "t:t" \
+        "$(helper_privileges_for_role durable_grant_owner)"
+    assert_eq "activation admits one active owner job" "1" \
+        "$(active_jobs_for_index "${index_oid}")"
+    assert_eq "internal helper grant skips DDL callbacks" "0" \
+        "$(sql_super -c "SELECT count(*)
+                          FROM public.lifecycle_grant_callback_log;")"
+
+    sql_super -c "GRANT SELECT ON public.lifecycle_grant_callback_docs
+                   TO durable_owner;" >/dev/null
+    assert_eq "user GRANT still runs DDL callbacks" "1" \
+        "$(sql_super -c "SELECT count(*)
+                          FROM public.lifecycle_grant_callback_log;")"
+
+    sql_super <<'SQL' >/dev/null
+DROP EVENT TRIGGER lifecycle_grant_callback;
+DROP FUNCTION public.lifecycle_grant_callback();
+DROP TABLE public.lifecycle_grant_callback_docs,
+           public.lifecycle_grant_callback_log;
+SQL
+}
+
 run_test() {
     local test_name=$1
     local selected=",${DURABLE_TEST_FILTER:-},"
@@ -12078,6 +12131,7 @@ run_test test_create_like_regenerates_lineage
 run_test test_create_tracking_concurrent
 run_test test_create_tracking_table_rename
 run_test test_owner_reconciliation
+run_test test_helper_grant_skips_ddl_callbacks
 run_test test_owner_change_preserves_captured_schedule
 run_test test_reassign_owned_reconciliation
 run_test test_reindex_reconciliation
@@ -12116,7 +12170,7 @@ run_test test_lineage_lookup_drop_durable_order
 run_test test_textsearch_extension_dependency_order
 run_test test_precommit_request_admission_nowait
 run_test test_precommit_dependency_queue_nowait
-run_test test_terminal_grant_reentry_is_rejected
+run_test test_terminal_grant_skips_reentry
 run_test test_post_publication_reindex_defers
 run_test test_post_publication_schedule_override
 run_test test_post_publication_background_activation
