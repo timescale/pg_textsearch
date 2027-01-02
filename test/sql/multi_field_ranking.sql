@@ -2582,6 +2582,26 @@ EXCEPTION
     WHEN feature_not_supported THEN NULL;
 END $$;
 RESET statement_timeout;
+-- A wide VALUES list in a repeated score CTE is not deep nesting and
+-- stays within the walk budget.
+DO $$
+DECLARE
+    v boolean;
+BEGIN
+    EXECUTE 'WITH c0 AS NOT MATERIALIZED (SELECT id, title <@> '
+        'to_bm25query(''running'', ''mf_rank_fallback_idx'') AS s '
+        'FROM mf_rank_fallback JOIN (VALUES ' ||
+        (SELECT string_agg(format('(%s)', g), ',')
+         FROM generate_series(1, 300000) g) ||
+        ') v(x) ON v.x = mf_rank_fallback.id), '
+        'c1 AS NOT MATERIALIZED (SELECT a.id, a.s + b.s AS s '
+        'FROM c0 a, c0 b WHERE a.id = b.id) '
+        'SELECT s IS NOT NULL FROM c1 WHERE id = 1 ORDER BY s LIMIT 1'
+        INTO v;
+    IF v IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'wide CTE score changed';
+    END IF;
+END $$;
 -- Invalidating the function OID cache must not make an unrelated statement
 -- retrace bm25_field default dependencies.
 SELECT pg_stat_force_next_flush() \gset
