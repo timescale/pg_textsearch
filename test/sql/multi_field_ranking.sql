@@ -2482,6 +2482,139 @@ BEGIN
     EXECUTE 'EXPLAIN (COSTS OFF) ' || q;
 END $$;
 RESET statement_timeout;
+-- Repeated projections through non-flattened subqueries must not multiply
+-- plan-level source resolution work.
+DO $$
+DECLARE
+    q text := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
+    v boolean;
+BEGIN
+    FOR i IN 1..6 LOOP
+        q := format('SELECT x || x || x AS title FROM (%s OFFSET 0) s(x)', q);
+    END LOOP;
+    EXECUTE 'EXPLAIN (COSTS OFF) SELECT title <@> '
+            'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+            'FROM (' || q || ') s ORDER BY 1';
+
+    q := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
+    FOR i IN 1..6 LOOP
+        q := format('SELECT x || x AS title FROM (%s OFFSET 0) s(x)', q);
+    END LOOP;
+    EXECUTE 'SELECT (title <@> to_bm25query(''running'', '
+            '''mf_rank_fallback_idx'')) IS NOT NULL FROM (' || q ||
+            ') s ORDER BY 1 LIMIT 1' INTO v;
+    IF v IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'deep subquery score changed';
+    END IF;
+END $$;
+-- A much deeper nest stops at the walk budget well before the timeout,
+-- which only guards against an unbounded walk.
+SET statement_timeout = '60s';
+DO $$
+DECLARE
+    q text := 'SELECT title FROM mf_rank_fallback WHERE id = 1';
+BEGIN
+    FOR i IN 1..18 LOOP
+        q := format('SELECT x || x || x AS title FROM (%s OFFSET 0) s(x)', q);
+    END LOOP;
+    EXECUTE 'EXPLAIN (COSTS OFF) SELECT title <@> '
+            'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+            'FROM (' || q || ') s ORDER BY 1';
+    RAISE EXCEPTION 'deep subquery walk was not bounded';
+EXCEPTION
+    WHEN feature_not_supported THEN NULL;
+END $$;
+RESET statement_timeout;
+-- Repeated NOT MATERIALIZED references exercise both expression and
+-- UNION ALL provenance without changing the winning score.
+DO $$
+DECLARE
+    defs text := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
+                 'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+                 'AS s FROM mf_rank_fallback WHERE id = 1)';
+    q text;
+    v boolean;
+BEGIN
+    FOR i IN 1..6 LOOP
+        defs := defs || format(', c%s AS NOT MATERIALIZED '
+                '(SELECT a.s + b.s AS s FROM c%s a, c%s b)',
+                i, i - 1, i - 1);
+    END LOOP;
+    q := format('WITH %s SELECT s IS NOT NULL FROM c6 '
+                'ORDER BY s LIMIT 1', defs);
+    EXECUTE q INTO v;
+    IF v IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'deep expression CTE score changed';
+    END IF;
+
+    defs := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
+            'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+            'AS s FROM mf_rank_fallback WHERE id = 1)';
+    FOR i IN 1..6 LOOP
+        defs := defs || format(', c%s AS NOT MATERIALIZED '
+                '(SELECT s FROM c%s UNION ALL '
+                'SELECT s FROM c%s WHERE false)',
+                i, i - 1, i - 1);
+    END LOOP;
+    q := format('WITH %s SELECT s IS NOT NULL FROM c6 '
+                'ORDER BY s LIMIT 1', defs);
+    EXECUTE q INTO v;
+    IF v IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'deep UNION ALL CTE score changed';
+    END IF;
+END $$;
+SET statement_timeout = '60s';
+DO $$
+DECLARE
+    defs text := 'c0 AS NOT MATERIALIZED (SELECT title <@> '
+                 'to_bm25query(''running'', ''mf_rank_fallback_idx'') '
+                 'AS s FROM mf_rank_fallback WHERE id = 1)';
+BEGIN
+    FOR i IN 1..20 LOOP
+        defs := defs || format(', c%s AS NOT MATERIALIZED '
+                '(SELECT a.s + b.s AS s FROM c%s a, c%s b)',
+                i, i - 1, i - 1);
+    END LOOP;
+    EXECUTE format('EXPLAIN (COSTS OFF) WITH %s '
+                   'SELECT s FROM c20 ORDER BY s', defs);
+    RAISE EXCEPTION 'deep CTE walk was not bounded';
+EXCEPTION
+    WHEN feature_not_supported THEN NULL;
+END $$;
+RESET statement_timeout;
+-- A wide VALUES list in a repeated score CTE is not deep nesting and
+-- stays within the walk budget.
+DO $$
+DECLARE
+    v boolean;
+BEGIN
+    EXECUTE 'WITH c0 AS NOT MATERIALIZED (SELECT id, title <@> '
+        'to_bm25query(''running'', ''mf_rank_fallback_idx'') AS s '
+        'FROM mf_rank_fallback JOIN (VALUES ' ||
+        (SELECT string_agg(format('(%s)', g), ',')
+         FROM generate_series(1, 300000) g) ||
+        ') v(x) ON v.x = mf_rank_fallback.id), '
+        'c1 AS NOT MATERIALIZED (SELECT a.id, a.s + b.s AS s '
+        'FROM c0 a, c0 b WHERE a.id = b.id) '
+        'SELECT s IS NOT NULL FROM c1 WHERE id = 1 ORDER BY s LIMIT 1'
+        INTO v;
+    IF v IS DISTINCT FROM true THEN
+        RAISE EXCEPTION 'wide CTE score changed';
+    END IF;
+END $$;
+-- Invalidating the function OID cache must not make an unrelated statement
+-- retrace bm25_field default dependencies.
+SELECT pg_stat_force_next_flush() \gset
+SELECT pg_stat_get_numscans('pg_depend_reference_index'::regclass)
+    AS mf_depend_scans \gset
+CREATE OR REPLACE FUNCTION mf_dependency_probe() RETURNS int
+LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+SELECT 1 AS dependency_probe \gset
+SELECT pg_stat_force_next_flush() \gset
+SELECT pg_stat_get_numscans('pg_depend_reference_index'::regclass)
+       - :mf_depend_scans AS unrelated_dependency_scans \gset
+\echo Unrelated dependency scans: :unrelated_dependency_scans
+DROP FUNCTION mf_dependency_probe();
 -- A sort key that is an expression of a score ranks by that score.
 \set mf_neg :mf_rows ' ORDER BY -(' :mf_score ') DESC, id'
 \set mf_coalesce :mf_rows ' ORDER BY coalesce(' :mf_score ', 0), id'
