@@ -1,0 +1,43 @@
+Queries are now capped at 20000 analyzed term entries: the 65,535-clause
+BMW probe exceeds the cap, and the chunked-analysis probe now stays under
+it with fewer, longer distinct lexemes.
+
+--- a/test/expected/multi_field_ranking.out
++++ b/test/expected/multi_field_ranking.out
+@@ -1684,7 +1684,7 @@
+ SELECT count(*) = 0 AS bmw_max_clauses
+ FROM bm25_test_score_fields_bmw('mf_filter_empty_idx',
+     repeat('0:1:alpha;',65534) || '0:1:alpha',1);
+-t
++ERROR:  BM25 queries support at most 20000 analyzed term entries across all clauses
+ -- 65,535 filters reach the independent 64-operand execution limit;
+ -- 65,536 must instead fail at the parser's representable-count boundary.
+ SELECT *
+@@ -3565,9 +3565,10 @@
+ 
+ SELECT split_part(a, ' ', 1) AS index_rows, a = b AS same_scores
+ FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
+-      FROM (SELECT format('bm25_field(''body'',%L)', string_agg('w' || g, ' ')
++      FROM (SELECT format('bm25_field(''body'',%L)',
++                          string_agg('w' || g || repeat('q', 115), ' ')
+                    || ' x') f
+-            FROM generate_series(1,160000) g) f) t;
++            FROM generate_series(1,9000) g) f) t;
+  index_rows | same_scores 
+ ------------+-------------
+  40         | t
+--- a/test/sql/multi_field_ranking.sql
++++ b/test/sql/multi_field_ranking.sql
+@@ -2908,9 +2908,10 @@
+       FROM (SELECT 'bm25_field(''body'',repeat(''x '',150000))' f) f) t;
+ SELECT split_part(a, ' ', 1) AS index_rows, a = b AS same_scores
+ FROM (SELECT mf_round_scores(false, f) a, mf_round_scores(true, f) b
+-      FROM (SELECT format('bm25_field(''body'',%L)', string_agg('w' || g, ' ')
++      FROM (SELECT format('bm25_field(''body'',%L)',
++                          string_agg('w' || g || repeat('q', 115), ' ')
+                    || ' x') f
+-            FROM generate_series(1,160000) g) f) t;
++            FROM generate_series(1,9000) g) f) t;
+ DROP FUNCTION mf_round_scores(bool, text);
+ DROP TABLE mf_round;
+ 

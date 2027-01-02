@@ -683,6 +683,8 @@ tp_append_bounded_batches(
 		{
 			TpSegmentEstimate combined;
 
+			if (batch->source_count >= TP_MAX_MERGE_SOURCES)
+				break;
 			if (!tp_estimate_add(
 						&batch->estimate,
 						&plan->sources[source_index].estimate,
