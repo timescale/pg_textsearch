@@ -75,6 +75,7 @@
 #include <utils/partcache.h>
 #include <utils/rel.h>
 #include <utils/syscache.h>
+#include <utils/typcache.h>
 
 #include "access/boolean.h"
 #include "compat.h"
@@ -103,6 +104,7 @@ static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
  */
 typedef struct BM25OidCache
 {
+	Oid extension_oid;
 	Oid bm25_am_oid;
 	Oid tpquery_type_oid;
 	Oid rowquery_type_oid;
@@ -200,6 +202,7 @@ typedef struct ResolveIndexContext
 {
 	Query		 *query;
 	BM25OidCache *oid_cache;
+	bool		  plan_time;
 } ResolveIndexContext;
 
 /*
@@ -273,7 +276,8 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 	extension_oid = get_extension_oid("pg_textsearch", true);
 	if (!OidIsValid(extension_oid))
 		return false;
-	schema_oid = get_extension_schema(extension_oid);
+	cache->extension_oid = extension_oid;
+	schema_oid			 = get_extension_schema(extension_oid);
 	if (!OidIsValid(schema_oid))
 		return false;
 
@@ -1223,6 +1227,227 @@ fold_score_expression(Node *node, BM25OidCache *oids)
 	return result;
 }
 
+static bool
+parse_fold_object_allowed(Oid classid, Oid objectid, Oid extension_oid)
+{
+	return OidIsValid(objectid) &&
+		   (objectid < FirstGenbkiObjectId ||
+			getExtensionOfObject(classid, objectid) == extension_oid);
+}
+
+static bool
+parse_fold_type_allowed(Oid typeid, BM25OidCache *oids)
+{
+	return parse_fold_object_allowed(
+			TypeRelationId, typeid, oids->extension_oid);
+}
+
+/* Leave a constructor unresolved when restore has not created its index yet.
+ */
+static bool
+parse_fold_named_index_exists(FuncExpr *call, BM25OidCache *oids)
+{
+	int		  name_arg;
+	Node	 *arg = NULL;
+	Const	 *name;
+	char	 *index_name;
+	Oid		  index_oid;
+	ListCell *lc;
+
+	if (call->funcid == oids->to_bm25query_func_oid)
+		name_arg = 1;
+	else if (call->funcid == oids->bm25_query_func_oid)
+		name_arg = 0;
+	else
+		return true;
+	foreach (lc, call->args)
+	{
+		Node		 *candidate = lfirst(lc);
+		NamedArgExpr *named		= IsA(candidate, NamedArgExpr)
+										? (NamedArgExpr *)candidate
+										: NULL;
+
+		if ((named ? named->argnumber : foreach_current_index(lc)) != name_arg)
+			continue;
+		arg = named ? (Node *)named->arg : candidate;
+		break;
+	}
+	while (arg && (IsA(arg, RelabelType) || IsA(arg, CollateExpr)))
+	{
+		if (IsA(arg, RelabelType))
+			arg = (Node *)((RelabelType *)arg)->arg;
+		else
+			arg = (Node *)((CollateExpr *)arg)->arg;
+	}
+	if (!IsA(arg, Const))
+		return false;
+	name = (Const *)arg;
+	if (name->constisnull)
+		return true;
+	if (name->consttype != TEXTOID)
+		return false;
+	index_name = TextDatumGetCString(name->constvalue);
+	index_oid  = tp_resolve_index_name_shared(index_name);
+	pfree(index_name);
+	return OidIsValid(index_oid);
+}
+
+/*
+ * Built-in routines dispatch to the support functions of their argument
+ * types (array and row comparison, casts, domain checks), so every typed
+ * node must produce an allowed type.
+ */
+static bool
+parse_fold_node_type_allowed(Node *node, BM25OidCache *oids)
+{
+	switch (nodeTag(node))
+	{
+	case T_Const:
+	case T_Param:
+	case T_FuncExpr:
+	case T_OpExpr:
+	case T_DistinctExpr:
+	case T_NullIfExpr:
+	case T_ScalarArrayOpExpr:
+	case T_RelabelType:
+	case T_CoerceViaIO:
+	case T_ArrayCoerceExpr:
+	case T_ConvertRowtypeExpr:
+	case T_CollateExpr:
+	case T_CaseExpr:
+	case T_ArrayExpr:
+	case T_RowExpr:
+	case T_CoalesceExpr:
+	case T_MinMaxExpr:
+	case T_FieldSelect:
+	case T_FieldStore:
+	case T_SubscriptingRef:
+	case T_CoerceToDomain:
+	case T_Aggref:
+	case T_WindowFunc:
+		return parse_fold_type_allowed(exprType(node), oids);
+	default:
+		return true;
+	}
+}
+
+/* eval_const_expressions can invoke routines not represented by FuncExpr. */
+static bool
+parse_fold_expression_walker(Node *node, void *context)
+{
+	BM25OidCache *oids = context;
+
+	if (node == NULL)
+		return false;
+	if (!parse_fold_node_type_allowed(node, oids))
+		return true;
+	if (IsA(node, FuncExpr))
+	{
+		FuncExpr *call = (FuncExpr *)node;
+
+		if (!parse_fold_object_allowed(
+					ProcedureRelationId, call->funcid, oids->extension_oid) ||
+			!parse_fold_named_index_exists(call, oids))
+			return true;
+	}
+	else if (
+			IsA(node, OpExpr) || IsA(node, DistinctExpr) ||
+			IsA(node, NullIfExpr))
+	{
+		OpExpr *op = (OpExpr *)node;
+
+		if (!parse_fold_object_allowed(
+					OperatorRelationId, op->opno, oids->extension_oid) ||
+			!parse_fold_object_allowed(
+					ProcedureRelationId,
+					OidIsValid(op->opfuncid) ? op->opfuncid
+											 : get_opcode(op->opno),
+					oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, ScalarArrayOpExpr))
+	{
+		ScalarArrayOpExpr *op = (ScalarArrayOpExpr *)node;
+
+		if (!parse_fold_object_allowed(
+					OperatorRelationId, op->opno, oids->extension_oid) ||
+			!parse_fold_object_allowed(
+					ProcedureRelationId,
+					OidIsValid(op->opfuncid) ? op->opfuncid
+											 : get_opcode(op->opno),
+					oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, MinMaxExpr))
+	{
+		MinMaxExpr	   *minmax = (MinMaxExpr *)node;
+		TypeCacheEntry *typentry;
+
+		typentry = lookup_type_cache(minmax->minmaxtype, TYPECACHE_CMP_PROC);
+		if (!parse_fold_type_allowed(minmax->minmaxtype, oids) ||
+			!OidIsValid(typentry->cmp_proc) ||
+			!parse_fold_object_allowed(
+					ProcedureRelationId,
+					typentry->cmp_proc,
+					oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, CoerceViaIO))
+	{
+		CoerceViaIO *coerce = (CoerceViaIO *)node;
+		Oid			 outfunc;
+		Oid			 infunc;
+		Oid			 ioparam;
+		bool		 typisvarlena;
+
+		getTypeOutputInfo(
+				exprType((Node *)coerce->arg), &outfunc, &typisvarlena);
+		getTypeInputInfo(coerce->resulttype, &infunc, &ioparam);
+		if (!parse_fold_object_allowed(
+					ProcedureRelationId, outfunc, oids->extension_oid) ||
+			!parse_fold_object_allowed(
+					ProcedureRelationId, infunc, oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, SubscriptingRef))
+	{
+		SubscriptingRef *ref = (SubscriptingRef *)node;
+		Oid				 elemtype;
+		Oid handler = get_typsubscript(ref->refcontainertype, &elemtype);
+
+		if (!OidIsValid(handler) ||
+			!parse_fold_object_allowed(
+					ProcedureRelationId, handler, oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, WindowFunc))
+	{
+		WindowFunc *func = (WindowFunc *)node;
+
+		if (!parse_fold_object_allowed(
+					ProcedureRelationId, func->winfnoid, oids->extension_oid))
+			return true;
+	}
+	else if (IsA(node, Aggref))
+	{
+		Aggref *agg = (Aggref *)node;
+
+		if (!parse_fold_object_allowed(
+					ProcedureRelationId, agg->aggfnoid, oids->extension_oid))
+			return true;
+	}
+
+	return expression_tree_walker(node, parse_fold_expression_walker, context);
+}
+
+static Node *
+fold_parse_score_expression(Node *node, BM25OidCache *oids)
+{
+	if (parse_fold_expression_walker(node, oids))
+		return node;
+	return fold_score_expression(node, oids);
+}
+
 /*
  * Transform text <@> bm25query with unresolved index.
  * Returns transformed OpExpr or NULL if no transformation needed.
@@ -1255,7 +1480,8 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		/* Inspection must not freeze a catalog default in a stored query. */
 		right = copyObject(right);
 		prepare_literal_weight(right, oids);
-		right = fold_score_expression(right, oids);
+		right = context->plan_time ? fold_score_expression(right, oids)
+								   : fold_parse_score_expression(right, oids);
 	}
 	constNode = tp_scan_query_constant(right);
 	if (!constNode || constNode->consttype != oids->tpquery_type_oid ||
@@ -1461,7 +1687,7 @@ transform_text_text_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 }
 
 /* Forward declaration */
-static void resolve_indexes_in_query(Query *query);
+static void resolve_indexes_in_query(Query *query, bool plan_time);
 
 /*
  * Mutator function to resolve unresolved tpquery constants.
@@ -1501,7 +1727,8 @@ resolve_index_mutator(Node *node, void *context_arg)
 		SubLink *sublink = (SubLink *)node;
 
 		if (sublink->subselect && IsA(sublink->subselect, Query))
-			resolve_indexes_in_query((Query *)sublink->subselect);
+			resolve_indexes_in_query(
+					(Query *)sublink->subselect, context->plan_time);
 	}
 
 	return expression_tree_mutator(node, resolve_index_mutator, context);
@@ -1530,7 +1757,7 @@ resolve_indexes_in_targetlist(Query *query, ResolveIndexContext *context)
  * Process subqueries in CTEs and FROM clause.
  */
 static void
-resolve_indexes_in_subqueries(Query *query)
+resolve_indexes_in_subqueries(Query *query, bool plan_time)
 {
 	ListCell *lc;
 
@@ -1540,7 +1767,7 @@ resolve_indexes_in_subqueries(Query *query)
 		CommonTableExpr *cte = (CommonTableExpr *)lfirst(lc);
 
 		if (cte->ctequery && IsA(cte->ctequery, Query))
-			resolve_indexes_in_query((Query *)cte->ctequery);
+			resolve_indexes_in_query((Query *)cte->ctequery, plan_time);
 	}
 
 	/* Process FROM subqueries */
@@ -1549,12 +1776,12 @@ resolve_indexes_in_subqueries(Query *query)
 		RangeTblEntry *rte = (RangeTblEntry *)lfirst(lc);
 
 		if (rte->rtekind == RTE_SUBQUERY && rte->subquery)
-			resolve_indexes_in_query(rte->subquery);
+			resolve_indexes_in_query(rte->subquery, plan_time);
 	}
 }
 
 static void
-resolve_indexes_in_query(Query *query)
+resolve_indexes_in_query(Query *query, bool plan_time)
 {
 	ResolveIndexContext context;
 	BM25OidCache		oid_cache;
@@ -1564,6 +1791,7 @@ resolve_indexes_in_query(Query *query)
 
 	context.query	  = query;
 	context.oid_cache = &oid_cache;
+	context.plan_time = plan_time;
 
 	/* Process target list */
 	resolve_indexes_in_targetlist(query, &context);
@@ -1578,7 +1806,7 @@ resolve_indexes_in_query(Query *query)
 		query->havingQual = resolve_index_mutator(query->havingQual, &context);
 
 	/* Process subqueries */
-	resolve_indexes_in_subqueries(query);
+	resolve_indexes_in_subqueries(query, plan_time);
 }
 
 /*
@@ -1601,8 +1829,8 @@ tp_post_parse_analyze_hook(
 	 * transaction block (e.g., ROLLBACK after a failed query). In that
 	 * state, catalog lookups are forbidden.
 	 */
-	if (IsTransactionState())
-		resolve_indexes_in_query(query);
+	if (IsTransactionState() && !IsBinaryUpgrade)
+		resolve_indexes_in_query(query, false);
 
 	if (prev_post_parse_analyze_hook)
 		prev_post_parse_analyze_hook(pstate, query, jstate);
@@ -6735,6 +6963,8 @@ tp_planner_hook(
 					cursorOptions,
 					boundParams TP_PLANNER_HOOK_PASS_EXTRA);
 	}
+
+	resolve_indexes_in_query(parse, true);
 
 	/* Each recursive planner call owns its context, including calls that
 	 * contain no BM25 operators. Query-level requirements are collected in
