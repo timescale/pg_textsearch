@@ -139,10 +139,13 @@ typedef enum
 	CACHE_VALID		 /* Extension installed, OIDs cached */
 } CacheState;
 
-static CacheState	oid_cache_state = CACHE_UNKNOWN;
-static BM25OidCache cached_oids;
-static HTAB		   *field_provider_cache	= NULL;
-static bool			invalidation_registered = false;
+static CacheState	 oid_cache_state = CACHE_UNKNOWN;
+static BM25OidCache	 cached_oids;
+static HTAB			*field_provider_cache	   = NULL;
+static MemoryContext weight_wrapper_context	   = NULL;
+static HTAB			*weight_wrapper_cache	   = NULL;
+static uint64		 weight_wrapper_generation = 0;
+static bool			 invalidation_registered   = false;
 
 /*
  * Structure to track explicit index requirements for a relation/column.
@@ -509,7 +512,9 @@ typedef enum FieldProviderState
 {
 	FIELD_PROVIDER_CHECKING,
 	FIELD_PROVIDER_NO,
-	FIELD_PROVIDER_YES
+	FIELD_PROVIDER_YES,
+	/* No so far, but it relied on an ancestor still being checked. */
+	FIELD_PROVIDER_TENTATIVE
 } FieldProviderState;
 
 typedef struct FieldProviderEntry
@@ -518,12 +523,25 @@ typedef struct FieldProviderEntry
 	FieldProviderState state;
 } FieldProviderEntry;
 
+typedef struct WeightWrapperEntry
+{
+	Oid	  funcid;
+	Oid	  userid;
+	char *search_path;
+	bool  veto;
+} WeightWrapperEntry;
+
 static void
 reset_field_provider_cache(void)
 {
 	if (field_provider_cache != NULL)
 		hash_destroy(field_provider_cache);
 	field_provider_cache = NULL;
+	if (weight_wrapper_context != NULL)
+		MemoryContextDelete(weight_wrapper_context);
+	weight_wrapper_context = NULL;
+	weight_wrapper_cache   = NULL;
+	weight_wrapper_generation++;
 }
 
 /*
@@ -532,7 +550,7 @@ reset_field_provider_cache(void)
  * the transitive dependency result by OID.
  */
 static bool
-is_field_provider_walk(Oid funcid, Oid field_oid)
+is_field_provider_walk(Oid funcid, Oid field_oid, bool *tentative)
 {
 	FieldProviderEntry *entry;
 	HeapTuple			proc;
@@ -544,6 +562,7 @@ is_field_provider_walk(Oid funcid, Oid field_oid)
 			{.keysize = sizeof(Oid), .entrysize = sizeof(FieldProviderEntry)};
 	bool found;
 	bool provides = false;
+	bool pending  = false;
 
 	check_stack_depth();
 	CHECK_FOR_INTERRUPTS();
@@ -566,7 +585,12 @@ is_field_provider_walk(Oid funcid, Oid field_oid)
 	}
 	entry = hash_search(field_provider_cache, &funcid, HASH_ENTER, &found);
 	if (found)
+	{
+		if (entry->state == FIELD_PROVIDER_CHECKING ||
+			entry->state == FIELD_PROVIDER_TENTATIVE)
+			*tentative = true;
 		return entry->state == FIELD_PROVIDER_YES;
+	}
 	entry->state = FIELD_PROVIDER_CHECKING;
 
 	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
@@ -602,7 +626,7 @@ is_field_provider_walk(Oid funcid, Oid field_oid)
 		CHECK_FOR_INTERRUPTS();
 		if (dep->refclassid == ProcedureRelationId &&
 			(dep->refobjid == field_oid ||
-			 is_field_provider_walk(dep->refobjid, field_oid)))
+			 is_field_provider_walk(dep->refobjid, field_oid, &pending)))
 		{
 			provides = true;
 			break;
@@ -612,8 +636,41 @@ is_field_provider_walk(Oid funcid, Oid field_oid)
 	table_close(deps, AccessShareLock);
 	entry = hash_search(field_provider_cache, &funcid, HASH_FIND, NULL);
 	Assert(entry != NULL);
-	entry->state = provides ? FIELD_PROVIDER_YES : FIELD_PROVIDER_NO;
+	if (provides)
+		entry->state = FIELD_PROVIDER_YES;
+	else if (pending)
+	{
+		entry->state = FIELD_PROVIDER_TENTATIVE;
+		*tentative	 = true;
+	}
+	else
+		entry->state = FIELD_PROVIDER_NO;
 	return provides;
+}
+
+/*
+ * Settle the answers that depended on an ancestor of this walk.  Every such
+ * ancestor lies on the path from the root, so if the root is not a provider
+ * none of them is, and the tentative answers are final.  Otherwise forget
+ * them: a later walk recomputes them once nothing is in progress.
+ */
+static void
+settle_field_provider_walk(bool root_provides)
+{
+	HASH_SEQ_STATUS		status;
+	FieldProviderEntry *entry;
+
+	hash_seq_init(&status, field_provider_cache);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (entry->state != FIELD_PROVIDER_TENTATIVE)
+			continue;
+		if (root_provides)
+			hash_search(
+					field_provider_cache, &entry->funcid, HASH_REMOVE, NULL);
+		else
+			entry->state = FIELD_PROVIDER_NO;
+	}
 }
 
 /* An interrupted walk must not leave entries marked in progress. */
@@ -621,10 +678,13 @@ static bool
 is_field_provider(Oid funcid, Oid field_oid)
 {
 	bool provides;
+	bool tentative = false;
 
 	PG_TRY();
 	{
-		provides = is_field_provider_walk(funcid, field_oid);
+		provides = is_field_provider_walk(funcid, field_oid, &tentative);
+		if (tentative && field_provider_cache != NULL)
+			settle_field_provider_walk(provides);
 	}
 	PG_CATCH();
 	{
@@ -2442,8 +2502,13 @@ score_expression_table(
 			{.rtable = rtable, .include_partitioned = include_partitioned};
 	Oid result;
 
+	/* In the planning context, so an error during the walk frees it. */
+	ctl.hcxt		= CurrentMemoryContext;
 	context.columns = hash_create(
-			"BM25 score plan columns", 32, &ctl, HASH_ELEM | HASH_BLOBS);
+			"BM25 score plan columns",
+			32,
+			&ctl,
+			HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	result = score_expression_table_internal(plan, expr, &context);
 	hash_destroy(context.columns);
 	return result;
@@ -2814,8 +2879,11 @@ column_followed(PartitionScoreContext *context, void *column)
 {
 	HTAB **followed = &context->followed[context->reject_field_input]
 										[context->rows_preserved];
-	HASHCTL ctl = {.keysize = sizeof(void *), .entrysize = sizeof(void *)};
-	bool	found;
+	HASHCTL ctl =
+			{.keysize	= sizeof(void *),
+			 .entrysize = sizeof(void *),
+			 .hcxt		= CurrentMemoryContext};
+	bool found;
 
 	score_walk_step(context->budget);
 	if (*followed == NULL)
@@ -2823,7 +2891,7 @@ column_followed(PartitionScoreContext *context, void *column)
 				"BM25 followed score columns",
 				32,
 				&ctl,
-				HASH_ELEM | HASH_BLOBS);
+				HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 	hash_search(*followed, &column, HASH_ENTER, &found);
 	return found;
 }
@@ -3204,7 +3272,9 @@ score_cte_barrier(Node *node, void *arg)
 
 	if (!node)
 		return false;
-	score_walk_step(source->budget);
+	/* Literal lists are wide, not deep: charge only for structure. */
+	if (!IsA(node, Const))
+		score_walk_step(source->budget);
 	if (IsA(node, Query))
 	{
 		Query	*query = (Query *)node;
@@ -3233,7 +3303,9 @@ inline_score_cte(Node *node, void *arg)
 
 	if (!node)
 		return false;
-	score_walk_step(source->budget);
+	/* Literal lists are wide, not deep: charge only for structure. */
+	if (!IsA(node, Const))
+		score_walk_step(source->budget);
 	if (IsA(node, Query))
 	{
 		ScoreCTE sub = {source->cte, source->budget, source->depth + 1};
@@ -3272,7 +3344,8 @@ expand_score_ctes(Node *node, void *arg)
 
 	if (!node)
 		return false;
-	score_walk_step(context->budget);
+	if (!IsA(node, Const))
+		score_walk_step(context->budget);
 	if (IsA(node, Query))
 	{
 		Query	 *query = (Query *)node;
@@ -6158,10 +6231,31 @@ sql_body_has_weight(HeapTuple tuple)
 static bool
 scalar_weight_wrapper(Oid funcid)
 {
-	HeapTuple	 tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
-	Form_pg_proc proc;
-	bool		 veto;
+	HeapTuple			tuple;
+	Form_pg_proc		proc;
+	WeightWrapperEntry *entry;
+	const char *path = namespace_search_path ? namespace_search_path : "";
+	uint64		generation;
+	bool		found;
+	bool		veto;
 
+	/*
+	 * Remember the verdict per function.  The body's names resolve through
+	 * the search path, so keep it only for the same path and role.  Any
+	 * function change invalidates the OID cache, which drops this one.
+	 */
+	if (oid_cache_state != CACHE_VALID)
+		reset_field_provider_cache();
+	else if (weight_wrapper_cache != NULL)
+	{
+		entry = hash_search(weight_wrapper_cache, &funcid, HASH_FIND, NULL);
+		if (entry != NULL && entry->userid == GetUserId() &&
+			strcmp(entry->search_path, path) == 0)
+			return entry->veto;
+	}
+	generation = weight_wrapper_generation;
+
+	tuple = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for function %u", funcid);
 	proc = (Form_pg_proc)GETSTRUCT(tuple);
@@ -6170,6 +6264,38 @@ scalar_weight_wrapper(Oid funcid)
 		   heap_attisnull(tuple, Anum_pg_proc_proconfig, NULL) &&
 		   sql_body_has_weight(tuple);
 	ReleaseSysCache(tuple);
+
+	/* Store nothing if the check reset the cache or the OIDs changed. */
+	if (oid_cache_state != CACHE_VALID ||
+		generation != weight_wrapper_generation)
+		return veto;
+	if (weight_wrapper_cache == NULL)
+	{
+		HASHCTL ctl =
+				{.keysize	= sizeof(Oid),
+				 .entrysize = sizeof(WeightWrapperEntry)};
+
+		weight_wrapper_context = AllocSetContextCreate(
+				CacheMemoryContext,
+				"BM25 weight wrapper cache",
+				ALLOCSET_SMALL_SIZES);
+		ctl.hcxt			 = weight_wrapper_context;
+		weight_wrapper_cache = hash_create(
+				"BM25 weight wrappers",
+				32,
+				&ctl,
+				HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	{
+		char *copy = MemoryContextStrdup(weight_wrapper_context, path);
+
+		entry = hash_search(weight_wrapper_cache, &funcid, HASH_ENTER, &found);
+		if (found)
+			pfree(entry->search_path);
+		entry->search_path = copy;
+		entry->userid	   = GetUserId();
+		entry->veto		   = veto;
+	}
 	return veto;
 }
 
