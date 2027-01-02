@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TEST_PORT="${TEST_PORT:-55735}"
 TEST_DB=vacuum_full_lock_order_test
 DATA_DIR="${SCRIPT_DIR}/../tmp_vacuum_full_lock_order_${TEST_PORT}_$$"
-SOCKET_DIR="@vfl_${TEST_PORT}_$$"
+SOCKET_DIR="$(mktemp -d "${TMPDIR:-/tmp}/pgts-vfl.XXXXXX")"
 LOGFILE="${DATA_DIR}/postgres.log"
 PG_CONFIG_BIN="${PG_CONFIG:-pg_config}"
 PGBINDIR="$("${PG_CONFIG_BIN}" --bindir)"
@@ -33,7 +33,7 @@ cleanup() {
         "${PGBINDIR}/pg_ctl" stop -D "${DATA_DIR}" -m immediate \
             >/dev/null 2>&1 || true
     fi
-    rm -rf "${DATA_DIR}"
+    rm -rf "${DATA_DIR}" "${SOCKET_DIR}"
     exit "${exit_code}"
 }
 
