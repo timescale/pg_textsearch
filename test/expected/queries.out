@@ -201,6 +201,42 @@ NOTICE:  BM25 index scan: tid=(0,7), BM25_score=-3.3220
   7 | Document Classification       |      -3.322026 |        -3.322026 | ✓ CONSISTENT
 (2 rows)
 
+-- A query at exactly the distinct-term limit still runs.
+SELECT count(*) AS at_term_limit
+FROM (SELECT 1 FROM articles
+      ORDER BY content <@> to_bm25query(
+          (SELECT string_agg('term' || g, ' ')
+           FROM generate_series(1, 9999) g) || ' database',
+          'articles_tapir_idx')
+      LIMIT 1) s;
+NOTICE:  BM25 index scan: tid=(0,6), BM25_score=-1.3220
+ at_term_limit 
+---------------
+             1
+(1 row)
+
+-- Reject excessive query fan-out before allocating scoring iterators.
+DO $$
+DECLARE
+    oversized text;
+BEGIN
+    SELECT string_agg('term' || g, ' ') INTO oversized
+    FROM generate_series(1, 10001) g;
+
+    BEGIN
+        PERFORM content
+        FROM articles
+        ORDER BY content <@> to_bm25query(
+            oversized, 'articles_tapir_idx')
+        LIMIT 1;
+        RAISE EXCEPTION 'expected program_limit_exceeded';
+    EXCEPTION
+        WHEN program_limit_exceeded THEN
+            RAISE NOTICE 'oversized BM25 query rejected';
+    END;
+END
+$$;
+NOTICE:  oversized BM25 query rejected
 -- Cleanup
 DROP TABLE articles CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;

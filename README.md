@@ -568,6 +568,11 @@ WHERE am.amname = 'bm25';
 
 ## Limitations
 
+- A ranked query supports at most 10,000 distinct `(field, term)` pairs
+  and 20,000 analyzed term entries across all weighted clauses. Larger
+  queries fail with `program_limit_exceeded` before per-term scoring
+  iterators are allocated.
+
 ### Row-Level Security
 
 BM25 corpus statistics include all indexed rows, including rows hidden by RLS.
