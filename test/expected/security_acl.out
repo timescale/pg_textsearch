@@ -24,6 +24,13 @@ NOTICE:  BM25 index build started for relation expr_bm25
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 1 documents, avg_length=4.00
+CREATE INDEX case_bm25 ON victim.expr_docs
+    USING bm25((CASE WHEN false THEN b ELSE a END))
+    WITH (text_config='english');
+NOTICE:  BM25 index build started for relation case_bm25
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
 -- Partial index whose predicate references a non-indexed column.
 CREATE TABLE victim.part_docs (id serial, body text, flag boolean);
 INSERT INTO victim.part_docs (body, flag) VALUES
@@ -35,6 +42,29 @@ NOTICE:  BM25 index build started for relation part_bm25
 NOTICE:  Using text search configuration: english
 NOTICE:  Using index options: k1=1.20, b=0.75
 NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+CREATE INDEX or_bm25 ON victim.part_docs USING bm25(body)
+    WITH (text_config='english') WHERE flag OR true;
+NOTICE:  BM25 index build started for relation or_bm25
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+-- Constant functions in stored definitions must not run while checking
+-- column privileges.
+CREATE FUNCTION victim.definition_probe(label text) RETURNS text
+LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    RAISE NOTICE 'definition probe ran as %', current_user;
+    RETURN label;
+END
+$$;
+CREATE TABLE victim.probe_docs (id serial, body text);
+INSERT INTO victim.probe_docs (body) VALUES ('alpha apple');
+SET client_min_messages = warning;
+CREATE INDEX probe_bm25 ON victim.probe_docs
+    USING bm25((body || victim.definition_probe('')))
+    WITH (text_config='english')
+    WHERE victim.definition_probe('predicate') = 'predicate';
+RESET client_min_messages;
 -- Idempotent role setup
 DO $$
 DECLARE
@@ -43,7 +73,7 @@ BEGIN
     FOREACH r IN ARRAY ARRAY['bm25_attacker', 'bm25_reader',
                              'bm25_colreader', 'bm25_wrongcol',
                              'bm25_nousage', 'bm25_exprreader',
-                             'bm25_predreader']
+                             'bm25_predreader', 'bm25_probereader']
     LOOP
         IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = r) THEN
             EXECUTE format('REASSIGN OWNED BY %I TO CURRENT_USER', r);
@@ -78,6 +108,10 @@ GRANT SELECT (a) ON victim.expr_docs TO bm25_exprreader;
 CREATE ROLE bm25_predreader LOGIN;
 GRANT USAGE ON SCHEMA victim TO bm25_predreader;
 GRANT SELECT (body) ON victim.part_docs TO bm25_predreader;
+-- Reader used to verify definition functions are not evaluated.
+CREATE ROLE bm25_probereader LOGIN;
+GRANT USAGE ON SCHEMA victim TO bm25_probereader;
+GRANT SELECT (body) ON victim.probe_docs TO bm25_probereader;
 -- Owner baseline: scoring works.
 SELECT ('alpha'::text <@>
         (SELECT to_bm25query('alpha', 'victim.docs_bm25'))) < 0
@@ -128,6 +162,10 @@ SET ROLE bm25_exprreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.expr_bm25')) AS expr_denied;
 ERROR:  permission denied for column "b" of relation "expr_docs"
+-- Authorization uses the stored definition, even for a simplified arm.
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.case_bm25')) AS case_denied;
+ERROR:  permission denied for column "b" of relation "expr_docs"
 RESET ROLE;
 GRANT SELECT (b) ON victim.expr_docs TO bm25_exprreader;
 SET ROLE bm25_exprreader;
@@ -148,6 +186,9 @@ SET ROLE bm25_predreader;
 SELECT 'alpha'::text <@>
        (SELECT to_bm25query('alpha', 'victim.part_bm25')) AS pred_denied;
 ERROR:  permission denied for column "flag" of relation "part_docs"
+SELECT 'alpha'::text <@>
+       (SELECT to_bm25query('alpha', 'victim.or_bm25')) AS or_denied;
+ERROR:  permission denied for column "flag" of relation "part_docs"
 RESET ROLE;
 GRANT SELECT (flag) ON victim.part_docs TO bm25_predreader;
 SET ROLE bm25_predreader;
@@ -156,6 +197,21 @@ SELECT ('alpha'::text <@>
     AS pred_allowed;
  pred_allowed 
 --------------
+ t
+(1 row)
+
+RESET ROLE;
+------------------------------------------------------------------
+-- Stored-definition functions are not evaluated by the privilege check.
+-- Reconnect so the check reads a fresh relcache entry rather than
+-- definitions cached while this session built the indexes.
+------------------------------------------------------------------
+\c
+SET ROLE bm25_probereader;
+SELECT ('alpha'::text <@>
+        (SELECT 'victim.probe_bm25:alpha'::bm25query)) < 0 AS probe_allowed;
+ probe_allowed 
+---------------
  t
 (1 row)
 
@@ -196,13 +252,15 @@ SELECT ('alpha'::text <@>
 RESET ROLE;
 -- Cleanup
 DROP SCHEMA victim CASCADE;
-NOTICE:  drop cascades to 3 other objects
+NOTICE:  drop cascades to 5 other objects
 DETAIL:  drop cascades to table victim.docs
 drop cascades to table victim.expr_docs
 drop cascades to table victim.part_docs
+drop cascades to function victim.definition_probe(text)
+drop cascades to table victim.probe_docs
 DROP OWNED BY bm25_attacker, bm25_reader, bm25_colreader,
               bm25_wrongcol, bm25_nousage, bm25_exprreader,
-              bm25_predreader CASCADE;
+              bm25_predreader, bm25_probereader CASCADE;
 DROP ROLE bm25_attacker;
 DROP ROLE bm25_reader;
 DROP ROLE bm25_colreader;
@@ -210,4 +268,5 @@ DROP ROLE bm25_wrongcol;
 DROP ROLE bm25_nousage;
 DROP ROLE bm25_exprreader;
 DROP ROLE bm25_predreader;
+DROP ROLE bm25_probereader;
 DROP EXTENSION pg_textsearch;
