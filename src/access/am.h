@@ -27,7 +27,8 @@
  */
 typedef struct TpScanOpaqueData
 {
-	MemoryContext scan_context; /* Memory context for scan */
+	MemoryContext scan_context;	   /* Memory context for scan */
+	MemoryContext scoring_context; /* Reset for each scoring execution */
 
 	/* Query processing state */
 	char		 *query_text;		/* Search query text */
