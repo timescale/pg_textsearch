@@ -830,5 +830,44 @@ FROM agg_parent WHERE id < 100;
  -0.2877
 (1 row)
 
+SET plan_cache_mode = force_generic_plan;
+PREPARE agg_leaf_score(int) AS
+SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
+FROM agg_parent WHERE id < $1;
+EXECUTE agg_leaf_score(100);
+  round  
+---------
+ -0.2877
+(1 row)
+
+DEALLOCATE agg_leaf_score;
+RESET plan_cache_mode;
 DROP TABLE agg_parent;
+-- A plain aggregate over an inheritance parent scores its input rows.
+CREATE TABLE agg_inh_parent (id int, body text);
+CREATE TABLE agg_inh_child () INHERITS (agg_inh_parent);
+INSERT INTO agg_inh_parent VALUES (1, 'hello world');
+INSERT INTO agg_inh_child VALUES (2, 'hello there');
+CREATE INDEX agg_inh_parent_idx ON agg_inh_parent USING bm25 (body)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation agg_inh_parent_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=2.00
+CREATE INDEX agg_inh_child_idx ON agg_inh_child USING bm25 (body)
+    WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation agg_inh_child_idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=1.00
+SELECT round(min(body <@>
+                 to_bm25query('hello', 'agg_inh_parent_idx'))::numeric, 4)
+FROM agg_inh_parent;
+  round  
+---------
+ -0.2877
+(1 row)
+
+DROP TABLE agg_inh_parent CASCADE;
+NOTICE:  drop cascades to table agg_inh_child
 DROP EXTENSION pg_textsearch CASCADE;

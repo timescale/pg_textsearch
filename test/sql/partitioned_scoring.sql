@@ -604,6 +604,27 @@ SELECT count(*) FROM agg_parent WHERE id < 0
 HAVING min(body <@> to_bm25query('hello', 'agg_p1_idx')) IS NULL;
 SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
 FROM agg_parent WHERE id < 100;
+SET plan_cache_mode = force_generic_plan;
+PREPARE agg_leaf_score(int) AS
+SELECT round(min(body <@> to_bm25query('hello', 'agg_p1_idx'))::numeric, 4)
+FROM agg_parent WHERE id < $1;
+EXECUTE agg_leaf_score(100);
+DEALLOCATE agg_leaf_score;
+RESET plan_cache_mode;
 DROP TABLE agg_parent;
+
+-- A plain aggregate over an inheritance parent scores its input rows.
+CREATE TABLE agg_inh_parent (id int, body text);
+CREATE TABLE agg_inh_child () INHERITS (agg_inh_parent);
+INSERT INTO agg_inh_parent VALUES (1, 'hello world');
+INSERT INTO agg_inh_child VALUES (2, 'hello there');
+CREATE INDEX agg_inh_parent_idx ON agg_inh_parent USING bm25 (body)
+    WITH (text_config = 'english');
+CREATE INDEX agg_inh_child_idx ON agg_inh_child USING bm25 (body)
+    WITH (text_config = 'english');
+SELECT round(min(body <@>
+                 to_bm25query('hello', 'agg_inh_parent_idx'))::numeric, 4)
+FROM agg_inh_parent;
+DROP TABLE agg_inh_parent CASCADE;
 
 DROP EXTENSION pg_textsearch CASCADE;
