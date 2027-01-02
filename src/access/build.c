@@ -460,9 +460,20 @@ tp_compact_inline(TpLocalIndexState *index_state, Relation index_rel)
 static void
 tp_compact_build_private(TpLocalIndexState *index_state, Relation index_rel)
 {
-	Assert(index_state->lock_held);
-	while (tp_compact_step(index_state, index_rel))
-		CHECK_FOR_INTERRUPTS();
+	Assert(!index_state->lock_held);
+
+	tp_acquire_index_lock(index_state, LW_EXCLUSIVE);
+	PG_TRY();
+	{
+		while (tp_compact_step(index_state, index_rel))
+			CHECK_FOR_INTERRUPTS();
+	}
+	PG_FINALLY();
+	{
+		if (index_state->lock_held)
+			tp_release_index_lock(index_state);
+	}
+	PG_END_TRY();
 }
 
 void
@@ -898,6 +909,16 @@ tp_spill_memtable(PG_FUNCTION_ARGS)
 
 	/* Open the index */
 	index_rel = index_open(index_oid, RowExclusiveLock);
+
+	if (index_rel->rd_index == NULL || !index_rel->rd_index->indisready ||
+		!index_rel->rd_index->indisvalid || !index_rel->rd_index->indislive)
+	{
+		index_close(index_rel, RowExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("index \"%s\" is not ready for explicit spill",
+						index_name)));
+	}
 
 	/* Get index state */
 	index_state = tp_get_local_index_state(RelationGetRelid(index_rel));
@@ -1782,6 +1803,12 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 					 nworkers);
 			}
 
+			/*
+			 * Keep external maintenance out while workers and the leader
+			 * construct and publish the new index storage.  Use the same
+			 * maintenance-before-LWLock order as the serial build.
+			 */
+			tp_compaction_lock(index);
 			par_result =
 					tp_build_parallel(heap, index, indexInfo, k1, b, nworkers);
 
@@ -1810,6 +1837,7 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 				UnlockReleaseBuffer(metabuf);
 			}
 
+			tp_compaction_unlock(index);
 			return par_result;
 		}
 
@@ -1846,7 +1874,14 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		double				 reltuples;
 
 		index_state = build_state;
-		tp_acquire_index_lock(index_state, LW_EXCLUSIVE);
+
+		/*
+		 * CREATE INDEX CONCURRENTLY exposes its catalog row before this
+		 * serial build finishes.  Serialize all storage maintenance for the
+		 * duration of the build, using the same maintenance-before-LWLock
+		 * order as runtime compaction and VACUUM.
+		 */
+		tp_compaction_lock(index);
 
 		/* Budget: maintenance_work_mem (in KB) -> bytes */
 		budget = (Size)maintenance_work_mem * 1024L;
@@ -1927,13 +1962,6 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		record_or_report_build_completion(progress, total_docs, total_len);
 
 		/*
-		 * Release the per-index lock before finalizing.
-		 * Critical for partitioned tables to avoid hitting
-		 * MAX_SIMUL_LWLOCKS limit.
-		 */
-		tp_release_index_lock(index_state);
-
-		/*
 		 * The build output is complete; invalidate the derived runtime
 		 * cache in place without replacing its stable allocation.
 		 */
@@ -1942,6 +1970,8 @@ tp_build(Relation heap, Relation index, IndexInfo *indexInfo)
 		/* Cleanup */
 		tp_build_context_destroy(build_ctx);
 		MemoryContextDelete(bs.per_doc_ctx);
+
+		tp_compaction_unlock(index);
 	}
 
 	return result;
