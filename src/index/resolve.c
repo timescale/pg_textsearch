@@ -153,17 +153,33 @@ tp_resolve_index_name_shared(const char *index_name)
 	return index_oid;
 }
 
+static List *
+tp_read_index_definition(Relation index, AttrNumber attrnum)
+{
+	bool  isnull;
+	Datum value = SysCacheGetAttr(
+			INDEXRELID, index->rd_indextuple, attrnum, &isnull);
+	char *serialized;
+	List *definition;
+
+	if (isnull)
+		return NIL;
+	serialized = TextDatumGetCString(value);
+	definition = (List *)stringToNode(serialized);
+	pfree(serialized);
+	return definition;
+}
+
 /*
- * Heap columns, as pull_varattnos() offsets, that the index's key fields
- * (every key when fields is NULL) and, if asked, its predicate read.  It uses
- * the planned expressions, as the planner's own authorization does.
+ * Use the stored trees for privilege checks. The relcache's planned trees
+ * can evaluate functions during simplification and omit referenced columns.
  */
 Bitmapset *
 tp_index_field_attnos(
 		Relation index, const Bitmapset *fields, bool with_predicate)
 {
-	List	  *exprs  = RelationGetIndexExpressions(index);
-	ListCell  *expr	  = list_head(exprs);
+	List	  *exprs = tp_read_index_definition(index, Anum_pg_index_indexprs);
+	ListCell  *expr	 = list_head(exprs);
 	Bitmapset *attnos = NULL;
 
 	for (int i = 0; i < index->rd_index->indnkeyatts; i++)
@@ -185,7 +201,10 @@ tp_index_field_attnos(
 					attnos, attno - FirstLowInvalidHeapAttributeNumber);
 	}
 	if (with_predicate)
-		pull_varattnos((Node *)RelationGetIndexPredicate(index), 1, &attnos);
+		pull_varattnos(
+				(Node *)tp_read_index_definition(index, Anum_pg_index_indpred),
+				1,
+				&attnos);
 	return attnos;
 }
 
