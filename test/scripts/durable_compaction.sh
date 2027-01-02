@@ -11,7 +11,7 @@ DATA_DIR="${REPO_ROOT}/test/tmp_durable_compaction"
 KEEP_DIR="${REPO_ROOT}/test/tmp_durable_compaction_logs"
 SOCKET_DIR="${REPO_ROOT}"
 LOGFILE="${DATA_DIR}/postgres.log"
-TEST_PORT=55447
+TEST_PORT="${TEST_PORT:-55447}"
 TEST_DB=durable_compaction_test
 REMOTE_DB=durable_compaction_remote
 ROLLBACK_DB=durable_compaction_rollback
@@ -2117,6 +2117,116 @@ SQL
     sql_super -c "
         DROP TABLE public.lifecycle_cross_owner_detach_root,
                    public.lifecycle_cross_owner_detach_child;" >/dev/null
+}
+
+test_partition_detach_lock_order() {
+    local blocker_pid detach_output detach_pid detach_status=0
+
+    sql_as durable_owner <<'SQL' >/dev/null 2>&1
+CREATE TABLE public.lifecycle_detach_lock_root
+    (id integer, body text) PARTITION BY RANGE (id);
+CREATE TABLE public.lifecycle_detach_lock_child
+    PARTITION OF public.lifecycle_detach_lock_root
+    FOR VALUES FROM (0) TO (100);
+CREATE TABLE public.lifecycle_detach_lock_default
+    PARTITION OF public.lifecycle_detach_lock_root DEFAULT;
+SQL
+
+    PGAPPNAME=lifecycle-detach-lock-blocker sql_as durable_owner -c "
+        BEGIN;
+        LOCK TABLE public.lifecycle_detach_lock_default
+          IN ACCESS SHARE MODE;
+        SELECT pg_catalog.pg_sleep(120);" \
+        >"${DATA_DIR}/partition-detach-lock-blocker.out" 2>&1 &
+    blocker_pid=$!
+    for _ in $(seq 1 100); do
+        if [ "$(sql_super -c "SELECT count(*)
+              FROM pg_catalog.pg_stat_activity AS activity
+              JOIN pg_catalog.pg_locks AS relation_lock
+                ON relation_lock.pid = activity.pid
+              WHERE activity.application_name =
+                    'lifecycle-detach-lock-blocker'
+                AND relation_lock.relation =
+                    'public.lifecycle_detach_lock_default'::regclass
+                AND relation_lock.mode = 'AccessShareLock'
+                AND relation_lock.granted;")" = "1" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    assert_eq "detach lock blocker holds the default partition" "1" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-blocker'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_default'::regclass
+            AND relation_lock.mode = 'AccessShareLock'
+            AND relation_lock.granted;")"
+
+    detach_output="${DATA_DIR}/partition-detach-lock-order.out"
+    PGAPPNAME=lifecycle-detach-lock-order \
+        PGOPTIONS="-c statement_timeout=30s" \
+        sql_as durable_owner -c "
+        ALTER TABLE public.lifecycle_detach_lock_root
+          DETACH PARTITION public.lifecycle_detach_lock_child;" \
+        >"${detach_output}" 2>&1 &
+    detach_pid=$!
+    for _ in $(seq 1 100); do
+        if [ "$(sql_super -c "SELECT count(*)
+              FROM pg_catalog.pg_stat_activity AS activity
+              JOIN pg_catalog.pg_locks AS relation_lock
+                ON relation_lock.pid = activity.pid
+              WHERE activity.application_name =
+                    'lifecycle-detach-lock-order'
+                AND activity.wait_event_type = 'Lock'
+                AND relation_lock.relation =
+                    'public.lifecycle_detach_lock_default'::regclass
+                AND relation_lock.mode = 'AccessExclusiveLock'
+                AND NOT relation_lock.granted;")" = "1" ]; then
+            break
+        fi
+        sleep 0.1
+    done
+    assert_eq "detach waits for the default partition" "1" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-order'
+            AND activity.wait_event_type = 'Lock'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_default'::regclass
+            AND relation_lock.mode = 'AccessExclusiveLock'
+            AND NOT relation_lock.granted;")"
+    assert_eq "detach does not lock the named partition before core" "0" \
+        "$(sql_super -c "SELECT count(*)
+          FROM pg_catalog.pg_stat_activity AS activity
+          JOIN pg_catalog.pg_locks AS relation_lock
+            ON relation_lock.pid = activity.pid
+          WHERE activity.application_name =
+                'lifecycle-detach-lock-order'
+            AND relation_lock.relation =
+                'public.lifecycle_detach_lock_child'::regclass
+            AND relation_lock.granted;")"
+
+    sql_super -c "SELECT pg_catalog.pg_terminate_backend(pid)
+      FROM pg_catalog.pg_stat_activity
+      WHERE application_name =
+            'lifecycle-detach-lock-blocker';" >/dev/null
+    wait "${blocker_pid}" 2>/dev/null || true
+    wait "${detach_pid}" || detach_status=$?
+    if [ "${detach_status}" -ne 0 ]; then
+        error "partition detach lock-order check failed:
+$(cat "${detach_output}")"
+    fi
+
+    sql_as durable_owner -c "
+        DROP TABLE public.lifecycle_detach_lock_root,
+                   public.lifecycle_detach_lock_child;" >/dev/null
 }
 
 test_partition_detach_lineage() {
@@ -12214,6 +12324,7 @@ run_test test_direct_index_partition_attach
 run_test test_reused_intermediate_partition_options
 run_test test_skipped_partition_detach_reconciliation
 run_test test_cross_owner_partition_detach_reconciliation
+run_test test_partition_detach_lock_order
 run_test test_partition_detach_lineage
 run_test test_partitioned_existing_leaf_reconciliation
 run_test test_create_tracking_reentry

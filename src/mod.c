@@ -4082,20 +4082,6 @@ tp_alter_table_detaches_partition(AlterTableStmt *stmt)
 	return false;
 }
 
-static LOCKMODE
-tp_detached_partition_lockmode(AlterTableCmd *cmd)
-{
-	PartitionCmd *partition_cmd;
-
-	if (cmd->subtype == AT_DetachPartitionFinalize)
-		return AccessExclusiveLock;
-
-	Assert(cmd->subtype == AT_DetachPartition);
-	partition_cmd = castNode(PartitionCmd, cmd->def);
-	return partition_cmd->concurrent ? ShareUpdateExclusiveLock
-									 : AccessExclusiveLock;
-}
-
 static List *
 tp_detached_partition_oids(AlterTableStmt *stmt, Oid *parent_oid)
 {
@@ -4125,11 +4111,10 @@ tp_detached_partition_oids(AlterTableStmt *stmt, Oid *parent_oid)
 			cmd->subtype != AT_DetachPartitionFinalize)
 			continue;
 		partition_cmd = castNode(PartitionCmd, cmd->def);
-		partition_oid = RangeVarGetRelid(
-				partition_cmd->name,
-				tp_detached_partition_lockmode(cmd),
-				false);
-		if (list_member_oid(children, partition_oid))
+		partition_oid = RangeVarGetRelidExtended(
+				partition_cmd->name, NoLock, RVR_MISSING_OK, NULL, NULL);
+		if (OidIsValid(partition_oid) &&
+			list_member_oid(children, partition_oid))
 			partition_oids =
 					list_append_unique_oid(partition_oids, partition_oid);
 	}
