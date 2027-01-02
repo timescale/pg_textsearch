@@ -3647,10 +3647,40 @@ tp_vacuum_rewrites_storage(VacuumStmt *stmt)
 }
 
 static bool
-tp_vacuum_can_maintain_relation(Oid relation_oid)
+tp_vacuum_can_maintain_relation(Oid relation_oid, bool *is_missing)
 {
+	bool	  relation_missing = false;
+	AclResult aclresult;
+
+	aclresult = pg_class_aclcheck_ext(
+			relation_oid, GetUserId(), ACL_MAINTAIN, &relation_missing);
+	if (is_missing != NULL)
+		*is_missing = relation_missing;
+	if (relation_missing)
+		return false;
+
 	return object_ownercheck(DatabaseRelationId, MyDatabaseId, GetUserId()) ||
-		   tp_can_maintain_relation(relation_oid);
+		   aclresult == ACLCHECK_OK;
+}
+
+static void
+tp_vacuum_append_inheritance_children(
+		Oid relation_oid, List **pending_relations, List **seen_relations)
+{
+	List	 *children;
+	ListCell *lc;
+
+	children = find_inheritance_children(relation_oid, NoLock);
+	foreach (lc, children)
+	{
+		Oid child_oid = lfirst_oid(lc);
+
+		if (list_member_oid(*seen_relations, child_oid))
+			continue;
+		*pending_relations = lappend_oid(*pending_relations, child_oid);
+		*seen_relations	   = lappend_oid(*seen_relations, child_oid);
+	}
+	list_free(children);
 }
 
 static List *
@@ -3671,15 +3701,25 @@ tp_vacuum_skip_locked_relation_indexes(Oid relation_oid, bool include_children)
 		Relation child;
 		List	*child_indexes;
 
+		if (!tp_vacuum_can_maintain_relation(child_oid, NULL))
+			continue;
 		if (child_oid != relation_oid &&
 			!ConditionalLockRelationOid(child_oid, AccessShareLock))
 			continue;
-		if (!tp_vacuum_can_maintain_relation(child_oid))
+		if (!tp_vacuum_can_maintain_relation(child_oid, NULL))
+		{
+			if (child_oid != relation_oid)
+				UnlockRelationOid(child_oid, AccessShareLock);
 			continue;
+		}
 
 		child = try_relation_open(child_oid, NoLock);
 		if (child == NULL)
+		{
+			if (child_oid != relation_oid)
+				UnlockRelationOid(child_oid, AccessShareLock);
 			continue;
+		}
 		child_indexes = list_copy(RelationGetIndexList(child));
 		relation_close(child, NoLock);
 		indexoids = list_concat_unique_oid(indexoids, child_indexes);
@@ -3691,33 +3731,53 @@ tp_vacuum_skip_locked_relation_indexes(Oid relation_oid, bool include_children)
 static List *
 tp_vacuum_relation_indexes_locked(Oid relation_oid, bool include_children)
 {
-	List	 *relation_oids;
-	List	 *indexoids = NIL;
-	ListCell *lc;
+	List *pending_relations;
+	List *seen_relations;
+	List *indexoids = NIL;
 
-	if (include_children)
-		relation_oids =
-				find_all_inheritors(relation_oid, AccessExclusiveLock, NULL);
-	else
-		relation_oids = list_make1_oid(relation_oid);
+	pending_relations = list_make1_oid(relation_oid);
+	seen_relations	  = list_copy(pending_relations);
 
-	foreach (lc, relation_oids)
+	while (pending_relations != NIL)
 	{
-		Oid		 child_oid = lfirst_oid(lc);
-		Relation child;
-		List	*child_indexes;
+		Oid		 current_oid = linitial_oid(pending_relations);
+		bool	 is_missing	 = false;
+		Relation current;
+		List	*current_indexes;
 
-		if (!tp_vacuum_can_maintain_relation(child_oid))
+		pending_relations = list_delete_first(pending_relations);
+		if (!tp_vacuum_can_maintain_relation(current_oid, &is_missing))
+		{
+			if (include_children && !is_missing)
+				tp_vacuum_append_inheritance_children(
+						current_oid, &pending_relations, &seen_relations);
 			continue;
+		}
 
-		child = try_relation_open(child_oid, NoLock);
-		if (child == NULL)
+		LockRelationOid(current_oid, AccessExclusiveLock);
+		if (!tp_vacuum_can_maintain_relation(current_oid, &is_missing))
+		{
+			UnlockRelationOid(current_oid, AccessExclusiveLock);
+			if (include_children && !is_missing)
+				tp_vacuum_append_inheritance_children(
+						current_oid, &pending_relations, &seen_relations);
 			continue;
-		child_indexes = list_copy(RelationGetIndexList(child));
-		relation_close(child, NoLock);
-		indexoids = list_concat_unique_oid(indexoids, child_indexes);
+		}
+		if (include_children)
+			tp_vacuum_append_inheritance_children(
+					current_oid, &pending_relations, &seen_relations);
+
+		current = try_relation_open(current_oid, NoLock);
+		if (current == NULL)
+		{
+			UnlockRelationOid(current_oid, AccessExclusiveLock);
+			continue;
+		}
+		current_indexes = list_copy(RelationGetIndexList(current));
+		relation_close(current, NoLock);
+		indexoids = list_concat_unique_oid(indexoids, current_indexes);
 	}
-	list_free(relation_oids);
+	list_free(seen_relations);
 	return indexoids;
 }
 
@@ -3740,15 +3800,25 @@ tp_vacuum_skip_locked_all_indexes(void)
 			continue;
 		if (!list_member_oid(locked_heaps, heap_oid))
 		{
+			if (!tp_vacuum_can_maintain_relation(heap_oid, NULL))
+			{
+				skipped_heaps = lappend_oid(skipped_heaps, heap_oid);
+				continue;
+			}
 			if (!ConditionalLockRelationOid(heap_oid, AccessShareLock))
 			{
 				skipped_heaps = lappend_oid(skipped_heaps, heap_oid);
 				continue;
 			}
+			if (!tp_vacuum_can_maintain_relation(heap_oid, NULL))
+			{
+				UnlockRelationOid(heap_oid, AccessShareLock);
+				skipped_heaps = lappend_oid(skipped_heaps, heap_oid);
+				continue;
+			}
 			locked_heaps = lappend_oid(locked_heaps, heap_oid);
 		}
-		if (tp_vacuum_can_maintain_relation(heap_oid))
-			indexoids = lappend_oid(indexoids, index_oid);
+		indexoids = lappend_oid(indexoids, index_oid);
 	}
 	list_free(skipped_heaps);
 	list_free(locked_heaps);

@@ -299,6 +299,10 @@ test-rls-locking:
 	@echo "Running RLS DDL locking tests..."
 	@cd test/scripts && ./rls_ddl_locking.sh
 
+test-vacuum-full-lock-order:
+	@echo "Running VACUUM FULL lock-order tests..."
+	@cd test/scripts && ./vacuum_full_lock_order.sh
+
 test-nonblocking-compaction:
 	@cd test/scripts && ./nonblocking_compaction.sh
 
@@ -314,7 +318,8 @@ test-memtable-stale-tail:
 test-build-cancel:
 	@cd test/scripts && ./build_cancel.sh
 
-test-concurrency: test-rls-locking test-memtable-stale-tail test-build-cancel
+test-concurrency: test-rls-locking test-vacuum-full-lock-order \
+	test-memtable-stale-tail test-build-cancel
 	@echo "Running concurrency tests..."
 	@cd test/scripts && ./standalone_snapshot.sh
 	@cd test/scripts && ./inline_compaction_locking.sh
@@ -604,6 +609,7 @@ help:
 	test-durable \
 	test-injection-sql test-injection-shell install-test-injection \
 	clean-test-dirs installcheck test-rls-locking test-concurrency \
+	test-vacuum-full-lock-order \
 	test-standalone-snapshot test-nonblocking-compaction \
 	test-nonblocking-spill test-memtable-stale-tail test-build-cancel \
 	test-recovery test-segment test-stress test-cic test-chinese \
