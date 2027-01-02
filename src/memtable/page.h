@@ -307,3 +307,4 @@ tp_memtable_continuation_page_chunk(Page page, uint32 *out_len);
  */
 extern void tp_memtable_page_mark_dead(Page page, FullTransactionId horizon);
 extern bool tp_memtable_page_is_dead(Page page);
+extern bool tp_memtable_page_has_retirement_stamp(Page page);

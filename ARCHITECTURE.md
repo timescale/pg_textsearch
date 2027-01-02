@@ -616,6 +616,12 @@ memtable pages and displaced segment pages are parked with a transaction
 horizon and returned to the free-space map only after
 `GetOldestNonRemovableTransactionId` passes that horizon.
 
+Memtable retirement also stamps the standard index page header, outside
+the segment payload area. VACUUM only recycles DEAD memtable pages with
+this stamp. Pages already retired by an older binary have no stamp and
+remain unused until `REINDEX`; active memtable pages and segments remain
+readable without rebuilding.
+
 Query-serving hot standbys require `hot_standby_feedback = on` so their oldest
 snapshots hold the primary's reclaim horizon back. Use
 `bm25_pending_free_pages()` to observe displaced segment pages awaiting reuse.
