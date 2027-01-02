@@ -25,6 +25,7 @@
 
 #include "access/am.h"
 #include "debug/injection.h"
+#include "error_cleanup.h"
 #include "index/metapage.h"
 #include "index/registry.h"
 #include "segment/io.h"
@@ -785,6 +786,7 @@ tp_registry_walk(TpRegistryWalkCb cb, void *ctx)
 	dshash_table	  *registry_hash;
 	dshash_seq_status *status;
 	TpRegistryEntry	  *entry;
+	volatile bool	   walk_completed = false;
 
 	Assert(cb != NULL);
 
@@ -807,12 +809,16 @@ tp_registry_walk(TpRegistryWalkCb cb, void *ctx)
 	{
 		while ((entry = (TpRegistryEntry *)dshash_seq_next(status)) != NULL)
 		{
+			TP_INJECTION_POINT(TP_INJECTION_REGISTRY_WALK);
 			if (cb(entry->key, entry->shared_state_dp, ctx))
 				break;
 		}
+		walk_completed = true;
 	}
 	PG_FINALLY();
 	{
+		if (!walk_completed)
+			tp_error_cleanup_rehold_interrupts();
 		dshash_seq_term(status);
 		dshash_detach(registry_hash);
 		pfree(status);

@@ -1,0 +1,143 @@
+\pset format unaligned
+SET client_min_messages = warning;
+CREATE EXTENSION pg_textsearch;
+CREATE EXTENSION pg_textsearch_test;
+CREATE EXTENSION injection_points;
+SET enable_seqscan = off;
+SET pg_textsearch.memtable_pages_threshold = 0;
+SET pg_textsearch.bulk_load_threshold = 0;
+CREATE TABLE interrupt_cleanup_docs (id int, body text);
+CREATE INDEX interrupt_cleanup_idx ON interrupt_cleanup_docs
+    USING bm25(body) WITH (text_config = 'simple');
+INSERT INTO interrupt_cleanup_docs VALUES (1, 'anchor');
+SELECT bm25_spill_index('interrupt_cleanup_idx');
+bm25_spill_index
+2
+(1 row)
+INSERT INTO interrupt_cleanup_docs VALUES (2, 'needle');
+SELECT injection_points_attach(
+    'pg-textsearch-standalone-score-source', 'error');
+injection_points_attach
+
+(1 row)
+SELECT body <@> to_bm25query('needle', 'interrupt_cleanup_idx')
+FROM interrupt_cleanup_docs WHERE id = 2;
+ERROR:  error triggered for injection point pg-textsearch-standalone-score-source
+SELECT pg_textsearch_test_interrupt_holdoff_count() AS interrupt_holdoff_count;
+interrupt_holdoff_count
+0
+(1 row)
+SELECT injection_points_detach('pg-textsearch-standalone-score-source');
+injection_points_detach
+
+(1 row)
+SET statement_timeout = '10ms';
+SELECT pg_sleep(0.1);
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+SELECT injection_points_attach('pg-textsearch-cache-source-open', 'error');
+injection_points_attach
+
+(1 row)
+SELECT body <@> to_bm25query('needle', 'interrupt_cleanup_idx')
+FROM interrupt_cleanup_docs WHERE id = 2;
+ERROR:  error triggered for injection point pg-textsearch-cache-source-open
+SELECT pg_textsearch_test_interrupt_holdoff_count() AS interrupt_holdoff_count;
+interrupt_holdoff_count
+0
+(1 row)
+SELECT injection_points_detach('pg-textsearch-cache-source-open');
+injection_points_detach
+
+(1 row)
+SET statement_timeout = '10ms';
+SELECT pg_sleep(0.1);
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+-- Boolean pushdown needs the session text search config to match the index.
+SET default_text_search_config = 'simple';
+SELECT injection_points_attach(
+    'pg-textsearch-cache-foreach-document', 'error');
+injection_points_attach
+
+(1 row)
+SELECT id FROM interrupt_cleanup_docs
+WHERE body @@ to_tsquery('simple', 'needle')
+ORDER BY body <@> to_bm25query('absent', 'interrupt_cleanup_idx')
+LIMIT 10;
+ERROR:  error triggered for injection point pg-textsearch-cache-foreach-document
+SELECT pg_textsearch_test_interrupt_holdoff_count() AS interrupt_holdoff_count;
+interrupt_holdoff_count
+0
+(1 row)
+SELECT injection_points_detach('pg-textsearch-cache-foreach-document');
+injection_points_detach
+
+(1 row)
+RESET default_text_search_config;
+SET statement_timeout = '10ms';
+SELECT pg_sleep(0.1);
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+SELECT injection_points_attach('pg-textsearch-registry-walk', 'error');
+injection_points_attach
+
+(1 row)
+SELECT bm25_cache_evict_largest('interrupt_cleanup_idx');
+ERROR:  error triggered for injection point pg-textsearch-registry-walk
+SELECT pg_textsearch_test_interrupt_holdoff_count() AS interrupt_holdoff_count;
+interrupt_holdoff_count
+0
+(1 row)
+SELECT injection_points_detach('pg-textsearch-registry-walk');
+injection_points_detach
+
+(1 row)
+SET statement_timeout = '10ms';
+SELECT pg_sleep(0.1);
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+SET pg_textsearch.segments_per_level = 64;
+CREATE TEMP TABLE interrupt_cleanup_temp (id int, body text);
+CREATE INDEX interrupt_cleanup_temp_idx ON interrupt_cleanup_temp
+    USING bm25(body)
+    WITH (text_config = 'simple', compaction = 'manual');
+INSERT INTO interrupt_cleanup_temp VALUES (1, 'first');
+SELECT bm25_spill_index('interrupt_cleanup_temp_idx') IS NOT NULL AS spilled;
+spilled
+t
+(1 row)
+INSERT INTO interrupt_cleanup_temp VALUES (2, 'second');
+SELECT bm25_spill_index('interrupt_cleanup_temp_idx') IS NOT NULL AS spilled;
+spilled
+t
+(1 row)
+SET pg_textsearch.segments_per_level = 2;
+SELECT injection_points_attach(
+    'pg-textsearch-before-compaction-publish', 'error');
+injection_points_attach
+
+(1 row)
+SELECT bm25_compact_step('interrupt_cleanup_temp_idx'::regclass);
+ERROR:  error triggered for injection point pg-textsearch-before-compaction-publish
+SELECT pg_textsearch_test_interrupt_holdoff_count() AS interrupt_holdoff_count;
+interrupt_holdoff_count
+0
+(1 row)
+SELECT injection_points_detach('pg-textsearch-before-compaction-publish');
+injection_points_detach
+
+(1 row)
+SET statement_timeout = '10ms';
+SELECT pg_sleep(0.1);
+ERROR:  canceling statement due to statement timeout
+RESET statement_timeout;
+DROP TABLE interrupt_cleanup_temp;
+DROP TABLE interrupt_cleanup_docs;
+RESET enable_seqscan;
+RESET pg_textsearch.memtable_pages_threshold;
+RESET pg_textsearch.bulk_load_threshold;
+RESET pg_textsearch.segments_per_level;
+DROP EXTENSION injection_points;
+DROP EXTENSION pg_textsearch_test;
+DROP EXTENSION pg_textsearch CASCADE;
