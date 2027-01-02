@@ -99,6 +99,7 @@ tp_memtable_search(
 				so->boolean_query,
 				(const char *const *)query_terms,
 				entry_count,
+				so->boolean_field_id,
 				tp_index_field_count(scan->indexRelation),
 				&so->boolean_recheck);
 		MemoryContextSwitchTo(oldcontext);

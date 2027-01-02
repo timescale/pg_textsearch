@@ -694,7 +694,7 @@ zero_tail_finish(
 			tail->memtable_recheck[i] = tail->filter->recheck_empty_field &&
 										tp_source_get_doc_length(
 												memtable_src,
-												0,
+												tail->filter->field_id,
 												&tail->memtable_ctids[i]) <= 0;
 		tp_source_close(memtable_src);
 	}
@@ -776,7 +776,8 @@ tp_zero_tail_next(
 		if (found)
 			continue;
 		recheck[count] = filter->recheck_empty_field &&
-						 tp_segment_field_is_empty(tail->reader, 0, doc_id);
+						 tp_segment_field_is_empty(
+								 tail->reader, filter->field_id, doc_id);
 		ctids[count++] = ctid;
 	}
 

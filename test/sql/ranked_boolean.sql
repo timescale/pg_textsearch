@@ -599,6 +599,18 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+-- Two analyzed query rows give the disabled parameterized path loop_count 2.
+CREATE TEMP TABLE pushdown_join_queries (query tsquery);
+INSERT INTO pushdown_join_queries VALUES ('beta'), ('alpha');
+ANALYZE pushdown_join_queries;
+SELECT regexp_replace(
+    line,
+    ' on (pushdown_guc_docs d|pushdown_join_queries q)$',
+    '') AS plan
+FROM pushdown_guc_plan($$
+    SELECT q.query, d.id
+    FROM pushdown_join_queries q
+    JOIN pushdown_guc_docs d ON d.body @@ q.query$$) AS p(line);
 SELECT pushdown_guc_plan($$
     SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
     ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5$$);
@@ -623,6 +635,62 @@ RESET pg_textsearch.default_limit;
 DROP FUNCTION pushdown_guc_results();
 DROP FUNCTION pushdown_guc_plan(text);
 DROP TABLE pushdown_guc_docs;
+
+-- A ranked scan must evaluate a later-key Boolean qual on that key.
+CREATE TABLE ranked_bound_key_docs (id integer PRIMARY KEY, a text, b text);
+CREATE INDEX ranked_bound_key_idx ON ranked_bound_key_docs USING bm25(a, b)
+WITH (text_config = 'simple');
+INSERT INTO ranked_bound_key_docs VALUES
+    (1, 'rank rank', 'no'),
+    (2, 'other', 'rank'),
+    (3, 'rank', 'rank');
+SET cpu_tuple_cost = '1.79769e308';
+SET cpu_operator_cost = '1.79769e308';
+SET random_page_cost = '1.79769e308';
+SET seq_page_cost = '1.79769e308';
+SELECT array_agg(id ORDER BY id) AS memtable_bound_key_matches FROM (
+    SELECT id FROM ranked_bound_key_docs WHERE b @@ 'rank'::tsquery
+    ORDER BY a <@> to_bm25query('rank', 'ranked_bound_key_idx')
+    LIMIT 10
+) s;
+SELECT bm25_spill_index('ranked_bound_key_idx') > 0 AS bound_key_spilled;
+SELECT array_agg(id ORDER BY id) AS segment_bound_key_matches FROM (
+    SELECT id FROM ranked_bound_key_docs WHERE b @@ 'rank'::tsquery
+    ORDER BY a <@> to_bm25query('rank', 'ranked_bound_key_idx')
+    LIMIT 10
+) s;
+RESET cpu_tuple_cost;
+RESET cpu_operator_cost;
+RESET random_page_cost;
+RESET seq_page_cost;
+
+CREATE ROLE ranked_bound_key_reader;
+GRANT SELECT ON ranked_bound_key_docs TO ranked_bound_key_reader;
+ALTER TABLE ranked_bound_key_docs ENABLE ROW LEVEL SECURITY;
+CREATE POLICY ranked_bound_key_policy ON ranked_bound_key_docs
+    TO ranked_bound_key_reader USING (b @@ 'rank'::tsquery);
+SET ROLE ranked_bound_key_reader;
+SELECT array_agg(id ORDER BY id) AS rls_bound_key_matches FROM (
+    SELECT id FROM ranked_bound_key_docs
+    ORDER BY a <@> to_bm25query('rank', 'ranked_bound_key_idx')
+    LIMIT 10
+) s;
+SET cpu_tuple_cost = '1.79769e308';
+SET cpu_operator_cost = '1.79769e308';
+SET random_page_cost = '1.79769e308';
+SET seq_page_cost = '1.79769e308';
+SELECT array_agg(id ORDER BY id) AS rls_max_cost_bound_key_matches FROM (
+    SELECT id FROM ranked_bound_key_docs
+    ORDER BY a <@> to_bm25query('rank', 'ranked_bound_key_idx')
+    LIMIT 10
+) s;
+RESET ROLE;
+RESET cpu_tuple_cost;
+RESET cpu_operator_cost;
+RESET random_page_cost;
+RESET seq_page_cost;
+DROP TABLE ranked_bound_key_docs;
+DROP ROLE ranked_bound_key_reader;
 
 DROP TABLE ranked_disjoint_docs;
 DROP EXTENSION pg_textsearch;
