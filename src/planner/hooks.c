@@ -202,6 +202,7 @@ typedef struct ResolveIndexContext
 {
 	Query		 *query;
 	BM25OidCache *oid_cache;
+	bool		  plan_time;
 } ResolveIndexContext;
 
 /*
@@ -1246,11 +1247,12 @@ parse_fold_type_allowed(Oid typeid, BM25OidCache *oids)
 static bool
 parse_fold_named_index_exists(FuncExpr *call, BM25OidCache *oids)
 {
-	int	   name_arg;
-	Node  *arg;
-	Const *name;
-	char  *index_name;
-	Oid	   index_oid;
+	int		  name_arg;
+	Node	 *arg = NULL;
+	Const	 *name;
+	char	 *index_name;
+	Oid		  index_oid;
+	ListCell *lc;
 
 	if (call->funcid == oids->to_bm25query_func_oid)
 		name_arg = 1;
@@ -1258,9 +1260,25 @@ parse_fold_named_index_exists(FuncExpr *call, BM25OidCache *oids)
 		name_arg = 0;
 	else
 		return true;
-	if (list_length(call->args) <= name_arg)
-		return false;
-	arg = list_nth(call->args, name_arg);
+	foreach (lc, call->args)
+	{
+		Node		 *candidate = lfirst(lc);
+		NamedArgExpr *named		= IsA(candidate, NamedArgExpr)
+										? (NamedArgExpr *)candidate
+										: NULL;
+
+		if ((named ? named->argnumber : foreach_current_index(lc)) != name_arg)
+			continue;
+		arg = named ? (Node *)named->arg : candidate;
+		break;
+	}
+	while (arg && (IsA(arg, RelabelType) || IsA(arg, CollateExpr)))
+	{
+		if (IsA(arg, RelabelType))
+			arg = (Node *)((RelabelType *)arg)->arg;
+		else
+			arg = (Node *)((CollateExpr *)arg)->arg;
+	}
 	if (!IsA(arg, Const))
 		return false;
 	name = (Const *)arg;
@@ -1462,7 +1480,8 @@ transform_tpquery_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 		/* Inspection must not freeze a catalog default in a stored query. */
 		right = copyObject(right);
 		prepare_literal_weight(right, oids);
-		right = fold_parse_score_expression(right, oids);
+		right = context->plan_time ? fold_score_expression(right, oids)
+								   : fold_parse_score_expression(right, oids);
 	}
 	constNode = tp_scan_query_constant(right);
 	if (!constNode || constNode->consttype != oids->tpquery_type_oid ||
@@ -1668,7 +1687,7 @@ transform_text_text_opexpr(OpExpr *opexpr, ResolveIndexContext *context)
 }
 
 /* Forward declaration */
-static void resolve_indexes_in_query(Query *query);
+static void resolve_indexes_in_query(Query *query, bool plan_time);
 
 /*
  * Mutator function to resolve unresolved tpquery constants.
@@ -1708,7 +1727,8 @@ resolve_index_mutator(Node *node, void *context_arg)
 		SubLink *sublink = (SubLink *)node;
 
 		if (sublink->subselect && IsA(sublink->subselect, Query))
-			resolve_indexes_in_query((Query *)sublink->subselect);
+			resolve_indexes_in_query(
+					(Query *)sublink->subselect, context->plan_time);
 	}
 
 	return expression_tree_mutator(node, resolve_index_mutator, context);
@@ -1737,7 +1757,7 @@ resolve_indexes_in_targetlist(Query *query, ResolveIndexContext *context)
  * Process subqueries in CTEs and FROM clause.
  */
 static void
-resolve_indexes_in_subqueries(Query *query)
+resolve_indexes_in_subqueries(Query *query, bool plan_time)
 {
 	ListCell *lc;
 
@@ -1747,7 +1767,7 @@ resolve_indexes_in_subqueries(Query *query)
 		CommonTableExpr *cte = (CommonTableExpr *)lfirst(lc);
 
 		if (cte->ctequery && IsA(cte->ctequery, Query))
-			resolve_indexes_in_query((Query *)cte->ctequery);
+			resolve_indexes_in_query((Query *)cte->ctequery, plan_time);
 	}
 
 	/* Process FROM subqueries */
@@ -1756,12 +1776,12 @@ resolve_indexes_in_subqueries(Query *query)
 		RangeTblEntry *rte = (RangeTblEntry *)lfirst(lc);
 
 		if (rte->rtekind == RTE_SUBQUERY && rte->subquery)
-			resolve_indexes_in_query(rte->subquery);
+			resolve_indexes_in_query(rte->subquery, plan_time);
 	}
 }
 
 static void
-resolve_indexes_in_query(Query *query)
+resolve_indexes_in_query(Query *query, bool plan_time)
 {
 	ResolveIndexContext context;
 	BM25OidCache		oid_cache;
@@ -1771,6 +1791,7 @@ resolve_indexes_in_query(Query *query)
 
 	context.query	  = query;
 	context.oid_cache = &oid_cache;
+	context.plan_time = plan_time;
 
 	/* Process target list */
 	resolve_indexes_in_targetlist(query, &context);
@@ -1785,7 +1806,7 @@ resolve_indexes_in_query(Query *query)
 		query->havingQual = resolve_index_mutator(query->havingQual, &context);
 
 	/* Process subqueries */
-	resolve_indexes_in_subqueries(query);
+	resolve_indexes_in_subqueries(query, plan_time);
 }
 
 /*
@@ -1809,7 +1830,7 @@ tp_post_parse_analyze_hook(
 	 * state, catalog lookups are forbidden.
 	 */
 	if (IsTransactionState() && !IsBinaryUpgrade)
-		resolve_indexes_in_query(query);
+		resolve_indexes_in_query(query, false);
 
 	if (prev_post_parse_analyze_hook)
 		prev_post_parse_analyze_hook(pstate, query, jstate);
@@ -7051,6 +7072,8 @@ tp_planner_hook(
 					cursorOptions,
 					boundParams TP_PLANNER_HOOK_PASS_EXTRA);
 	}
+
+	resolve_indexes_in_query(parse, true);
 
 	/* Each recursive planner call owns its context, including calls that
 	 * contain no BM25 operators. Query-level requirements are collected in
