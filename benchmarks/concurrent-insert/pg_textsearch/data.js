@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798787976031,
+  "lastUpdate": 1798874276760,
   "repoUrl": "https://github.com/timescale/pg_textsearch",
   "entries": {
     "Concurrent INSERT (pg_textsearch)": [
@@ -16930,6 +16930,68 @@ window.BENCHMARK_DATA = {
           {
             "name": "pg_textsearch INSERT latency (c=8)",
             "value": 0.592,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Todd J. Green",
+            "username": "tjgreen42",
+            "email": "tjgreen@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ad56ffda9184c11de9691011b24c9884897e6ade",
+          "message": "Wait for ended holders of compaction locks instead of deferring (#682)\n\nPostgreSQL releases a committed transaction's locks one partition at a\ntime. A backend woken by the release of a committer's relation lock can\nstill find it holding a pg_textsearch compaction lock (per-index\nadmission, AM dependency, or lineage). Pre-commit lifecycle\nreconciliation took those locks conditionally and treated the miss as\ncontention. A REINDEX queued behind another managed REINDEX could\ntherefore defer reconciliation and leave the index without a current\nbackground-compaction workflow.\n\nThis is the intermittent `managed-compaction` CI failure `both REINDEX\nworkflows remain current: expected '1:1', got '0:0'`.\n\n**Fix:** when a conditional compaction lock fails, check the conflicting\nholders with `GetLockConflicts()`. If every holder has already ended its\ntransaction, the lock is about to be released, so retry briefly (bounded\nat about 1 s). A live holder still fails fast, preserving the no-wait\nguarantee.\n\n**Validation:**\n- Looped `test_cross_statement_reindex_lock_order` on one CPU core\n(PG18, pg_durable 0.2.8): 9/100 failures before the fix, 0/300 after.\n- Full `make test-durable` passes on PG18.\n- `make installcheck`: 98/98 on PG17 and PG18.\n\n---------\n\nCo-authored-by: Todd J. Green <1738591+tjgreen42@users.noreply.github.com>",
+          "timestamp": "2026-12-31T18:45:25Z",
+          "url": "https://github.com/timescale/pg_textsearch/commit/ad56ffda9184c11de9691011b24c9884897e6ade"
+        },
+        "date": 1798874186169,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "pg_textsearch INSERT TPS (c=1)",
+            "value": 2473.155714,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=1)",
+            "value": 0.404,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=2)",
+            "value": 4391.002338,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=2)",
+            "value": 0.455,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=4)",
+            "value": 7362.892152,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=4)",
+            "value": 0.543,
+            "unit": "ms"
+          },
+          {
+            "name": "pg_textsearch INSERT TPS (c=8)",
+            "value": 10762.735906,
+            "unit": "tps"
+          },
+          {
+            "name": "pg_textsearch INSERT latency (c=8)",
+            "value": 0.743,
             "unit": "ms"
           }
         ]
