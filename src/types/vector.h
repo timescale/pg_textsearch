@@ -45,6 +45,7 @@
 #include <postgres.h>
 
 #include <fmgr.h>
+#include <utils/relcache.h>
 
 /* v2 format constants */
 #define TPVECTOR_V2_MAGIC0 'B'
@@ -98,6 +99,8 @@ PGDLLEXPORT Datum to_tpvector(PG_FUNCTION_ARGS);
 PGDLLEXPORT Datum tpvector_eq(PG_FUNCTION_ARGS);
 
 /* Constructor */
+TpVector *tp_index_text_to_vector(
+		Relation index_rel, const char *index_name, text *input_text);
 TpVector *create_tpvector_from_strings(
 		const char	*index_name,
 		int			 entry_count,

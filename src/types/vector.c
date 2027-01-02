@@ -852,21 +852,57 @@ create_tpvector_from_strings(
  * ---------------------------------------------------------------------
  */
 
-Datum
-to_tpvector(PG_FUNCTION_ARGS)
+/*
+ * Tokenize input_text with the text configuration of an already open index.
+ * index_name is only recorded in the vector.
+ */
+TpVector *
+tp_index_text_to_vector(
+		Relation index_rel, const char *index_name, text *input_text)
 {
-	text		   *input_text		= PG_GETARG_TEXT_PP(0);
-	text		   *index_name_text = PG_GETARG_TEXT_PP(1);
-	char		   *index_name;
-	Oid				index_oid;
+	TpIndexMetaPage metap;
 	Oid				text_config_oid;
-	Relation		index_rel = NULL;
-	TpIndexMetaPage metap	  = NULL;
-	int				i;
 	char		  **lexemes;
 	int32		   *frequencies;
 	int				entry_count;
 	TpVector	   *result;
+
+	metap			= tp_get_metapage(index_rel);
+	text_config_oid = tp_resolve_index_text_config(index_rel, metap, 0, false);
+	if (!OidIsValid(text_config_oid))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("index \"%s\" has no text search configuration",
+						index_name)));
+	pfree(metap);
+
+	(void)tp_tokenize_text(
+			input_text, text_config_oid, &lexemes, &frequencies, &entry_count);
+
+	result = create_tpvector_from_strings(
+			index_name, entry_count, (const char **)lexemes, frequencies);
+
+	if (lexemes)
+	{
+		for (int i = 0; i < entry_count; i++)
+			pfree(lexemes[i]);
+		pfree(lexemes);
+	}
+	if (frequencies)
+		pfree(frequencies);
+
+	return result;
+}
+
+Datum
+to_tpvector(PG_FUNCTION_ARGS)
+{
+	text	 *input_text	  = PG_GETARG_TEXT_PP(0);
+	text	 *index_name_text = PG_GETARG_TEXT_PP(1);
+	char	 *index_name;
+	Oid		  index_oid;
+	Relation  index_rel;
+	TpVector *result;
 
 	index_name = text_to_cstring(index_name_text);
 
@@ -883,32 +919,8 @@ to_tpvector(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_UNDEFINED_TABLE),
 				 errmsg("could not open index \"%s\"", index_name)));
 
-	metap = tp_get_metapage(index_rel);
-
-	text_config_oid = tp_resolve_index_text_config(index_rel, metap, 0, false);
-	if (!OidIsValid(text_config_oid))
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("index \"%s\" has no text search configuration",
-						index_name)));
-
-	pfree(metap);
+	result = tp_index_text_to_vector(index_rel, index_name, input_text);
 	index_close(index_rel, AccessShareLock);
-
-	(void)tp_tokenize_text(
-			input_text, text_config_oid, &lexemes, &frequencies, &entry_count);
-
-	result = create_tpvector_from_strings(
-			index_name, entry_count, (const char **)lexemes, frequencies);
-
-	if (lexemes)
-	{
-		for (i = 0; i < entry_count; i++)
-			pfree(lexemes[i]);
-		pfree(lexemes);
-	}
-	if (frequencies)
-		pfree(frequencies);
 	pfree(index_name);
 
 	PG_RETURN_POINTER(result);
