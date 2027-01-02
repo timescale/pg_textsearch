@@ -2325,7 +2325,12 @@ bm25_text_bm25query_score(PG_FUNCTION_ARGS)
 		if (state->anchor_attr > 0)
 		{
 			bool  isnull;
-			Datum field = GetAttributeByNum(
+			Datum field;
+
+			/* The binding was resolved on an earlier row; recheck this one. */
+			if (PG_NARGS() != 5 || PG_ARGISNULL(4))
+				tp_report_cannot_bind_error();
+			field = GetAttributeByNum(
 					PG_GETARG_HEAPTUPLEHEADER(4), state->anchor_attr, &isnull);
 
 			if (isnull)
