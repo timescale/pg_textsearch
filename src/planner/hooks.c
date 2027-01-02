@@ -17,6 +17,7 @@
 #include <access/table.h>
 #include <access/transam.h>
 #include <access/xact.h>
+#include <catalog/dependency.h>
 #include <catalog/indexing.h>
 #include <catalog/namespace.h>
 #include <catalog/partition.h>
@@ -213,6 +214,45 @@ bm25_cache_invalidation_callback(
 	oid_cache_state = CACHE_UNKNOWN;
 }
 
+static Oid
+extension_owned_oid(Oid class_id, Oid object_id, Oid extension_oid)
+{
+	if (!OidIsValid(object_id) ||
+		getExtensionOfObject(class_id, object_id) != extension_oid)
+		return InvalidOid;
+
+	return object_id;
+}
+
+/* Query types must be the extension's varlena base types. */
+static Oid
+lookup_query_type(const char *name, Oid schema_oid, Oid extension_oid)
+{
+	HeapTuple	 tuple;
+	Form_pg_type type;
+	Oid			 type_oid;
+	bool		 valid;
+
+	type_oid = GetSysCacheOid2(
+			TYPENAMENSP,
+			Anum_pg_type_oid,
+			CStringGetDatum(name),
+			ObjectIdGetDatum(schema_oid));
+	type_oid = extension_owned_oid(TypeRelationId, type_oid, extension_oid);
+	if (!OidIsValid(type_oid))
+		return InvalidOid;
+
+	tuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type_oid));
+	if (!HeapTupleIsValid(tuple))
+		return InvalidOid;
+	type  = (Form_pg_type)GETSTRUCT(tuple);
+	valid = type->typlen == -1 && !type->typbyval &&
+			type->typtype == TYPTYPE_BASE;
+	ReleaseSysCache(tuple);
+
+	return valid ? type_oid : InvalidOid;
+}
+
 /*
  * Look up OIDs for BM25 extension objects (uncached).
  * Returns false if extension is not installed.
@@ -229,18 +269,7 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 
 	memset(cache, 0, sizeof(BM25OidCache));
 
-	/* Look up bm25 access method */
-	tuple = SearchSysCache1(AMNAME, CStringGetDatum("bm25"));
-	if (HeapTupleIsValid(tuple))
-	{
-		cache->bm25_am_oid = ((Form_pg_am)GETSTRUCT(tuple))->oid;
-		ReleaseSysCache(tuple);
-	}
-
-	if (!OidIsValid(cache->bm25_am_oid))
-		return false;
-
-	/* Resolve pg_textsearch schema OID for qualified lookups */
+	/* Resolve the extension before accepting any named object. */
 	extension_oid = get_extension_oid("pg_textsearch", true);
 	if (!OidIsValid(extension_oid))
 		return false;
@@ -248,19 +277,27 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 	if (!OidIsValid(schema_oid))
 		return false;
 
+	/* Look up bm25 access method */
+	tuple = SearchSysCache1(AMNAME, CStringGetDatum("bm25"));
+	if (HeapTupleIsValid(tuple))
+	{
+		cache->bm25_am_oid = extension_owned_oid(
+				AccessMethodRelationId,
+				((Form_pg_am)GETSTRUCT(tuple))->oid,
+				extension_oid);
+		ReleaseSysCache(tuple);
+	}
+
+	if (!OidIsValid(cache->bm25_am_oid))
+		return false;
+
 	/* Look up bm25query type using qualified schema OID (not search_path) */
-	cache->tpquery_type_oid = GetSysCacheOid2(
-			TYPENAMENSP,
-			Anum_pg_type_oid,
-			CStringGetDatum("bm25query"),
-			ObjectIdGetDatum(schema_oid));
+	cache->tpquery_type_oid =
+			lookup_query_type("bm25query", schema_oid, extension_oid);
 	if (!OidIsValid(cache->tpquery_type_oid))
 		return false;
-	cache->rowquery_type_oid = GetSysCacheOid2(
-			TYPENAMENSP,
-			Anum_pg_type_oid,
-			CStringGetDatum("bm25rowquery"),
-			ObjectIdGetDatum(schema_oid));
+	cache->rowquery_type_oid =
+			lookup_query_type("bm25rowquery", schema_oid, extension_oid);
 
 	/* Resolve all four signatures in the extension namespace, never
 	 * search_path. */
@@ -271,6 +308,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(cache->tpquery_type_oid),
 			ObjectIdGetDatum(schema_oid));
+	cache->text_tpquery_operator_oid = extension_owned_oid(
+			OperatorRelationId,
+			cache->text_tpquery_operator_oid,
+			extension_oid);
 	cache->text_text_operator_oid = GetSysCacheOid4(
 			OPERNAMENSP,
 			Anum_pg_operator_oid,
@@ -278,6 +319,8 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
+	cache->text_text_operator_oid = extension_owned_oid(
+			OperatorRelationId, cache->text_text_operator_oid, extension_oid);
 	cache->textarray_tpquery_operator_oid = GetSysCacheOid4(
 			OPERNAMENSP,
 			Anum_pg_operator_oid,
@@ -285,6 +328,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTARRAYOID),
 			ObjectIdGetDatum(cache->tpquery_type_oid),
 			ObjectIdGetDatum(schema_oid));
+	cache->textarray_tpquery_operator_oid = extension_owned_oid(
+			OperatorRelationId,
+			cache->textarray_tpquery_operator_oid,
+			extension_oid);
 	cache->textarray_text_operator_oid = GetSysCacheOid4(
 			OPERNAMENSP,
 			Anum_pg_operator_oid,
@@ -292,6 +339,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 			ObjectIdGetDatum(TEXTARRAYOID),
 			ObjectIdGetDatum(TEXTOID),
 			ObjectIdGetDatum(schema_oid));
+	cache->textarray_text_operator_oid = extension_owned_oid(
+			OperatorRelationId,
+			cache->textarray_text_operator_oid,
+			extension_oid);
 	if (OidIsValid(cache->rowquery_type_oid))
 	{
 		Oid		   args[]	= {cache->rowquery_type_oid, REGCLASSOID};
@@ -303,6 +354,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				CStringGetDatum("bm25_check_row_index"),
 				PointerGetDatum(argtypes),
 				ObjectIdGetDatum(schema_oid));
+		cache->check_row_index_func_oid = extension_owned_oid(
+				ProcedureRelationId,
+				cache->check_row_index_func_oid,
+				extension_oid);
 		pfree(argtypes);
 		cache->record_tpquery_operator_oid = GetSysCacheOid4(
 				OPERNAMENSP,
@@ -311,6 +366,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				ObjectIdGetDatum(RECORDOID),
 				ObjectIdGetDatum(cache->rowquery_type_oid),
 				ObjectIdGetDatum(schema_oid));
+		cache->record_tpquery_operator_oid = extension_owned_oid(
+				OperatorRelationId,
+				cache->record_tpquery_operator_oid,
+				extension_oid);
 	}
 
 	{
@@ -320,6 +379,8 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				CStringGetDatum("bm25field"),
 				ObjectIdGetDatum(schema_oid));
 
+		bm25field_oid = extension_owned_oid(
+				TypeRelationId, bm25field_oid, extension_oid);
 		if (OidIsValid(bm25field_oid))
 		{
 			Oid		   args[]		= {TEXTOID, get_array_type(bm25field_oid)};
@@ -332,6 +393,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 					CStringGetDatum("bm25_query"),
 					PointerGetDatum(argtypes),
 					ObjectIdGetDatum(schema_oid));
+			cache->bm25_query_func_oid = extension_owned_oid(
+					ProcedureRelationId,
+					cache->bm25_query_func_oid,
+					extension_oid);
 			pfree(argtypes);
 			argtypes = buildoidvector(field_args, lengthof(field_args));
 			cache->bm25_field_func_oid = GetSysCacheOid3(
@@ -340,6 +405,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 					CStringGetDatum("bm25_field"),
 					PointerGetDatum(argtypes),
 					ObjectIdGetDatum(schema_oid));
+			cache->bm25_field_func_oid = extension_owned_oid(
+					ProcedureRelationId,
+					cache->bm25_field_func_oid,
+					extension_oid);
 			pfree(argtypes);
 		}
 	}
@@ -353,6 +422,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				CStringGetDatum("to_bm25query"),
 				PointerGetDatum(argtypes),
 				ObjectIdGetDatum(schema_oid));
+		cache->to_bm25query_func_oid = extension_owned_oid(
+				ProcedureRelationId,
+				cache->to_bm25query_func_oid,
+				extension_oid);
 		pfree(argtypes);
 	}
 
@@ -372,6 +445,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 				CStringGetDatum("bm25_get_current_score"),
 				PointerGetDatum(buildoidvector(&argtype, 1)),
 				ObjectIdGetDatum(schema_oid));
+		cache->score_stub_func_oid = extension_owned_oid(
+				ProcedureRelationId,
+				cache->score_stub_func_oid,
+				extension_oid);
 
 		/*
 		 * Until ALTER EXTENSION UPDATE adds the internal overload, the
@@ -385,6 +462,10 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 					CStringGetDatum("bm25_get_current_score"),
 					PointerGetDatum(buildoidvector(NULL, 0)),
 					ObjectIdGetDatum(schema_oid));
+		cache->score_stub_func_oid = extension_owned_oid(
+				ProcedureRelationId,
+				cache->score_stub_func_oid,
+				extension_oid);
 	}
 
 	{
@@ -411,6 +492,8 @@ lookup_bm25_oids_internal(BM25OidCache *cache)
 								  : "bm25_text_bm25query_score"),
 					PointerGetDatum(argtypes),
 					ObjectIdGetDatum(schema_oid));
+			*slots[i] = extension_owned_oid(
+					ProcedureRelationId, *slots[i], extension_oid);
 			pfree(argtypes);
 		}
 	}
