@@ -64,6 +64,12 @@
 #define TP_INJECTION_CACHE_INSERT_TERM	 "pg-textsearch-cache-insert-term"
 #define TP_INJECTION_CACHE_ALLOC_ENTRIES "pg-textsearch-cache-alloc-entries"
 
+/* Each DSA call that can create a segment (see tp_dsa_allocate()). */
+#define TP_INJECTION_DSA_SEGMENT "pg-textsearch-dsa-segment"
+
+/* First attach to (or creation of) the shared DSA area in a backend. */
+#define TP_INJECTION_REGISTRY_GET_DSA "pg-textsearch-registry-get-dsa"
+
 #if PG_VERSION_NUM >= 180000
 #define TP_INJECTION_POINT(name) INJECTION_POINT(name, NULL)
 #else
@@ -75,6 +81,17 @@ typedef struct TpInjectionCondition
 	int	 pid;
 	bool worker_only;
 } TpInjectionCondition;
+
+/*
+ * Fail like a DSA operation that could not create or map a segment.  With
+ * lose_resowner, also leave CurrentResourceOwner NULL, as dsa.c does when
+ * dsm_create() fails for an area whose mapping is pinned.
+ */
+typedef struct TpInjectionDsmFailure
+{
+	int	 pid;
+	bool lose_resowner;
+} TpInjectionDsmFailure;
 
 typedef struct TpInjectionSegmentCountLimit
 {
