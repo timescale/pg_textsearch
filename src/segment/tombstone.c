@@ -13,6 +13,7 @@
 
 #include "constants.h"
 #include "debug/injection.h"
+#include "error_cleanup.h"
 #include "index/freepage.h"
 #include "index/metapage.h"
 #include "index/state.h"
@@ -95,11 +96,7 @@ tombstone_write_page(
 		if (state != NULL)
 			GenericXLogAbort((GenericXLogState *)state);
 		if (BufferIsValid(buf))
-		{
-			if (InterruptHoldoffCount == 0)
-				HOLD_INTERRUPTS();
-			UnlockReleaseBuffer(buf);
-		}
+			tp_error_cleanup_unlock_release_buffer(buf);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
@@ -213,11 +210,7 @@ tp_tombstone_restamp_batch(
 			if (state != NULL)
 				GenericXLogAbort((GenericXLogState *)state);
 			if (BufferIsValid(buf))
-			{
-				if (InterruptHoldoffCount == 0)
-					HOLD_INTERRUPTS();
-				UnlockReleaseBuffer(buf);
-			}
+				tp_error_cleanup_unlock_release_buffer(buf);
 			PG_RE_THROW();
 		}
 		PG_END_TRY();
@@ -281,11 +274,7 @@ tp_tombstone_attach_detached(
 	PG_CATCH();
 	{
 		if (BufferIsValid(buf))
-		{
-			if (InterruptHoldoffCount == 0)
-				HOLD_INTERRUPTS();
-			UnlockReleaseBuffer(buf);
-		}
+			tp_error_cleanup_unlock_release_buffer(buf);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();

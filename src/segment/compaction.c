@@ -23,6 +23,7 @@
 #include "access/am.h"
 #include "constants.h"
 #include "debug/injection.h"
+#include "error_cleanup.h"
 #include "index/metapage.h"
 #include "index/state.h"
 #include "segment/alive_bitset.h"
@@ -2045,23 +2046,11 @@ tp_publish_compaction_output(
 			if (publication_state != NULL)
 				GenericXLogAbort((GenericXLogState *)publication_state);
 			if (BufferIsValid(tailbuf))
-			{
-				if (InterruptHoldoffCount == 0)
-					HOLD_INTERRUPTS();
-				UnlockReleaseBuffer(tailbuf);
-			}
+				tp_error_cleanup_unlock_release_buffer(tailbuf);
 			if (BufferIsValid(predecessor_buf))
-			{
-				if (InterruptHoldoffCount == 0)
-					HOLD_INTERRUPTS();
-				UnlockReleaseBuffer(predecessor_buf);
-			}
+				tp_error_cleanup_unlock_release_buffer(predecessor_buf);
 			if (BufferIsValid(metabuf))
-			{
-				if (InterruptHoldoffCount == 0)
-					HOLD_INTERRUPTS();
-				UnlockReleaseBuffer(metabuf);
-			}
+				tp_error_cleanup_unlock_release_buffer(metabuf);
 			if (acquired_here && index_state->lock_held)
 				tp_release_index_lock(index_state);
 		}
@@ -2323,11 +2312,7 @@ tp_prepare_single_replacement_root(
 		if (state != NULL)
 			GenericXLogAbort((GenericXLogState *)state);
 		if (BufferIsValid((Buffer)buf))
-		{
-			if (InterruptHoldoffCount == 0)
-				HOLD_INTERRUPTS();
-			UnlockReleaseBuffer((Buffer)buf);
-		}
+			tp_error_cleanup_unlock_release_buffer((Buffer)buf);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
