@@ -146,6 +146,37 @@ SELECT bm25_summarize_index('"MySchema"."IX_MyDocs"')::text
  t
 (1 row)
 
+-- Test 10: an index whose name contains a dot is scanned with its own text
+-- configuration, not that of the index its name would parse as
+CREATE SCHEMA qi_dot;
+CREATE TABLE qi_dot.other (id int, content text);
+INSERT INTO qi_dot.other VALUES (1, 'placeholder');
+CREATE INDEX idx ON qi_dot.other USING bm25 (content)
+  WITH (text_config = 'simple');
+NOTICE:  BM25 index build started for relation idx
+NOTICE:  Using text search configuration: simple
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 1 documents, avg_length=1.00
+CREATE TABLE qi_dotted (id int, content text);
+INSERT INTO qi_dotted VALUES (1, 'running fast'), (2, 'walking slowly');
+CREATE INDEX "qi_dot.idx" ON qi_dotted USING bm25 (content)
+  WITH (text_config = 'english');
+NOTICE:  BM25 index build started for relation qi_dot.idx
+NOTICE:  Using text search configuration: english
+NOTICE:  Using index options: k1=1.20, b=0.75
+NOTICE:  BM25 index build completed: 2 documents, avg_length=2.00
+SET enable_seqscan = off;
+SELECT id, round((content <@> 'runs')::numeric, 4) AS score
+FROM qi_dotted ORDER BY content <@> 'runs', id LIMIT 2;
+ id |  score  
+----+---------
+  1 | -0.6931
+(1 row)
+
+RESET enable_seqscan;
+DROP TABLE qi_dotted;
+DROP SCHEMA qi_dot CASCADE;
+NOTICE:  drop cascades to table qi_dot.other
 -- Cleanup
 DROP TABLE qi_test1 CASCADE;
 DROP TABLE "MySchema".docs CASCADE;
