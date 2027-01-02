@@ -199,6 +199,83 @@ FROM limit_test
 ORDER BY content <@> to_bm25query('zero_limit', 'limit_test_idx')
 LIMIT 0;
 
+-- A large LIMIT or OFFSET must not size the first ranked batch directly.
+SET pg_textsearch.log_scores = false;
+CREATE FUNCTION pg_temp.large_limit_check(with_offset boolean)
+RETURNS boolean LANGUAGE plpgsql AS $$
+DECLARE
+    c refcursor;
+    first_id integer;
+    scan_bytes bigint;
+    actual integer[];
+    expected integer[];
+    current_id integer;
+    current_score float8;
+    previous_score float8;
+BEGIN
+    IF with_offset THEN
+        OPEN c FOR
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1 OFFSET 1000000;
+    ELSE
+        OPEN c FOR
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1000000;
+    END IF;
+    FETCH c INTO first_id;
+    SELECT coalesce(sum(total_bytes), 0) INTO scan_bytes
+    FROM pg_backend_memory_contexts
+    WHERE name LIKE 'Tapir%';
+    CLOSE c;
+
+    IF scan_bytes >= 16 * 1024 * 1024 THEN
+        RETURN false;
+    END IF;
+
+    IF with_offset THEN
+        SELECT ARRAY(
+            SELECT id FROM limit_test
+            ORDER BY content <@>
+                to_bm25query('database', 'limit_test_idx')
+            LIMIT 1 OFFSET 100000000
+        ) INTO actual;
+        RETURN actual = ARRAY[]::integer[];
+    END IF;
+
+    FOR current_id, current_score IN
+        SELECT id,
+               content <@> to_bm25query(
+                   'database', 'limit_test_idx') AS score
+        FROM limit_test
+        ORDER BY score
+        LIMIT 100000000
+    LOOP
+        IF previous_score IS NOT NULL AND current_score < previous_score THEN
+            RETURN false;
+        END IF;
+        actual := array_append(actual, current_id);
+        previous_score := current_score;
+    END LOOP;
+
+    SELECT array_agg(id ORDER BY id) INTO actual
+    FROM unnest(actual) ids(id);
+    SELECT array_agg(id ORDER BY id) INTO expected
+    FROM (
+        SELECT id FROM limit_test
+        ORDER BY content <@> to_bm25query(
+            'database', 'limit_test_idx')
+    ) ranked;
+    RETURN actual = expected;
+END;
+$$;
+
+SELECT pg_temp.large_limit_check(false) AS large_limit_batch_bounded;
+SELECT pg_temp.large_limit_check(true) AS large_offset_batch_bounded;
+
 -- Cleanup
 DROP TABLE limit_test CASCADE;
 DROP EXTENSION pg_textsearch CASCADE;
