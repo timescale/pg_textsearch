@@ -972,6 +972,27 @@ BEGIN
         END IF;
     END LOOP;
 END $$;
+-- Two analyzed query rows give the disabled parameterized path loop_count 2.
+CREATE TEMP TABLE pushdown_join_queries (query tsquery);
+INSERT INTO pushdown_join_queries VALUES ('beta'), ('alpha');
+ANALYZE pushdown_join_queries;
+SELECT regexp_replace(
+    line,
+    ' on (pushdown_guc_docs d|pushdown_join_queries q)$',
+    '') AS plan
+FROM pushdown_guc_plan($$
+    SELECT q.query, d.id
+    FROM pushdown_join_queries q
+    JOIN pushdown_guc_docs d ON d.body @@ q.query$$) AS p(line);
+                plan                
+------------------------------------
+ Nested Loop
+   Join Filter: (d.body @@ q.query)
+   ->  Seq Scan
+   ->  Materialize
+         ->  Seq Scan
+(5 rows)
+
 SELECT pushdown_guc_plan($$
     SELECT id FROM pushdown_guc_docs WHERE body @@ 'beta & !delta'::tsquery
     ORDER BY body <@> to_bm25query('beta', 'pushdown_guc_idx') LIMIT 5$$);
