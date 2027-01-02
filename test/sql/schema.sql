@@ -364,7 +364,7 @@ CREATE FUNCTION parse_fold_user_fn(text) RETURNS bm25query
     LANGUAGE plpgsql IMMUTABLE AS $$
 BEGIN
     RAISE NOTICE 'parse_fold_user_fn called';
-    RETURN to_bm25query($1, 'parse_fold_idx');
+    RETURN to_bm25query($1);
 END
 $$;
 CREATE TYPE parse_fold_ordered_text;
@@ -484,6 +484,10 @@ SELECT * FROM parse_fold_user.user_comparator_view;
 SELECT * FROM parse_fold_user.user_array_operator_view;
 SELECT * FROM parse_fold_user.user_any_operator_view;
 SELECT * FROM parse_fold_user.user_relabel_view;
+-- Standalone scoring still resolves the index without executing the user
+-- function during parse analysis.
+SELECT (body <@> parse_fold_user_fn('q')) < 0 AS implicit_user_score
+FROM parse_fold_docs WHERE id = 1;
 
 -- Built-in expressions still fold during parse analysis, so a query naming
 -- an index on another column is rejected when the view is created.
@@ -494,6 +498,20 @@ SET ROLE parse_fold_user;
 CREATE VIEW parse_fold_user.wrong_column_view AS
     SELECT id FROM parse_fold_docs
     ORDER BY body <@> to_bm25query(lower('Q'), 'parse_fold_note_idx')
+    LIMIT 1;
+CREATE VIEW parse_fold_user.wrong_named_column_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        lower('Q'),
+        index_name =>
+            ('parse_fold_note_idx'::text)::text COLLATE "C")
+    LIMIT 1;
+CREATE VIEW parse_fold_user.wrong_reordered_column_view AS
+    SELECT id FROM parse_fold_docs
+    ORDER BY body <@> to_bm25query(
+        index_name =>
+            ('parse_fold_note_idx'::text)::text COLLATE "C",
+        input_text => lower('Q'))
     LIMIT 1;
 
 -- A stored query may name an index that will be restored later.
