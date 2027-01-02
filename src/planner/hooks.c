@@ -38,6 +38,7 @@
 #include <executor/executor.h>
 #include <executor/functions.h>
 #include <limits.h>
+#include <math.h>
 #include <miscadmin.h>
 #include <nodes/makefuncs.h>
 #include <nodes/nodeFuncs.h>
@@ -6815,9 +6816,10 @@ authorize_bm25_ranked_fields(
 /*
  * PG17 has no disabled_nodes path metric.  Infinite costs alone are not a
  * reliable rejection because user-set cost GUCs can make every alternative
- * infinite.  Costing marks unsupported BM25 paths with negative selectivity;
- * discard them before core chooses a cheapest path.  add_path() may already
- * have pruned the sequential scan in their favor, so the caller re-adds one.
+ * infinite.  Costing marks unsupported BM25 paths with infinite AM total
+ * cost; discard them before core chooses a cheapest path.  add_path() may
+ * already have pruned the sequential scan in their favor, so the caller
+ * re-adds one.
  */
 static bool
 remove_disabled_bm25_paths(List **paths, Oid bm25_am_oid)
@@ -6832,7 +6834,7 @@ remove_disabled_bm25_paths(List **paths, Oid bm25_am_oid)
 
 		if (IsA(path, IndexPath) &&
 			((IndexPath *)path)->indexinfo->relam == bm25_am_oid &&
-			((IndexPath *)path)->indexselectivity < 0.0)
+			isinf(((IndexPath *)path)->indextotalcost))
 		{
 			removed = true;
 			continue;

@@ -492,6 +492,31 @@ INSERT INTO ranked_bound_key_docs VALUES
     (1, 'rank rank', 'no'),
     (2, 'other', 'rank'),
     (3, 'rank', 'rank');
+-- Two analyzed query rows give the disabled parameterized path loop_count 2.
+CREATE TEMP TABLE ranked_join_queries (query tsquery);
+INSERT INTO ranked_join_queries VALUES ('rank'), ('other');
+ANALYZE ranked_join_queries;
+CREATE FUNCTION pg_temp.ranked_plan(q text) RETURNS SETOF text
+LANGUAGE plpgsql AS $$
+DECLARE
+    line text;
+BEGIN
+    FOR line IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+        IF line NOT LIKE '%Disabled:%' THEN
+            RETURN NEXT line;
+        END IF;
+    END LOOP;
+END $$;
+SET default_text_search_config = 'pg_catalog.english';
+SELECT regexp_replace(
+    line,
+    ' on (ranked_bound_key_docs d|ranked_join_queries q)$',
+    '') AS plan
+FROM pg_temp.ranked_plan($$
+    SELECT q.query, d.id
+    FROM ranked_join_queries q
+    JOIN ranked_bound_key_docs d ON d.b @@ q.query$$) AS p(line);
+RESET default_text_search_config;
 SET cpu_tuple_cost = '1.79769e308';
 SET cpu_operator_cost = '1.79769e308';
 SET random_page_cost = '1.79769e308';
