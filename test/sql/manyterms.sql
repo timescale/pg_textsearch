@@ -41,6 +41,28 @@ WHERE content = 'fifty'
 ORDER BY score
 LIMIT 1;
 
+-- A per-call score must include terms beyond the persistent IDF cache cap.
+INSERT INTO manyterms_test(content)
+SELECT string_agg('cacheterm' || g, ' ' ORDER BY g)
+FROM generate_series(1, 1100) g;
+
+WITH terms AS (
+    SELECT string_agg('cacheterm' || g, ' ' ORDER BY g) AS all_terms
+    FROM generate_series(1, 1100) g
+),
+index_score AS (
+    SELECT id, content <@> to_bm25query(all_terms, 'manyterms_idx') AS score
+    FROM manyterms_test, terms
+    ORDER BY content <@> to_bm25query(all_terms, 'manyterms_idx')
+    LIMIT 1
+)
+SELECT round((m.content <@> to_bm25query(all_terms, 'manyterms_idx'))::numeric,
+             4)
+       = round(index_score.score::numeric, 4)
+       AS standalone_score_includes_all_terms
+FROM manyterms_test m, terms, index_score
+WHERE m.id = index_score.id;
+
 -- Clean up
 DROP INDEX manyterms_idx;
 DROP TABLE manyterms_test;

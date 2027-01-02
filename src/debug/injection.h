@@ -58,6 +58,9 @@
 	"pg-textsearch-tombstone-after-unlink"
 #define TP_INJECTION_ALIVE_BITSET_AFTER_PAGE \
 	"pg-textsearch-alive-bitset-after-page"
+#define TP_INJECTION_SEGMENT_READ "pg-textsearch-segment-read"
+#define TP_INJECTION_SEGMENT_READ_COMPLETE \
+	"pg-textsearch-segment-read-complete"
 
 /* Allocations while applying chain records to the memtable cache. */
 #define TP_INJECTION_CACHE_ALLOC_TERM	 "pg-textsearch-cache-alloc-term"
@@ -71,9 +74,14 @@
 #define TP_INJECTION_REGISTRY_GET_DSA "pg-textsearch-registry-get-dsa"
 
 #if PG_VERSION_NUM >= 180000
-#define TP_INJECTION_POINT(name) INJECTION_POINT(name, NULL)
+#define TP_INJECTION_POINT(name)		INJECTION_POINT(name, NULL)
+#define TP_INJECTION_POINT_CACHED(name) INJECTION_POINT_CACHED(name, NULL)
+#define TP_INJECTION_POINT_LOAD(name)	INJECTION_POINT_LOAD(name)
 #else
-#define TP_INJECTION_POINT(name) INJECTION_POINT(name)
+/* PG17 has no separate load/cached forms; run the point directly. */
+#define TP_INJECTION_POINT(name)		INJECTION_POINT(name)
+#define TP_INJECTION_POINT_CACHED(name) INJECTION_POINT(name)
+#define TP_INJECTION_POINT_LOAD(name)	((void)0)
 #endif
 
 typedef struct TpInjectionCondition
@@ -110,6 +118,7 @@ typedef struct TpInjectionTokenTotal
  * point can produce; without one they return the natural value.
  */
 extern uint32 tp_injected_segment_count_limit(void);
+extern bool	  tp_injected_segment_read_cancel_requested(void);
 extern bool	  tp_injected_reclaim_horizon_held(void);
 extern bool	  tp_injected_legacy_segment(uint64 *total_tokens);
 extern uint64 tp_injected_v5_segment_total_len(uint64 total_tokens);

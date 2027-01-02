@@ -28,6 +28,7 @@
 
 PG_MODULE_MAGIC;
 
+PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_cancel);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_panic);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_worker_panic);
 PG_FUNCTION_INFO_V1(pg_textsearch_test_attach_dsm_failure);
@@ -380,6 +381,21 @@ pg_textsearch_test_page_free_space(PG_FUNCTION_ARGS)
 	avail = GetRecordedFreeSpace(index, (BlockNumber)PG_GETARG_INT64(1));
 	index_close(index, AccessShareLock);
 	PG_RETURN_INT32((int32)avail);
+}
+
+Datum
+pg_textsearch_test_attach_cancel(PG_FUNCTION_ARGS)
+{
+	TpInjectionCondition condition = {.pid = MyProcPid};
+
+	InjectionPointAttach(
+			text_to_cstring(PG_GETARG_TEXT_PP(0)),
+			"pg_textsearch",
+			"tp_injection_cancel",
+			&condition,
+			sizeof(condition));
+
+	PG_RETURN_VOID();
 }
 
 Datum
