@@ -476,11 +476,14 @@ maintenance lock for each pass and releasing it in between so a queued
 VACUUM is not starved by a long cascade. Each pass uses brief per-index
 `LW_SHARED` selection, no per-index lock during output build, and fair
 `LW_EXCLUSIVE` validation and publication. `bm25_compact_step()` runs at most
-one pass. A private `CREATE INDEX` build may drain compaction debt before the
-index becomes visible. Both, like `bm25_force_merge()`, wait for index
-maintenance: the lock is private to this extension, so waiting cannot close a
-deadlock cycle with a concurrent `REINDEX INDEX CONCURRENTLY`. A dispatched
-background worker instead defers to its next scheduled run.
+one pass. The SQL runtime spill and compaction entry points reject calls made
+during a parallel operation before opening the index or taking maintenance
+admission. Internal spill, VACUUM, and index-build paths retain their
+parallel-mode handling. A private `CREATE INDEX` build may drain compaction
+debt before the index becomes visible. Both, like `bm25_force_merge()`, wait
+for index maintenance: the lock is private to this extension, so waiting
+cannot close a deadlock cycle with a concurrent `REINDEX INDEX CONCURRENTLY`.
+A dispatched background worker instead defers to its next scheduled run.
 `bm25_needs_compaction()` reports whether `bm25_compact_step()` would run a
 pass: it runs the same selection without publishing, so a level that is full
 of over-budget segments reports false and is safe to loop on. It tries the
